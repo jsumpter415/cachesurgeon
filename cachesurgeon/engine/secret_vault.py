@@ -1,0 +1,185 @@
+"""Reversible Secret & PII Egress Firewall for autonomous coding agents."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class SecretFinding:
+    category: str
+    token: str
+    value_hash: str
+
+
+@dataclass
+class SecretRedactionReport:
+    findings: list[SecretFinding] = field(default_factory=list)
+
+    @property
+    def count(self) -> int:
+        return len(self.findings)
+
+    @property
+    def categories(self) -> list[str]:
+        return sorted({f.category for f in self.findings})
+
+
+SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]+?-----END [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("openai_or_stripe_key", re.compile(r"\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,})\b")),
+    ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{24,}\b")),
+    ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    ("database_url", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^\s'\"<>]+:[^\s'\"<>]+@[^\s'\"<>]+")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b")),
+]
+
+PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+]
+
+_VAULT_TOKEN_RE = re.compile(r"__CS_[A-Z0-9_]+_\d+__")
+
+
+class SecretVault:
+    """Scrubs credentials & PII from outbound payloads and optionally re-hydrates opaque tokens."""
+
+    def __init__(self) -> None:
+        # Per-session reversible maps: session_id -> {token: raw_secret}, {raw_secret: token}
+        self._token_to_raw: dict[str, dict[str, str]] = {}
+        self._raw_to_token: dict[str, dict[str, str]] = {}
+        self._counters: dict[str, int] = {}
+
+    def _mint_token(self, session_id: str, category: str, raw_value: str) -> str:
+        raw_map = self._raw_to_token.setdefault(session_id, {})
+        if raw_value in raw_map:
+            return raw_map[raw_value]
+        idx = self._counters.get(session_id, 0) + 1
+        self._counters[session_id] = idx
+        cat_tag = category.upper()[:16]
+        token = f"__CS_{cat_tag}_{idx:02d}__"
+        raw_map[raw_value] = token
+        self._token_to_raw.setdefault(session_id, {})[token] = raw_value
+        return token
+
+    def scrub_text(
+        self,
+        text: str,
+        session_id: str,
+        redact_pii: bool = True,
+        findings: list[SecretFinding] | None = None,
+    ) -> str:
+        patterns = list(SECRET_PATTERNS) + (list(PII_PATTERNS) if redact_pii else [])
+        out = text
+        for category, pattern in patterns:
+            def _replace(match: re.Match[str], cat: str = category) -> str:
+                raw_val = match.group(0)
+                if _VAULT_TOKEN_RE.fullmatch(raw_val):
+                    return raw_val
+                token = self._mint_token(session_id, cat, raw_val)
+                if findings is not None:
+                    findings.append(
+                        SecretFinding(
+                            category=cat,
+                            token=token,
+                            value_hash=hashlib.sha256(raw_val.encode("utf-8")).hexdigest()[:12],
+                        )
+                    )
+                return token
+
+            out = pattern.sub(_replace, out)
+        return out
+
+    def scrub_payload(
+        self,
+        payload: dict[str, Any],
+        session_id: str = "default",
+        mode: str = "reversible",
+        redact_pii: bool = True,
+    ) -> tuple[dict[str, Any], SecretRedactionReport]:
+        if mode == "off":
+            return payload, SecretRedactionReport()
+
+        out = copy.deepcopy(payload)
+        findings: list[SecretFinding] = []
+
+        def _walk(node: Any) -> Any:
+            if isinstance(node, str):
+                return self.scrub_text(node, session_id, redact_pii=redact_pii, findings=findings)
+            if isinstance(node, list):
+                return [_walk(item) for item in node]
+            if isinstance(node, dict):
+                return {
+                    k: (v if k in ("role", "type", "model", "name", "id", "tool_call_id") else _walk(v))
+                    for k, v in node.items()
+                }
+            return node
+
+        for field_name in ("messages", "system", "input"):
+            if field_name in out:
+                out[field_name] = _walk(out[field_name])
+
+        if mode == "redact":
+            # In permanent redaction mode, drop the reverse lookup so tokens cannot be re-hydrated
+            self._token_to_raw.pop(session_id, None)
+
+        return out, SecretRedactionReport(findings=findings)
+
+    def rehydrate_text(self, text: str, session_id: str) -> str:
+        """Restores opaque vault tokens back to original values when reversible mode is enabled."""
+        mapping = self._token_to_raw.get(session_id)
+        if not mapping or "__CS_" not in text:
+            return text
+        return _VAULT_TOKEN_RE.sub(lambda m: mapping.get(m.group(0), m.group(0)), text)
+
+    def clear_session(self, session_id: str) -> None:
+        self._token_to_raw.pop(session_id, None)
+        self._raw_to_token.pop(session_id, None)
+        self._counters.pop(session_id, None)
+
+
+class StreamRehydrator:
+    """Sliding-window SSE token re-hydrator handling vault tokens split across tiny chunks."""
+
+    MAX_TOKEN_LEN = 40
+
+    def __init__(self, vault: SecretVault, session_id: str) -> None:
+        self._vault = vault
+        self._session_id = session_id
+        self._pending = ""
+
+    def feed(self, chunk: str) -> str:
+        combined = self._pending + chunk
+        # Keep any trailing partial `__CS_...` sequence buffered until complete or bounded
+        marker_idx = combined.rfind("__CS")
+        if marker_idx == -1:
+            # Check for tiny partial prefix like "_", "__", "__C" at the very tail
+            for tail_len in (3, 2, 1):
+                if combined.endswith("__CS"[:tail_len]):
+                    self._pending = combined[-tail_len:]
+                    return self._vault.rehydrate_text(combined[:-tail_len], self._session_id)
+            self._pending = ""
+            return self._vault.rehydrate_text(combined, self._session_id)
+
+        tail = combined[marker_idx:]
+        if _VAULT_TOKEN_RE.search(tail) or len(tail) > self.MAX_TOKEN_LEN or "\n" in tail:
+            self._pending = ""
+            return self._vault.rehydrate_text(combined, self._session_id)
+
+        self._pending = tail
+        return self._vault.rehydrate_text(combined[:marker_idx], self._session_id)
+
+    def flush(self) -> str:
+        if not self._pending:
+            return ""
+        rest = self._vault.rehydrate_text(self._pending, self._session_id)
+        self._pending = ""
+        return rest

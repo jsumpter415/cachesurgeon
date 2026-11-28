@@ -1,0 +1,21 @@
+# Python & Virtual Environments
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Local Runtime State & Secrets
+data/
+*.db
+*.db-shm
+*.db-wal
+.env
+*.pem
+*.key
+cachesurgeon-receipt.html
+
+# OS
+.DS_Store

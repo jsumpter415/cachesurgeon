@@ -1,0 +1,65 @@
+/* CacheSurgeon — High-Voltage Surgical Breaker Panel Design Tokens
+ * Palette: oklch() tinted tungsten-slate + emerald savings + hazard amber + coral alert
+ * Typography: Fluid clamp() modular scale (zero hardcoded px font sizes)
+ * Spacing: Strict base-4 / base-8 rhythm
+ */
+
+:root {
+  /* Tinted Tungsten-Slate Surfaces */
+  --surface-0: oklch(0.13 0.012 245);
+  --surface-1: oklch(0.17 0.014 245);
+  --surface-2: oklch(0.21 0.016 245);
+  --surface-3: oklch(0.26 0.018 245);
+  --surface-well: oklch(0.1 0.01 245);
+
+  /* Etched Borders */
+  --border-subtle: oklch(0.29 0.016 245);
+  --border-strong: oklch(0.41 0.02 245);
+
+  /* Ink & Contrast (WCAG AA+) */
+  --ink-primary: oklch(0.95 0.008 90);
+  --ink-secondary: oklch(0.76 0.014 245);
+  --ink-muted: oklch(0.58 0.014 245);
+  --ink-inverse: oklch(0.13 0.012 245);
+
+  /* Semantic Telemetry Accents */
+  --emerald: oklch(0.79 0.15 155);
+  --emerald-soft: oklch(0.22 0.06 155);
+  --amber: oklch(0.81 0.16 74);
+  --amber-soft: oklch(0.24 0.06 74);
+  --coral: oklch(0.71 0.18 24);
+  --coral-soft: oklch(0.24 0.07 24);
+  --cyan: oklch(0.77 0.12 205);
+  --cyan-soft: oklch(0.23 0.05 205);
+
+  /* Typography */
+  --font-sans: "Space Grotesk", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, monospace;
+
+  /* Fluid Modular Type Scale (320px -> 1440px+) */
+  --text-xs: clamp(0.75rem, 0.7rem + 0.25vw, 0.875rem);
+  --text-sm: clamp(0.875rem, 0.8rem + 0.35vw, 1rem);
+  --text-base: clamp(1rem, 0.95rem + 0.25vw, 1.125rem);
+  --text-lg: clamp(1.125rem, 1rem + 0.6vw, 1.5rem);
+  --text-xl: clamp(1.5rem, 1.25rem + 1.25vw, 2.25rem);
+  --text-2xl: clamp(2rem, 1.5rem + 2.5vw, 3.5rem);
+  --text-display: clamp(2.75rem, 2rem + 3.75vw, 5rem);
+
+  /* Base-4 / Base-8 Spacing Scale */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-12: 3rem;
+  --space-16: 4rem;
+  --space-24: 6rem;
+
+  /* Geometry & Accessibility */
+  --radius-sm: 0.25rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --touch-target: 2.75rem;
+  --focus-ring: 0 0 0 0.1875rem oklch(0.79 0.15 155 / 0.55);
+}

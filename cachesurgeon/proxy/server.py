@@ -1,0 +1,936 @@
+"""FastAPI multi-protocol proxy server, live SSE Cockpit feed, and Demo Simulator."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, AsyncIterator
+from uuid import uuid4
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from cachesurgeon import __version__
+from cachesurgeon.config import CacheSurgeonSettings, GuardrailPolicy, estimate_costs
+from cachesurgeon.engine import (
+    CascadeRouter,
+    CircuitBreaker,
+    PrefixSurgeon,
+    SecretVault,
+    StreamRehydrator,
+    TTLCacheWarmer,
+    ToolCallFirewall,
+    same_family_fallback,
+)
+from cachesurgeon.licensing import LicenseStatus, verify_license_key
+from cachesurgeon.licensing.billing import provision_from_webhook, verify_hmac_signature
+from cachesurgeon.receipts import render_executive_receipt_html
+from cachesurgeon.storage import TelemetryLedger
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+class LicenseApplyRequest(BaseModel):
+    license_key: str
+    public_key_b64: str | None = None
+
+
+def _extract_usage(data: dict[str, Any], provider: str) -> tuple[int, int, int]:
+    """Returns (prompt_tokens, cached_tokens, completion_tokens) across OpenAI/Anthropic/Ollama."""
+    usage = data.get("usage")
+    if not isinstance(usage, dict):
+        return 0, 0, 0
+    if provider == "anthropic":
+        base_in = int(usage.get("input_tokens") or 0)
+        cache_read = int(usage.get("cache_read_input_tokens") or 0)
+        cache_create = int(usage.get("cache_creation_input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        return base_in + cache_read + cache_create, cache_read, out_tok
+
+    prompt_tok = int(usage.get("prompt_tokens") or 0)
+    comp_tok = int(usage.get("completion_tokens") or 0)
+    details = usage.get("prompt_tokens_details") or {}
+    cached_tok = int(details.get("cached_tokens") or 0)
+    return prompt_tok, cached_tok, comp_tok
+
+
+class CacheSurgeonRuntime:
+    """Coordinates all active engines, SQLite telemetry, licensing, and SSE subscribers."""
+
+    def __init__(self, settings: CacheSurgeonSettings) -> None:
+        self.settings = settings
+        self.policy = settings.policy.model_copy(deep=True)
+        self.surgeon = PrefixSurgeon()
+        self.vault = SecretVault()
+        self.breaker = CircuitBreaker()
+        self.router = CascadeRouter()
+        self.firewall = ToolCallFirewall()
+        self.ttl_warmer = TTLCacheWarmer()
+        self.ledger = TelemetryLedger(settings.db_path)
+        self.public_key_b64 = os.environ.get("CACHESURGEON_PUBLIC_KEY_B64", "").strip()
+        self.license: LicenseStatus = verify_license_key(settings.license_key, self.public_key_b64)
+        self._client: httpx.AsyncClient | None = None
+        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    async def startup(self) -> None:
+        self._client = httpx.AsyncClient(
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=60),
+            timeout=httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0),
+        )
+
+    async def shutdown(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    def broadcast(self, event: dict[str, Any]) -> None:
+        dead: list[asyncio.Queue[dict[str, Any]]] = []
+        for q in self._subscribers:
+            try:
+                q.put_nowait(event)
+            except asyncio.QueueFull:
+                dead.append(q)
+        for q in dead:
+            self._subscribers.discard(q)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "version": __version__,
+            "org_name": self.settings.org_name,
+            "license": {
+                "valid": self.license.valid,
+                "tier": self.license.tier,
+                "org": self.license.org,
+                "seats": self.license.seats,
+                "expires_at": self.license.expires_at,
+                "features": self.license.features,
+                "error": self.license.error,
+            },
+            "policy": self.policy.model_dump(),
+            "summary": self.ledger.summary(),
+            "ttl_warmer": self.ttl_warmer.stats(),
+            "requests": self.ledger.recent_requests(30),
+            "incidents": self.ledger.recent_incidents(25),
+        }
+
+    def apply_license(self, key: str, public_key_b64: str | None = None) -> LicenseStatus:
+        pub = (public_key_b64 or self.public_key_b64).strip()
+        if pub:
+            self.public_key_b64 = pub
+        self.license = verify_license_key(key, self.public_key_b64)
+        self.broadcast({"type": "license_updated", "snapshot": self.snapshot()})
+        return self.license
+
+    def _resolve_upstream(self, target_provider: str, incoming_provider: str) -> str:
+        if target_provider == "ollama":
+            return f"{self.settings.ollama_upstream}/chat/completions"
+        if incoming_provider == "anthropic":
+            return f"{self.settings.anthropic_upstream}/v1/messages"
+        return f"{self.settings.openai_upstream}/chat/completions"
+
+    def _forward_headers(self, request: Request, target_provider: str) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        for key in (
+            "authorization",
+            "x-api-key",
+            "anthropic-version",
+            "anthropic-beta",
+            "openai-organization",
+            "openai-project",
+        ):
+            val = request.headers.get(key)
+            if val and not (target_provider == "ollama" and key == "x-api-key"):
+                headers[key] = val
+        return headers
+
+    async def handle_proxy_request(self, request: Request, incoming_provider: str) -> Response:
+        assert self._client is not None
+        raw_payload = await request.json()
+        session_id = (
+            request.headers.get("x-cachesurgeon-session")
+            or request.headers.get("x-session-id")
+            or raw_payload.get("user")
+            or "default"
+        )
+        route_header = request.headers.get("x-cachesurgeon-route")
+        t0 = time.perf_counter()
+
+        # 1. Secret & PII Egress Firewall
+        scrubbed_payload, secret_report = self.vault.scrub_payload(
+            raw_payload,
+            session_id=session_id,
+            mode=self.policy.secret_vault_mode,
+            redact_pii=self.policy.redact_pii,
+        )
+        if secret_report.count > 0:
+            self.ledger.record_incident(
+                session_id=session_id,
+                kind="secret_redacted",
+                severity="high",
+                summary=(
+                    f"Scrubbed {secret_report.count} secret/PII match(es) "
+                    f"({', '.join(secret_report.categories)}) before upstream egress."
+                ),
+                meta={"categories": secret_report.categories, "count": secret_report.count},
+            )
+
+        # 2. Agent-Loop & Spend Circuit Breaker
+        checked_payload, verdict = self.breaker.evaluate(
+            scrubbed_payload,
+            session_id=session_id,
+            enabled=self.policy.circuit_breaker_enabled,
+            action=self.policy.breaker_action,
+            repeat_threshold=self.policy.loop_repeat_threshold,
+            max_session_usd=self.policy.max_session_usd,
+        )
+        if verdict.triggered:
+            inc_kind = "breaker_tripped" if verdict.action == "trip" else (
+                "loop_pivoted" if verdict.action == "pivot" else "loop_warning"
+            )
+            self.ledger.record_incident(
+                session_id=session_id,
+                kind=inc_kind,
+                severity="critical" if verdict.action == "trip" else "medium",
+                summary=verdict.reason,
+                meta={"action": verdict.action, "repeats": verdict.repeat_count},
+            )
+            if verdict.action == "trip":
+                self.ledger.record_request(
+                    {
+                        "session_id": session_id,
+                        "provider": incoming_provider,
+                        "original_model": str(raw_payload.get("model", "")),
+                        "target_model": str(raw_payload.get("model", "")),
+                        "route_reason": "circuit_breaker_tripped",
+                        "secrets_redacted": secret_report.count,
+                        "breaker_action": "trip",
+                    }
+                )
+                self.broadcast({"type": "update", "snapshot": self.snapshot()})
+                return JSONResponse(
+                    status_code=429,
+                    content={
+                        "error": {
+                            "type": "cachesurgeon_circuit_breaker",
+                            "message": verdict.reason,
+                            "session_id": session_id,
+                            "session_spend_usd": verdict.session_spend_usd,
+                        }
+                    },
+                    headers={"X-CacheSurgeon-Breaker": "tripped"},
+                )
+
+        # 3. Active Prefix-Cache Surgeon
+        healed_payload, heal_report = self.surgeon.heal(
+            checked_payload,
+            provider=incoming_provider,
+            session_id=session_id,
+            enabled=self.policy.prefix_surgeon_enabled,
+            relocate_timestamps=self.policy.relocate_timestamps,
+            inject_anthropic_cache_control=self.policy.inject_anthropic_cache_control,
+        )
+
+        # 4. Smart Cascade & Local Routing
+        route = self.router.decide(
+            healed_payload,
+            incoming_provider=incoming_provider,
+            cascade_mode=self.policy.cascade_mode,
+            cheap_cascade_model=self.policy.cheap_cascade_model,
+            local_fallback_model=self.policy.local_fallback_model,
+            route_header=route_header,
+        )
+        outbound = dict(healed_payload)
+        outbound["model"] = route.target_model
+
+        # Apply Ollama local speed optimization & usage streaming
+        if route.target_provider == "ollama":
+            if self.policy.local_speed_mode == "turbo":
+                outbound["reasoning_effort"] = "none"
+            elif self.policy.local_speed_mode == "balanced":
+                outbound["reasoning_effort"] = "low"
+        if outbound.get("stream") and incoming_provider != "anthropic":
+            stream_opts = dict(outbound.get("stream_options") or {})
+            stream_opts["include_usage"] = True
+            outbound["stream_options"] = stream_opts
+
+        upstream_url = self._resolve_upstream(route.target_provider, incoming_provider)
+        headers = self._forward_headers(request, route.target_provider)
+        serialized = json.dumps(outbound, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        overhead_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+        resp_headers = {
+            "X-CacheSurgeon-Prefix-Hash": heal_report.healed_prefix_hash,
+            "X-CacheSurgeon-Fixes": ",".join(heal_report.fixes_applied) or "none",
+            "X-CacheSurgeon-Secrets-Redacted": str(secret_report.count),
+            "X-CacheSurgeon-Breaker": verdict.action,
+            "X-CacheSurgeon-Route": f"{route.target_provider}:{route.target_model}",
+            "X-CacheSurgeon-Overhead-Ms": str(overhead_ms),
+        }
+
+        if outbound.get("stream"):
+            return await self._stream_upstream(
+                upstream_url=upstream_url,
+                headers=headers,
+                body=serialized,
+                resp_headers=resp_headers,
+                session_id=session_id,
+                incoming_provider=incoming_provider,
+                route=route,
+                heal_report=heal_report,
+                secret_report_count=secret_report.count,
+                verdict_action=verdict.action,
+                overhead_ms=overhead_ms,
+                t0=t0,
+            )
+
+        # Non-streaming request with safe same-family downgrade first, then opt-in local failover
+        upstream_resp = await self._client.post(upstream_url, content=serialized, headers=headers)
+        effective_route = route
+        if upstream_resp.status_code == 429 and route.target_provider != "ollama":
+            # 1. Safe same-family downgrade (preserves prompt & tool schema semantics)
+            if self.policy.cascade_mode in ("same_family", "auto"):
+                sf_model = same_family_fallback(route.target_model)
+                if sf_model and sf_model != route.target_model:
+                    sf_payload = dict(outbound, model=sf_model)
+                    try:
+                        sf_resp = await self._client.post(
+                            upstream_url,
+                            content=json.dumps(sf_payload, sort_keys=True).encode("utf-8"),
+                            headers=headers,
+                        )
+                        if sf_resp.status_code == 200:
+                            upstream_resp = sf_resp
+                            effective_route = type(route)(
+                                original_model=route.original_model,
+                                target_model=sf_model,
+                                target_provider=route.target_provider,
+                                reason="429_same_family_failover",
+                                cascaded=True,
+                            )
+                            resp_headers["X-CacheSurgeon-Route"] = f"{route.target_provider}:{sf_model}"
+                            resp_headers["X-CacheSurgeon-Failover"] = "429_same_family"
+                            self.ledger.record_incident(
+                                session_id=session_id,
+                                kind="same_family_failover",
+                                severity="medium",
+                                summary=(
+                                    f"Upstream 429 on {route.original_model}; safely downgraded "
+                                    f"within same model family to {sf_model}."
+                                ),
+                            )
+                    except Exception:
+                        pass
+
+            # 2. Explicit opt-in local Ollama failover (only when cascade_mode == local_fallback or still 429 in auto)
+            if (
+                upstream_resp.status_code == 429
+                and self.policy.cascade_mode in ("local_fallback", "auto")
+                and incoming_provider == "openai"
+            ):
+                fallback_model = self.policy.local_fallback_model.removeprefix("ollama:")
+                fallback_payload = dict(outbound, model=fallback_model)
+                if self.policy.local_speed_mode == "turbo":
+                    fallback_payload["reasoning_effort"] = "none"
+                try:
+                    fb_resp = await self._client.post(
+                        f"{self.settings.ollama_upstream}/chat/completions",
+                        content=json.dumps(fallback_payload, sort_keys=True).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    if fb_resp.status_code == 200:
+                        upstream_resp = fb_resp
+                        effective_route = type(route)(
+                            original_model=route.original_model,
+                            target_model=fallback_model,
+                            target_provider="ollama",
+                            reason="429_cloud_failover_to_local",
+                            cascaded=True,
+                        )
+                        resp_headers["X-CacheSurgeon-Route"] = f"ollama:{fallback_model}"
+                        resp_headers["X-CacheSurgeon-Failover"] = "429_to_local"
+                        self.ledger.record_incident(
+                            session_id=session_id,
+                            kind="cloud_failover_to_local",
+                            severity="medium",
+                            summary=(
+                                f"Upstream returned 429 rate-limit for {route.original_model}; "
+                                f"seamlessly failed over to local ollama:{fallback_model}."
+                            ),
+                        )
+                except Exception:
+                    pass
+
+        total_ms = round((time.perf_counter() - t0) * 1000)
+        raw_text = upstream_resp.text
+        if self.policy.secret_vault_mode == "reversible" and secret_report.count > 0:
+            raw_text = self.vault.rehydrate_text(raw_text, session_id)
+
+        try:
+            resp_json = json.loads(raw_text)
+        except json.JSONDecodeError:
+            resp_json = {}
+
+        # 5. In-Flight Tool-Call / MCP Execution Firewall (blocks dangerous commands before agent executes)
+        resp_json, fw_report = self.firewall.inspect_response(
+            resp_json,
+            provider=incoming_provider,
+            mode=self.policy.tool_firewall_mode,
+        )
+        if fw_report.blocked_count > 0:
+            raw_text = json.dumps(resp_json, ensure_ascii=False)
+            resp_headers["X-CacheSurgeon-Tools-Blocked"] = str(fw_report.blocked_count)
+            for item in fw_report.blocked:
+                self.ledger.record_incident(
+                    session_id=session_id,
+                    kind="tool_call_blocked",
+                    severity=item.severity,
+                    summary=(
+                        f"Blocked dangerous tool call '{item.tool_name}' "
+                        f"(rule={item.rule}): {item.preview}"
+                    ),
+                    meta={"tool_name": item.tool_name, "rule": item.rule},
+                )
+
+        prompt_tok, cached_tok, comp_tok = _extract_usage(resp_json, incoming_provider)
+        if self.policy.ttl_warmer_enabled and prompt_tok > 0:
+            self.ttl_warmer.observe(
+                session_id=session_id,
+                provider=effective_route.target_provider,
+                model=effective_route.target_model,
+                prefix_tokens=prompt_tok,
+                ttl_seconds=300 if incoming_provider == "anthropic" else 600,
+            )
+
+        assumed_unhealed_cached = 0 if heal_report.cache_miss_prevented else cached_tok
+        raw_usd, actual_usd, saved_usd = estimate_costs(
+            model=effective_route.target_model,
+            prompt_tokens=prompt_tok,
+            cached_tokens=cached_tok,
+            completion_tokens=comp_tok,
+            assumed_unhealed_cached_tokens=assumed_unhealed_cached,
+            original_model=effective_route.original_model,
+        )
+        self.breaker.record_spend(session_id, actual_usd)
+
+        self.ledger.record_request(
+            {
+                "session_id": session_id,
+                "provider": effective_route.target_provider,
+                "original_model": effective_route.original_model,
+                "target_model": effective_route.target_model,
+                "route_reason": effective_route.reason,
+                "prompt_tokens": prompt_tok,
+                "cached_tokens": cached_tok,
+                "completion_tokens": comp_tok,
+                "raw_cost_usd": raw_usd,
+                "actual_cost_usd": actual_usd,
+                "saved_usd": saved_usd,
+                "ttft_ms": total_ms,
+                "total_ms": total_ms,
+                "proxy_overhead_ms": overhead_ms,
+                "raw_prefix_hash": heal_report.raw_prefix_hash,
+                "healed_prefix_hash": heal_report.healed_prefix_hash,
+                "fixes_applied": heal_report.fixes_applied,
+                "cache_miss_prevented": heal_report.cache_miss_prevented,
+                "secrets_redacted": secret_report.count,
+                "tools_blocked": fw_report.blocked_count,
+                "breaker_action": verdict.action,
+                "raw_preview": heal_report.raw_preview,
+                "healed_preview": heal_report.healed_preview,
+            }
+        )
+        self.broadcast({"type": "update", "snapshot": self.snapshot()})
+        return Response(
+            content=raw_text.encode("utf-8"),
+            status_code=upstream_resp.status_code,
+            media_type="application/json",
+            headers=resp_headers,
+        )
+
+    async def _stream_upstream(
+        self,
+        upstream_url: str,
+        headers: dict[str, str],
+        body: bytes,
+        resp_headers: dict[str, str],
+        session_id: str,
+        incoming_provider: str,
+        route: Any,
+        heal_report: Any,
+        secret_report_count: int,
+        verdict_action: str,
+        overhead_ms: float,
+        t0: float,
+    ) -> StreamingResponse:
+        assert self._client is not None
+
+        async def _gen() -> AsyncIterator[bytes]:
+            first_t: float | None = None
+            last_usage_obj: dict[str, Any] = {}
+            buf = ""
+            rehydrator = (
+                StreamRehydrator(self.vault, session_id)
+                if (self.policy.secret_vault_mode == "reversible" and secret_report_count > 0)
+                else None
+            )
+            async with self._client.stream(
+                "POST", upstream_url, content=body, headers=headers
+            ) as resp:
+                async for chunk in resp.aiter_bytes():
+                    if first_t is None and chunk:
+                        first_t = time.perf_counter()
+                    text = chunk.decode("utf-8", errors="ignore")
+                    buf += text
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if line.startswith("data: ") and line != "data: [DONE]":
+                            try:
+                                parsed = json.loads(line[6:])
+                                if isinstance(parsed, dict) and parsed.get("usage"):
+                                    last_usage_obj = parsed
+                            except json.JSONDecodeError:
+                                pass
+                    if rehydrator is not None:
+                        emitted = rehydrator.feed(text)
+                        if emitted:
+                            yield emitted.encode("utf-8")
+                    else:
+                        yield chunk
+
+            if rehydrator is not None:
+                tail = rehydrator.flush()
+                if tail:
+                    yield tail.encode("utf-8")
+
+            total_ms = round((time.perf_counter() - t0) * 1000)
+            ttft_ms = round(((first_t or time.perf_counter()) - t0) * 1000)
+            prompt_tok, cached_tok, comp_tok = _extract_usage(last_usage_obj, incoming_provider)
+            assumed_unhealed = 0 if heal_report.cache_miss_prevented else cached_tok
+            raw_usd, actual_usd, saved_usd = estimate_costs(
+                model=route.target_model,
+                prompt_tokens=prompt_tok,
+                cached_tokens=cached_tok,
+                completion_tokens=comp_tok,
+                assumed_unhealed_cached_tokens=assumed_unhealed,
+                original_model=route.original_model,
+            )
+            self.breaker.record_spend(session_id, actual_usd)
+            self.ledger.record_request(
+                {
+                    "session_id": session_id,
+                    "provider": route.target_provider,
+                    "original_model": route.original_model,
+                    "target_model": route.target_model,
+                    "route_reason": route.reason,
+                    "prompt_tokens": prompt_tok,
+                    "cached_tokens": cached_tok,
+                    "completion_tokens": comp_tok,
+                    "raw_cost_usd": raw_usd,
+                    "actual_cost_usd": actual_usd,
+                    "saved_usd": saved_usd,
+                    "ttft_ms": ttft_ms,
+                    "total_ms": total_ms,
+                    "proxy_overhead_ms": overhead_ms,
+                    "raw_prefix_hash": heal_report.raw_prefix_hash,
+                    "healed_prefix_hash": heal_report.healed_prefix_hash,
+                    "fixes_applied": heal_report.fixes_applied,
+                    "cache_miss_prevented": heal_report.cache_miss_prevented,
+                    "secrets_redacted": secret_report_count,
+                    "breaker_action": verdict_action,
+                    "raw_preview": heal_report.raw_preview,
+                    "healed_preview": heal_report.healed_preview,
+                }
+            )
+            self.broadcast({"type": "update", "snapshot": self.snapshot()})
+
+        return StreamingResponse(_gen(), media_type="text/event-stream", headers=resp_headers)
+
+    async def run_demo_simulation(self) -> dict[str, Any]:
+        """Executes a realistic 5-turn live simulation through the real engines (no API key needed)."""
+        sim_session = f"sim-{uuid4().hex[:6]}"
+        tools_order_a = [
+            {"type": "function", "function": {"name": "run_tests", "parameters": {"b": 2, "a": 1}}},
+            {"type": "function", "function": {"name": "edit_file", "parameters": {"path": "str"}}},
+            {"type": "function", "function": {"name": "search_repo", "parameters": {"q": "str"}}},
+        ]
+        tools_order_b = [
+            {"type": "function", "function": {"name": "search_repo", "parameters": {"q": "str"}}},
+            {"type": "function", "function": {"name": "run_tests", "parameters": {"a": 1, "b": 2}}},
+            {"type": "function", "function": {"name": "edit_file", "parameters": {"path": "str"}}},
+        ]
+
+        scenarios = [
+            {
+                "model": "claude-sonnet-4",
+                "provider": "anthropic",
+                "prompt_tokens": 18_400,
+                "cached_tokens": 0,
+                "completion_tokens": 420,
+                "ttft_ms": 1480,
+                "payload": {
+                    "model": "claude-sonnet-4",
+                    "system": "You are an autonomous SWE agent. Time: 2026-11-28T05:10:01Z request_id: req-1001abcde",
+                    "tools": tools_order_a,
+                    "messages": [{"role": "user", "content": "Investigate checkout tax bug in billing.py"}],
+                },
+            },
+            {
+                "model": "claude-sonnet-4",
+                "provider": "anthropic",
+                "prompt_tokens": 19_200,
+                "cached_tokens": 18_100,
+                "completion_tokens": 380,
+                "ttft_ms": 390,
+                "payload": {
+                    "model": "claude-sonnet-4",
+                    "system": "You are an autonomous SWE agent. Time: 2026-11-28T05:10:19Z request_id: req-1002fghij",
+                    "tools": tools_order_b,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": (
+                                "Check .env config: "
+                                + "AWS=" + "AKIA" + "IOSFODNN7EXAMPLE "
+                                + "STRIPE=" + "sk-live-" + "9876543210abcdefghijkl "
+                                + "DB=postgres://admin:s3cr3t@prod.db:5432/app contact=cto@acme.io"
+                            ),
+                        },
+                    ],
+                },
+            },
+            {
+                "model": "gpt-4.1",
+                "provider": "openai",
+                "prompt_tokens": 22_500,
+                "cached_tokens": 21_400,
+                "completion_tokens": 310,
+                "ttft_ms": 340,
+                "payload": {
+                    "model": "gpt-4.1",
+                    "tools": tools_order_a,
+                    "messages": [
+                        {"role": "system", "content": "Autonomous agent. Current time: 2026-11-28T05:10:42"},
+                        {"role": "assistant", "tool_calls": [{"function": {"name": "run_tests", "arguments": '{"cmd":"pytest tests/test_billing.py"}'}}]},
+                        {"role": "tool", "content": "FAILED tests/test_billing.py::test_tax - AssertionError: expected 108.25 got 108.00"},
+                    ],
+                },
+            },
+            {
+                "model": "gpt-4.1",
+                "provider": "openai",
+                "prompt_tokens": 24_100,
+                "cached_tokens": 22_800,
+                "completion_tokens": 290,
+                "ttft_ms": 320,
+                "payload": {
+                    "model": "gpt-4.1",
+                    "tools": tools_order_b,
+                    "messages": [
+                        {"role": "system", "content": "Autonomous agent. Current time: 2026-11-28T05:11:03"},
+                        {"role": "assistant", "tool_calls": [{"function": {"name": "run_tests", "arguments": '{"cmd":"pytest tests/test_billing.py"}'}}]},
+                        {"role": "tool", "content": "FAILED tests/test_billing.py::test_tax - AssertionError: expected 108.25 got 108.00"},
+                    ],
+                },
+            },
+            {
+                "model": "gpt-4.1",
+                "provider": "openai",
+                "prompt_tokens": 26_800,
+                "cached_tokens": 25_100,
+                "completion_tokens": 260,
+                "ttft_ms": 310,
+                "payload": {
+                    "model": "gpt-4.1",
+                    "tools": tools_order_a,
+                    "messages": [
+                        {"role": "system", "content": "Autonomous agent. Current time: 2026-11-28T05:11:29"},
+                        {"role": "assistant", "tool_calls": [{"function": {"name": "run_tests", "arguments": '{"cmd":"pytest tests/test_billing.py"}'}}]},
+                        {"role": "tool", "content": "FAILED tests/test_billing.py::test_tax - AssertionError: expected 108.25 got 108.00"},
+                    ],
+                },
+            },
+        ]
+
+        for step in scenarios:
+            scrubbed, secret_rep = self.vault.scrub_payload(
+                step["payload"],
+                session_id=sim_session,
+                mode=self.policy.secret_vault_mode,
+                redact_pii=self.policy.redact_pii,
+            )
+            if secret_rep.count > 0:
+                self.ledger.record_incident(
+                    session_id=sim_session,
+                    kind="secret_redacted",
+                    severity="high",
+                    summary=f"Blocked {secret_rep.count} leaked credentials/PII ({', '.join(secret_rep.categories)}) before cloud egress.",
+                    meta={"categories": secret_rep.categories, "count": secret_rep.count},
+                    is_demo=True,
+                )
+
+            checked, verdict = self.breaker.evaluate(
+                scrubbed,
+                session_id=sim_session,
+                enabled=self.policy.circuit_breaker_enabled,
+                action=self.policy.breaker_action,
+                repeat_threshold=self.policy.loop_repeat_threshold,
+                max_session_usd=self.policy.max_session_usd,
+            )
+            if verdict.triggered:
+                self.ledger.record_incident(
+                    session_id=sim_session,
+                    kind="breaker_tripped" if verdict.action == "trip" else "loop_pivoted",
+                    severity="critical" if verdict.action == "trip" else "medium",
+                    summary=verdict.reason,
+                    meta={"action": verdict.action, "repeats": verdict.repeat_count},
+                    is_demo=True,
+                )
+
+            _, heal_rep = self.surgeon.heal(
+                checked,
+                provider=step["provider"],
+                session_id=f"{sim_session}-{step['provider']}",
+                enabled=self.policy.prefix_surgeon_enabled,
+                relocate_timestamps=self.policy.relocate_timestamps,
+                inject_anthropic_cache_control=self.policy.inject_anthropic_cache_control,
+            )
+
+            assumed_unhealed = 0 if (heal_rep.cache_miss_prevented or step["cached_tokens"] > 0) else 0
+            raw_usd, actual_usd, saved_usd = estimate_costs(
+                model=step["model"],
+                prompt_tokens=step["prompt_tokens"],
+                cached_tokens=step["cached_tokens"],
+                completion_tokens=step["completion_tokens"],
+                assumed_unhealed_cached_tokens=assumed_unhealed,
+            )
+            self.breaker.record_spend(sim_session, actual_usd)
+            self.ledger.record_request(
+                {
+                    "session_id": sim_session,
+                    "provider": step["provider"],
+                    "original_model": step["model"],
+                    "target_model": step["model"],
+                    "route_reason": "demo_simulation",
+                    "prompt_tokens": step["prompt_tokens"],
+                    "cached_tokens": step["cached_tokens"],
+                    "completion_tokens": step["completion_tokens"],
+                    "raw_cost_usd": raw_usd,
+                    "actual_cost_usd": actual_usd,
+                    "saved_usd": saved_usd,
+                    "ttft_ms": step["ttft_ms"],
+                    "total_ms": step["ttft_ms"] + 650,
+                    "raw_prefix_hash": heal_rep.raw_prefix_hash,
+                    "healed_prefix_hash": heal_rep.healed_prefix_hash,
+                    "fixes_applied": heal_rep.fixes_applied,
+                    "cache_miss_prevented": heal_rep.cache_miss_prevented,
+                    "secrets_redacted": secret_rep.count,
+                    "breaker_action": verdict.action,
+                    "raw_preview": heal_rep.raw_preview,
+                    "healed_preview": heal_rep.healed_preview,
+                    "is_demo": True,
+                }
+            )
+            self.broadcast({"type": "update", "snapshot": self.snapshot()})
+            await asyncio.sleep(0.05)
+
+        return self.snapshot()
+
+
+def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
+    """Creates the FastAPI CacheSurgeon proxy + Power-Grid Telemetry Cockpit app."""
+    cfg = settings or CacheSurgeonSettings()
+    runtime = CacheSurgeonRuntime(cfg)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await runtime.startup()
+        try:
+            yield
+        finally:
+            await runtime.shutdown()
+
+    app = FastAPI(title="CacheSurgeon Gateway", version=__version__, lifespan=lifespan)
+    app.state.runtime = runtime
+
+    if cfg.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cfg.cors_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["*"],
+        )
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault("X-CacheSurgeon-Version", __version__)
+        return response
+
+    def _require_admin(request: Request) -> None:
+        if not cfg.admin_token:
+            return
+        auth = request.headers.get("authorization", "")
+        bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        header_tok = request.headers.get("x-cachesurgeon-admin-token", "").strip()
+        query_tok = request.query_params.get("token", "").strip()
+        candidate = header_tok or bearer or query_tok
+        if not candidate or not hmac.compare_digest(candidate, cfg.admin_token):
+            raise HTTPException(status_code=401, detail="Invalid or missing admin token.")
+
+    def _require_proxy_key(request: Request) -> None:
+        if not cfg.proxy_api_keys:
+            return
+        cs_key = request.headers.get("x-cachesurgeon-key", "").strip()
+        auth = request.headers.get("authorization", "")
+        bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        candidate = cs_key or bearer
+        if not any(hmac.compare_digest(candidate, valid) for valid in cfg.proxy_api_keys):
+            raise HTTPException(status_code=401, detail="Invalid or missing CacheSurgeon proxy key.")
+
+    if WEB_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+    @app.get("/", response_class=HTMLResponse)
+    async def home() -> HTMLResponse:
+        index_path = WEB_DIR / "index.html"
+        if not index_path.exists():
+            raise HTTPException(status_code=404, detail="Cockpit UI not found")
+        return HTMLResponse(index_path.read_text(encoding="utf-8"))
+
+    @app.get("/api/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "product": "cachesurgeon", "version": __version__}
+
+    @app.get("/metrics", response_class=PlainTextResponse)
+    async def prometheus_metrics(request: Request) -> PlainTextResponse:
+        _require_admin(request)
+        return PlainTextResponse(
+            runtime.ledger.prometheus_metrics(runtime.ttl_warmer.stats()),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
+
+    @app.get("/api/metrics")
+    async def metrics(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        return runtime.snapshot()
+
+    @app.post("/api/policies")
+    async def update_policies(policy: GuardrailPolicy, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        runtime.policy = policy
+        snap = runtime.snapshot()
+        runtime.broadcast({"type": "policy_updated", "snapshot": snap})
+        return snap
+
+    @app.post("/api/license")
+    async def apply_license(req: LicenseApplyRequest, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        status = runtime.apply_license(req.license_key, req.public_key_b64)
+        return {"license": status.__dict__, "snapshot": runtime.snapshot()}
+
+    @app.post("/api/webhooks/billing")
+    async def billing_webhook(request: Request) -> dict[str, Any]:
+        if not cfg.webhook_secret or not cfg.vendor_private_key_b64:
+            raise HTTPException(
+                status_code=503,
+                detail="Billing webhook provisioning is not configured on this instance.",
+            )
+        raw_body = await request.body()
+        sig_header = (
+            request.headers.get("stripe-signature")
+            or request.headers.get("x-signature")
+            or request.headers.get("x-cachesurgeon-signature")
+            or ""
+        )
+        if not verify_hmac_signature(raw_body, cfg.webhook_secret, sig_header):
+            raise HTTPException(status_code=401, detail="Invalid webhook HMAC signature.")
+        event = json.loads(raw_body.decode("utf-8"))
+        result = provision_from_webhook(event, cfg.vendor_private_key_b64)
+        fp = hashlib.sha256(result["license_key"].encode("utf-8")).hexdigest()[:16]
+        runtime.ledger.record_issued_license(
+            tier=result["tier"],
+            org=result["org"],
+            seats=result["seats"],
+            customer_email=result["customer_email"],
+            key_fingerprint=fp,
+        )
+        return result
+
+    @app.post("/api/demo/simulate")
+    async def demo_simulate(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        return await runtime.run_demo_simulation()
+
+    @app.post("/api/reset")
+    async def reset_telemetry(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        runtime.ledger.clear_all()
+        runtime.surgeon = PrefixSurgeon()
+        runtime.vault = SecretVault()
+        runtime.breaker = CircuitBreaker()
+        snap = runtime.snapshot()
+        runtime.broadcast({"type": "reset", "snapshot": snap})
+        return snap
+
+    @app.get("/api/receipt", response_class=HTMLResponse)
+    async def executive_receipt(request: Request) -> HTMLResponse:
+        _require_admin(request)
+        html = render_executive_receipt_html(
+            org_name=runtime.license.org if runtime.license.tier != "community" else cfg.org_name,
+            tier=runtime.license.tier,
+            summary=runtime.ledger.summary(),
+            incidents=runtime.ledger.recent_incidents(20),
+        )
+        return HTMLResponse(html)
+
+    @app.get("/api/events")
+    async def sse_events(request: Request) -> StreamingResponse:
+        _require_admin(request)
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
+        runtime._subscribers.add(queue)
+
+        async def _stream() -> AsyncIterator[str]:
+            try:
+                yield f"data: {json.dumps({'type': 'init', 'snapshot': runtime.snapshot()})}\n\n"
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        yield f"data: {json.dumps(event)}\n\n"
+                    except asyncio.TimeoutError:
+                        yield ": keepalive\n\n"
+            finally:
+                runtime._subscribers.discard(queue)
+
+        return StreamingResponse(
+            _stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/v1/chat/completions")
+    async def openai_chat_completions(request: Request) -> Response:
+        _require_proxy_key(request)
+        return await runtime.handle_proxy_request(request, incoming_provider="openai")
+
+    @app.post("/v1/messages")
+    async def anthropic_messages(request: Request) -> Response:
+        _require_proxy_key(request)
+        return await runtime.handle_proxy_request(request, incoming_provider="anthropic")
+
+    return app

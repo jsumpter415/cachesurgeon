@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CacheSurgeon — Active AI Agent Savings &amp; Guardrail Control Plane</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/tokens.css">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-sigil" aria-hidden="true">✚</span>
+        <div>
+          <h1 class="brand-name">CacheSurgeon</h1>
+          <p class="brand-tag">Active Prefix-Cache Surgeon • Secret Vault • Loop Circuit Breaker</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span class="tier-pill" id="tier-pill">COMMUNITY</span>
+        <button type="button" id="simulate-btn" class="btn btn-primary">
+          Simulate Agent Attack &amp; Leak
+        </button>
+        <a id="receipt-link" href="/api/receipt" target="_blank" rel="noopener noreferrer" class="btn btn-emerald">
+          Export ROI Receipt
+        </a>
+        <button type="button" id="connect-btn" class="btn btn-secondary">
+          Connect Agents
+        </button>
+        <button type="button" id="license-btn" class="btn btn-secondary">
+          License / Pro
+        </button>
+      </div>
+    </header>
+
+    <main class="main-grid">
+      <!-- Top KPI Breaker Meters -->
+      <section class="meter-strip" aria-label="Live Savings and Security Telemetry">
+        <article class="meter-card meter-emerald">
+          <span class="meter-label">VERIFIED SPEND SAVED</span>
+          <strong class="meter-value" id="kpi-saved">$0.0000</strong>
+          <span class="meter-sub" id="kpi-savings-pct">0.0% bill cut • 0.0ms proxy overhead</span>
+        </article>
+        <article class="meter-card meter-cyan">
+          <span class="meter-label">KV PREFIX CACHE HIT</span>
+          <strong class="meter-value" id="kpi-cache">0.0%</strong>
+          <span class="meter-sub" id="kpi-healed">0 prefixes healed • 0 tokens cached</span>
+        </article>
+        <article class="meter-card meter-coral">
+          <span class="meter-label">THREATS &amp; LEAKS BLOCKED</span>
+          <strong class="meter-value" id="kpi-secrets">0</strong>
+          <span class="meter-sub" id="kpi-threats-sub">0 secrets vaulted • 0 rogue tools blocked</span>
+        </article>
+        <article class="meter-card meter-amber">
+          <span class="meter-label">RUNAWAY LOOPS &amp; TTL</span>
+          <strong class="meter-value" id="kpi-loops">0</strong>
+          <span class="meter-sub" id="kpi-requests">0 turns • 0 ms avg TTFT • 0 TTL tracked</span>
+        </article>
+      </section>
+
+      <!-- Workspace Split: Live Surgery Stream + X-Ray | Guardrail Breaker Rail -->
+      <div class="workspace-split">
+        <section class="surgery-column" aria-label="Live Surgery Stream and Prefix X-Ray">
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Live Agent Surgery Stream</h2>
+                <p class="panel-sub">Click any proxied turn to inspect raw vs. healed prefix bytes.</p>
+              </div>
+              <button type="button" id="reset-btn" class="btn btn-ghost">Reset Ledger</button>
+            </div>
+            <div class="table-wrap">
+              <table class="telemetry-table">
+                <thead>
+                  <tr>
+                    <th>Model / Route</th>
+                    <th>Cache</th>
+                    <th>Cost / Saved</th>
+                    <th>Surgery &amp; Guardrails</th>
+                    <th>TTFT / Overhead</th>
+                  </tr>
+                </thead>
+                <tbody id="requests-body">
+                  <tr>
+                    <td colspan="5" class="empty-cell">
+                      No proxied agent traffic yet. Click <strong>Simulate Agent Attack &amp; Leak</strong> or point Codex, Claude Code, or Horizon Zero at <code>http://127.0.0.1:8787</code>.
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Prefix-Diff X-Ray Inspector</h2>
+                <p class="panel-sub" id="xray-meta">Select a request above to inspect prefix hash healing.</p>
+              </div>
+              <span class="status-tag" id="xray-status">STANDBY</span>
+            </div>
+            <div class="xray-grid">
+              <div class="xray-box">
+                <div class="xray-label">RAW INBOUND PREFIX <code id="xray-raw-hash">—</code></div>
+                <pre class="xray-code" id="xray-raw">Waiting for traffic...</pre>
+              </div>
+              <div class="xray-box xray-box-healed">
+                <div class="xray-label">HEALED OUTBOUND PREFIX <code id="xray-healed-hash">—</code></div>
+                <pre class="xray-code" id="xray-healed">Waiting for traffic...</pre>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <aside class="breaker-column" aria-label="Guardrail Breakers and Incident Audit">
+          <form class="panel breaker-form" id="policy-form">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Guardrail Breaker Panel</h2>
+                <p class="panel-sub">Live in-flight policy applied to every turn.</p>
+              </div>
+              <span class="status-tag status-live" id="policy-saved-tag">LIVE</span>
+            </div>
+
+            <label class="toggle-row">
+              <span>Prefix-Cache Surgeon (Tool Sort + Timestamp Move)</span>
+              <input type="checkbox" id="pol-surgeon" checked>
+            </label>
+
+            <label class="toggle-row">
+              <span>Anthropic Ephemeral Cache Breakpoints</span>
+              <input type="checkbox" id="pol-anthropic" checked>
+            </label>
+
+            <label class="toggle-row">
+              <span>Net-Savings 5-Min TTL Cache Warmer</span>
+              <input type="checkbox" id="pol-ttl" checked>
+            </label>
+
+            <label class="field-row">
+              <span>Secret &amp; PII Egress Vault</span>
+              <select id="pol-vault" class="control-input">
+                <option value="reversible">Reversible Vault (Scrub + Re-hydrate)</option>
+                <option value="redact">Strict Permanent Redaction</option>
+                <option value="off">Disabled</option>
+              </select>
+            </label>
+
+            <label class="field-row">
+              <span>In-Flight Tool-Call / MCP Firewall</span>
+              <select id="pol-firewall" class="control-input">
+                <option value="block">Block Destructive Calls (rm -rf / DROP TABLE)</option>
+                <option value="audit">Audit Log Only</option>
+                <option value="off">Disabled</option>
+              </select>
+            </label>
+
+            <label class="field-row">
+              <span>Runaway Loop Circuit Breaker</span>
+              <select id="pol-breaker" class="control-input">
+                <option value="pivot">Autonomous Pivot Injection</option>
+                <option value="trip">Hard Trip (HTTP 429 Stop)</option>
+                <option value="warn">Warn Header Only</option>
+              </select>
+            </label>
+
+            <div class="two-up">
+              <label class="field-row">
+                <span>Loop Repeat Cap</span>
+                <input type="number" id="pol-repeats" class="control-input" min="2" max="20" value="3">
+              </label>
+              <label class="field-row">
+                <span>Session Cap (USD)</span>
+                <input type="number" id="pol-budget" class="control-input" min="0.05" step="any" value="5.00">
+              </label>
+            </div>
+
+            <label class="field-row">
+              <span>Smart Cascade &amp; 429 Failover</span>
+              <select id="pol-cascade" class="control-input">
+                <option value="same_family">Same-Family Safe Downgrade (Recommended)</option>
+                <option value="local_fallback">429 Cloud → Local Ollama Failover</option>
+                <option value="auto">Auto Routine Cascade + Local Failover</option>
+                <option value="off">Pass-Through Only</option>
+              </select>
+            </label>
+
+            <button type="submit" class="btn btn-primary btn-full">Apply Breaker Policy</button>
+          </form>
+
+          <div class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Security &amp; Breaker Incidents</h2>
+                <p class="panel-sub">Compliance log (zero raw secrets persisted).</p>
+              </div>
+              <span class="status-tag" id="incident-count">0</span>
+            </div>
+            <ul class="incident-list" id="incident-list">
+              <li class="empty-item">No incidents recorded yet.</li>
+            </ul>
+          </div>
+        </aside>
+      </div>
+    </main>
+  </div>
+
+  <!-- Connect Agents Dialog -->
+  <dialog id="connect-dialog" class="modal-dialog" aria-labelledby="connect-title">
+    <div class="dialog-body">
+      <div class="dialog-head">
+        <h2 id="connect-title">Connect Any Agent in 10 Seconds</h2>
+        <button type="button" class="btn btn-secondary" data-close-dialog="connect-dialog">Close</button>
+      </div>
+      <p class="dialog-copy">Point any autonomous coding agent at CacheSurgeon with a single environment variable—zero code changes.</p>
+      <div class="snippet-stack">
+        <div class="snippet-block">
+          <span class="snippet-label">Codex / OpenAI / Cursor / Product Behavior Investigator</span>
+          <pre class="xray-code">export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"</pre>
+        </div>
+        <div class="snippet-block">
+          <span class="snippet-label">Claude Code / Anthropic SDK</span>
+          <pre class="xray-code">export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"</pre>
+        </div>
+        <div class="snippet-block">
+          <span class="snippet-label">Horizon Zero (Local Ollama + 429 Failover)</span>
+          <pre class="xray-code">export OLLAMA_BASE_URL="http://127.0.0.1:8787/v1"</pre>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- License & Commercial Tier Dialog -->
+  <dialog id="license-dialog" class="modal-dialog" aria-labelledby="license-title">
+    <div class="dialog-body">
+      <div class="dialog-head">
+        <h2 id="license-title">CacheSurgeon Licensing (Open-Core)</h2>
+        <button type="button" class="btn btn-secondary" data-close-dialog="license-dialog">Close</button>
+      </div>
+      <p class="dialog-copy" id="license-summary">
+        Active Tier: COMMUNITY • Offline Ed25519 signed keys (zero DRM phone-home for air-gapped teams).
+      </p>
+      <form id="license-form" class="license-form">
+        <label class="field-row">
+          <span>Signed License Key (CS-PRO-... / CS-TEAM-...)</span>
+          <textarea id="license-key-input" class="control-input" rows="3" placeholder="Paste signed Ed25519 license key..."></textarea>
+        </label>
+        <label class="field-row">
+          <span>Optional Public Key (Base64URL — for self-issued test keys)</span>
+          <input type="text" id="license-pub-input" class="control-input" placeholder="Leave blank to use server CACHESURGEON_PUBLIC_KEY_B64">
+        </label>
+        <p class="dialog-copy" id="license-feedback"></p>
+        <button type="submit" class="btn btn-emerald">Activate License Key</button>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Admin Token Unlock Dialog (shown only when CACHESURGEON_ADMIN_TOKEN is enabled) -->
+  <dialog id="auth-dialog" class="modal-dialog" aria-labelledby="auth-title">
+    <div class="dialog-body">
+      <div class="dialog-head">
+        <h2 id="auth-title">Production Admin Authentication</h2>
+      </div>
+      <p class="dialog-copy">This CacheSurgeon instance requires <code>CACHESURGEON_ADMIN_TOKEN</code> to view telemetry and update breaker policies.</p>
+      <form id="auth-form" class="license-form">
+        <label class="field-row">
+          <span>Admin Token</span>
+          <input type="password" id="auth-token-input" class="control-input" placeholder="Paste CACHESURGEON_ADMIN_TOKEN..." required>
+        </label>
+        <p class="dialog-copy" id="auth-feedback"></p>
+        <button type="submit" class="btn btn-primary">Unlock Cockpit</button>
+      </form>
+    </div>
+  </dialog>
+
+  <script src="/static/app.js" type="module"></script>
+</body>
+</html>

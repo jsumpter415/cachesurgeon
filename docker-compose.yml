@@ -1,0 +1,21 @@
+services:
+  cachesurgeon:
+    build: .
+    ports:
+      - "8787:8787"
+    environment:
+      - CACHESURGEON_DATA_DIR=/data
+      - CACHESURGEON_ORG_NAME=${CACHESURGEON_ORG_NAME:-Engineering Team}
+      - CACHESURGEON_OPENAI_UPSTREAM=${CACHESURGEON_OPENAI_UPSTREAM:-https://api.openai.com/v1}
+      - CACHESURGEON_ANTHROPIC_UPSTREAM=${CACHESURGEON_ANTHROPIC_UPSTREAM:-https://api.anthropic.com}
+      - CACHESURGEON_OLLAMA_UPSTREAM=${CACHESURGEON_OLLAMA_UPSTREAM:-http://host.docker.internal:11434/v1}
+      - CACHESURGEON_ADMIN_TOKEN=${CACHESURGEON_ADMIN_TOKEN:-}
+      - CACHESURGEON_PROXY_API_KEYS=${CACHESURGEON_PROXY_API_KEYS:-}
+      - CACHESURGEON_PUBLIC_KEY_B64=${CACHESURGEON_PUBLIC_KEY_B64:-}
+      - CACHESURGEON_LICENSE_KEY=${CACHESURGEON_LICENSE_KEY:-}
+    volumes:
+      - cachesurgeon_data:/data
+    restart: unless-stopped
+
+volumes:
+  cachesurgeon_data:

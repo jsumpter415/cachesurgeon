@@ -1,0 +1,71 @@
+/* CacheSurgeon Public Landing Site — Swiss Clinical Operating Theater Tokens
+ * Palette: Warm bone-paper archival surfaces + surgical charcoal ink + scrub-teal + arterial vermilion
+ * Typography: Instrument Serif + Space Grotesk + JetBrains Mono (fluid clamp() only)
+ * Spacing: Strict base-4 / base-8 rhythm
+ */
+
+:root {
+  /* Archival Paper Surfaces */
+  --paper-0: oklch(0.965 0.008 88);
+  --paper-1: oklch(0.935 0.01 88);
+  --paper-2: oklch(0.90 0.012 88);
+  --paper-card: oklch(0.985 0.005 88);
+
+  /* Obsidian Operating Theater Inset */
+  --theater-0: oklch(0.14 0.014 245);
+  --theater-1: oklch(0.19 0.016 245);
+  --theater-border: oklch(0.31 0.018 245);
+  --theater-ink: oklch(0.94 0.008 88);
+  --theater-muted: oklch(0.72 0.014 245);
+
+  /* Clinical Borders */
+  --rule-subtle: oklch(0.83 0.012 88);
+  --rule-strong: oklch(0.24 0.015 245);
+
+  /* Primary Inks (WCAG AAA on paper) */
+  --ink-0: oklch(0.16 0.015 245);
+  --ink-1: oklch(0.34 0.015 245);
+  --ink-2: oklch(0.46 0.014 245);
+
+  /* Surgical Signal Accents */
+  --teal: oklch(0.46 0.115 186);
+  --teal-bright: oklch(0.76 0.13 182);
+  --teal-wash: oklch(0.92 0.035 186);
+  --vermilion: oklch(0.53 0.2 26);
+  --vermilion-bright: oklch(0.73 0.18 26);
+  --vermilion-wash: oklch(0.93 0.04 26);
+  --ochre: oklch(0.58 0.14 72);
+  --ochre-bright: oklch(0.82 0.15 76);
+
+  /* Typography */
+  --font-display: "Instrument Serif", "Iowan Old Style", Georgia, serif;
+  --font-sans: "Space Grotesk", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, monospace;
+
+  /* Fluid Modular Typography Scale (zero static px font sizes) */
+  --text-xs: clamp(0.75rem, 0.7rem + 0.25vw, 0.875rem);
+  --text-sm: clamp(0.875rem, 0.8rem + 0.35vw, 1rem);
+  --text-base: clamp(1rem, 0.95rem + 0.25vw, 1.125rem);
+  --text-lg: clamp(1.125rem, 1rem + 0.6vw, 1.5rem);
+  --text-xl: clamp(1.5rem, 1.25rem + 1.25vw, 2.25rem);
+  --text-2xl: clamp(2rem, 1.5rem + 2.5vw, 3.5rem);
+  --text-display: clamp(2.75rem, 2rem + 3.75vw, 5rem);
+
+  /* Strict Base-4 / Base-8 Spacing Scale */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-12: 3rem;
+  --space-16: 4rem;
+  --space-24: 6rem;
+
+  /* Geometry & Touch Target */
+  --radius-sm: 0.25rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --touch-target: 2.75rem;
+  --focus-ring: 0 0 0 0.1875rem oklch(0.46 0.115 186 / 0.5);
+}

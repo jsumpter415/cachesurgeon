@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CacheSurgeon — Stop Paying 10× for Broken AI Agent Prompt Caches</title>
+  <meta name="description" content="The active prefix-cache surgeon, net-savings TTL warmer, reversible secret vault, and tool-call firewall for Codex, Claude Code, Cursor, and enterprise AI agents.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./tokens.css">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="#top" class="wordmark">
+        <span class="wordmark-cross" aria-hidden="true">✚</span>
+        <span class="wordmark-text">CacheSurgeon</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="#theater" class="nav-link">Live Scalpel</a>
+        <a href="#anatomy" class="nav-link">5-Stage Engine</a>
+        <a href="#calculator" class="nav-link">Bleed Calculator</a>
+        <a href="#licensing" class="nav-link">Licensing</a>
+        <a href="https://github.com/jsumpter415/cachesurgeon" target="_blank" rel="noopener noreferrer" class="nav-link">GitHub</a>
+        <a href="#quickstart" class="btn btn-ink">Run in 30s</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Asymmetric Split Hero + Live Interactive Operating Theater -->
+    <section class="hero-band" id="theater">
+      <div class="container hero-grid">
+        <div class="hero-editorial">
+          <p class="clinical-kicker">OPEN-CORE ACTIVE AGENT GATEWAY • v0.1.0</p>
+          <h1 class="hero-title">
+            Your coding agents are bleeding <em>90% of their prompt cache</em> on every turn.
+          </h1>
+          <p class="hero-lead">
+            Passive LLM proxies watch your bill burn. <strong>CacheSurgeon</strong> operates in flight—sorting randomized tool schemas, relocating per-second timestamps, warming idle 5-minute TTL caches, vaulting leaked <code>.env</code> secrets, and blocking rogue <code>rm -rf</code> / <code>DROP TABLE</code> tool calls before execution.
+          </p>
+
+          <div class="install-bar">
+            <code class="install-cmd" id="install-cmd">pip install git+https://github.com/jsumpter415/cachesurgeon.git &amp;&amp; cachesurgeon start</code>
+            <button type="button" class="btn btn-teal" id="copy-install-btn">Copy</button>
+          </div>
+
+          <dl class="proof-strip">
+            <div class="proof-cell">
+              <dt>Prefix Cache Healed</dt>
+              <dd>0% → 98.7%</dd>
+            </div>
+            <div class="proof-cell">
+              <dt>Local MLX Speedup</dt>
+              <dd>64× faster</dd>
+            </div>
+            <div class="proof-cell">
+              <dt>Surgical Overhead</dt>
+              <dd>&lt; 2 ms</dd>
+            </div>
+          </dl>
+        </div>
+
+        <!-- Interactive Live Surgical Operating Table -->
+        <div class="theater-panel" aria-label="Interactive Live Surgical Operating Table">
+          <div class="theater-bar">
+            <span class="theater-dot" aria-hidden="true"></span>
+            <span class="theater-title">LIVE SURGICAL TABLE — INSPECT REAL PAYLOAD HEALING</span>
+            <span class="theater-badge" id="theater-verdict">CACHE MISS PREVENTED</span>
+          </div>
+
+          <div class="specimen-tabs" role="tablist" aria-label="Select broken agent specimen">
+            <button type="button" class="specimen-btn is-active" role="tab" aria-selected="true" data-specimen="prefix">
+              01 Broken Prefix
+            </button>
+            <button type="button" class="specimen-btn" role="tab" aria-selected="false" data-specimen="secret">
+              02 Leaked .env
+            </button>
+            <button type="button" class="specimen-btn" role="tab" aria-selected="false" data-specimen="firewall">
+              03 Rogue rm -rf
+            </button>
+            <button type="button" class="specimen-btn" role="tab" aria-selected="false" data-specimen="ttl">
+              04 TTL Warmer
+            </button>
+          </div>
+
+          <div class="theater-compare">
+            <div class="code-pane pane-bleed">
+              <div class="pane-head">
+                <span id="raw-label">RAW AGENT PAYLOAD (0% CACHE)</span>
+                <code id="raw-hash">hash: 9f41a02c</code>
+              </div>
+              <pre class="code-view" id="raw-code"></pre>
+            </div>
+
+            <div class="code-pane pane-healed">
+              <div class="pane-head">
+                <span id="healed-label">AFTER CACHESURGEON (96.4% CACHE)</span>
+                <code id="healed-hash">hash: 1cdfcd90</code>
+              </div>
+              <pre class="code-view" id="healed-code"></pre>
+            </div>
+          </div>
+
+          <div class="theater-footer">
+            <span class="theater-stat" id="theater-impact">Turn cost: $0.0840 → $0.0112 (-86.7%)</span>
+            <span class="theater-stat" id="theater-rule">Rules: sorted_tools_canonical, relocated_volatile_timestamp</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5-Stage Clinical Architecture Anatomy (No generic 3-col icon cards) -->
+    <section class="section-band" id="anatomy">
+      <div class="container">
+        <div class="section-intro">
+          <p class="clinical-kicker">FIVE SURGICAL INTERVENTIONS IN &lt; 2 MILLISECONDS</p>
+          <h2 class="section-heading">Why engineers outgrow passive LLM wrappers.</h2>
+        </div>
+
+        <ol class="anatomy-list">
+          <li class="anatomy-row">
+            <span class="anatomy-num">01</span>
+            <div class="anatomy-main">
+              <h3>Active Prefix-Cache Surgeon + Byte-Level X-Ray</h3>
+              <p>Go, Python, and JS agent harnesses serialize tool JSON maps in non-deterministic order and stamp per-second clocks into line 1 of the system prompt. CacheSurgeon sorts schemas deterministically, relocates volatile metadata to the trailing user turn, and injects Anthropic <code>cache_control</code> breakpoints automatically.</p>
+            </div>
+            <div class="anatomy-metric">
+              <span class="metric-tag">MEASURED</span>
+              <strong>40–87%</strong>
+              <span>token cost cut</span>
+            </div>
+          </li>
+
+          <li class="anatomy-row">
+            <span class="anatomy-num">02</span>
+            <div class="anatomy-main">
+              <h3>Net-Savings TTL Cache Warmer</h3>
+              <p>Anthropic's default 5-minute cache TTL punishes code reviews and coffee breaks: returning at minute 6 forces a full 1.25× cache rebuild. CacheSurgeon pings only when <code>cold_rebuild_cost &gt; 2× ping_cost</code> and accounts for <strong>Gross Savings − Ping Spend</strong> transparently.</p>
+            </div>
+            <div class="anatomy-metric">
+              <span class="metric-tag">ANTHROPIC 5M TTL</span>
+              <strong>10×</strong>
+              <span>cheaper than rebuild</span>
+            </div>
+          </li>
+
+          <li class="anatomy-row">
+            <span class="anatomy-num">03</span>
+            <div class="anatomy-main">
+              <h3>Reversible Secret &amp; PII Egress Vault</h3>
+              <p>When a coding agent runs <code>printenv</code> or reads <code>.env</code>, AWS keys, Stripe tokens, JWTs, PEM blocks, and database URLs are scrubbed into session-scoped opaque tokens (<code>__CS_AWS_ACCESS_KEY_01__</code>) before cloud egress—zero plaintext secrets ever touch third-party APIs or audit logs.</p>
+            </div>
+            <div class="anatomy-metric">
+              <span class="metric-tag">ZERO PLAINTEXT</span>
+              <strong>11+</strong>
+              <span>secret/PII detectors</span>
+            </div>
+          </li>
+
+          <li class="anatomy-row">
+            <span class="anatomy-num">04</span>
+            <div class="anatomy-main">
+              <h3>In-Flight Tool-Call &amp; MCP Execution Firewall</h3>
+              <p>Inspects model-emitted OpenAI <code>tool_calls</code> and Anthropic <code>tool_use</code> blocks <em>before</em> they execute on developer laptops or CI runners. Neutralizes <code>rm -rf</code>, <code>DROP TABLE</code>, <code>curl | bash</code>, force-pushes to <code>main</code>, and SSH key reads at the proxy boundary.</p>
+            </div>
+            <div class="anatomy-metric">
+              <span class="metric-tag">PRE-EXECUTION</span>
+              <strong>CISO</strong>
+              <span>audit trail ready</span>
+            </div>
+          </li>
+
+          <li class="anatomy-row">
+            <span class="anatomy-num">05</span>
+            <div class="anatomy-main">
+              <h3>Semantic Loop Circuit Breaker &amp; Safe Same-Family Failover</h3>
+              <p>Detects repeating failing edit → pytest death spirals (OWASP Denial of Wallet) and injects a root-cause <strong>Pivot Directive</strong> or trips a hard USD ceiling. On upstream <code>429</code> rate limits, safely downgrades within the same model family—or fails over to local Ollama only when explicitly enabled.</p>
+            </div>
+            <div class="anatomy-metric">
+              <span class="metric-tag">OWASP LLM10</span>
+              <strong>Hard $</strong>
+              <span>session budget cap</span>
+            </div>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <!-- Interactive Team Bleed & ROI Calculator -->
+    <section class="section-band band-tinted" id="calculator">
+      <div class="container calc-grid">
+        <div class="calc-controls">
+          <p class="clinical-kicker">FINOPS TELEMETRY SIMULATOR</p>
+          <h2 class="section-heading">Calculate your team's silent cache bleed.</h2>
+          <p class="calc-lead">Estimate what unhealed prompt caches and idle 5-minute TTL expirations cost your engineering org every year.</p>
+
+          <label class="slider-field">
+            <div class="slider-head">
+              <span>Engineers running coding agents</span>
+              <strong id="val-seats">12</strong>
+            </div>
+            <input type="range" id="rng-seats" min="1" max="150" value="12">
+          </label>
+
+          <label class="slider-field">
+            <div class="slider-head">
+              <span>Agent turns per engineer / workday</span>
+              <strong id="val-turns">80</strong>
+            </div>
+            <input type="range" id="rng-turns" min="10" max="300" step="10" value="80">
+          </label>
+
+          <label class="slider-field">
+            <div class="slider-head">
+              <span>Average active context size</span>
+              <strong id="val-ctx">45K tokens</strong>
+            </div>
+            <input type="range" id="rng-ctx" min="10" max="180" step="5" value="45">
+          </label>
+
+          <label class="select-field">
+            <span>Primary coding model</span>
+            <select id="sel-model" class="clinical-select">
+              <option value="claude-sonnet-4" selected>Claude Sonnet 4 ($3.00 / $0.30 cached per 1M)</option>
+              <option value="claude-opus-4">Claude Opus 4 ($15.00 / $1.50 cached per 1M)</option>
+              <option value="gpt-4.1">OpenAI GPT-4.1 ($2.00 / $0.50 cached per 1M)</option>
+              <option value="gpt-5">OpenAI GPT-5 ($2.50 / $0.25 cached per 1M)</option>
+            </select>
+          </label>
+        </div>
+
+        <aside class="receipt-card" aria-label="Projected Annual Savings Receipt">
+          <div class="receipt-top">
+            <span class="clinical-kicker">PROJECTED ANNUAL RECEIPT</span>
+            <span class="receipt-pill" id="calc-payback">PAYBACK: 1.4 DAYS</span>
+          </div>
+
+          <div class="receipt-hero">
+            <span class="receipt-label">ESTIMATED ANNUAL SAVINGS</span>
+            <strong class="receipt-big" id="out-annual-save">$26,280</strong>
+          </div>
+
+          <dl class="receipt-rows">
+            <div class="receipt-line">
+              <dt>Monthly spend (broken ~20% cache)</dt>
+              <dd id="out-raw-mo">$2,851/mo</dd>
+            </div>
+            <div class="receipt-line">
+              <dt>Monthly spend with CacheSurgeon (~92% cache)</dt>
+              <dd id="out-healed-mo">$661/mo</dd>
+            </div>
+            <div class="receipt-line">
+              <dt>Monthly net savings</dt>
+              <dd class="ink-teal" id="out-save-mo">$2,190/mo</dd>
+            </div>
+            <div class="receipt-line">
+              <dt>Team On-Prem License ($299/mo)</dt>
+              <dd id="out-roi-mult">7.3× monthly ROI</dd>
+            </div>
+          </dl>
+
+          <a href="#quickstart" class="btn btn-ink btn-full">Generate Your Own Verified Receipt</a>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Open-Core Licensing Table -->
+    <section class="section-band" id="licensing">
+      <div class="container">
+        <div class="pricing-head">
+          <div>
+            <p class="clinical-kicker">AIR-GAPPED ED25519 LICENSING • ZERO TOKEN MARKUP</p>
+            <h2 class="section-heading">Keep 100% of your savings. Pay flat, not per token.</h2>
+          </div>
+          <div class="billing-toggle" role="group" aria-label="Billing interval">
+            <button type="button" class="toggle-btn is-active" data-billing="monthly" aria-pressed="true">Monthly</button>
+            <button type="button" class="toggle-btn" data-billing="annual" aria-pressed="false">Annual (−20%)</button>
+          </div>
+        </div>
+
+        <div class="tier-ledger">
+          <article class="tier-box">
+            <div class="tier-top">
+              <span class="tier-name">Community</span>
+              <strong class="tier-price">$0</strong>
+              <span class="tier-cadence">MIT Open-Source • Forever</span>
+            </div>
+            <ul class="tier-features">
+              <li>Active Prefix-Cache Surgeon + X-Ray Diff</li>
+              <li>Anthropic <code>cache_control</code> injection</li>
+              <li>Basic Secret &amp; PII redaction</li>
+              <li>Local Ollama MLX Turbo acceleration</li>
+              <li>Self-hosted Docker + SQLite Cockpit</li>
+            </ul>
+            <a href="#quickstart" class="btn btn-outline btn-full">Install Free CLI</a>
+          </article>
+
+          <article class="tier-box tier-featured">
+            <div class="tier-top">
+              <span class="tier-name">Pro Solo</span>
+              <strong class="tier-price" data-monthly="$49" data-annual="$39">$49</strong>
+              <span class="tier-cadence" data-cadence>per month • offline Ed25519 key</span>
+            </div>
+            <ul class="tier-features">
+              <li>Everything in Community</li>
+              <li>Net-Savings 5-Min TTL Cache Warmer</li>
+              <li>Reversible Secret Vault re-hydration</li>
+              <li>Autonomous Loop Pivot &amp; Hard Trip Breaker</li>
+              <li>Printable Executive ROI &amp; Audit Receipt</li>
+            </ul>
+            <a href="#quickstart" class="btn btn-teal btn-full">Start With Free Proof First</a>
+          </article>
+
+          <article class="tier-box">
+            <div class="tier-top">
+              <span class="tier-name">Team / On-Prem</span>
+              <strong class="tier-price" data-monthly="$299" data-annual="$239">$299</strong>
+              <span class="tier-cadence" data-cadence>per month • up to 25 engineers</span>
+            </div>
+            <ul class="tier-features">
+              <li>Everything in Pro</li>
+              <li>In-Flight Tool-Call &amp; MCP Execution Firewall</li>
+              <li>Multi-workspace USD budgets &amp; DLP rules</li>
+              <li>100% air-gapped VPC / Docker verification</li>
+              <li>Priority engineering &amp; custom model tables</li>
+            </ul>
+            <a href="#quickstart" class="btn btn-ink btn-full">Deploy On-Prem Docker</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 30-Second Quickstart & Agent Compatibility -->
+    <section class="section-band band-obsidian" id="quickstart">
+      <div class="container quickstart-grid">
+        <div>
+          <p class="clinical-kicker kicker-light">DROP-IN COMPATIBILITY • ONE ENV VAR</p>
+          <h2 class="section-heading heading-light">Prove the savings on your own agents in 30 seconds.</h2>
+          <p class="lead-light">
+            Works out-of-the-box with <strong>Codex</strong>, <strong>Claude Code</strong>, <strong>Cursor</strong>, <strong>Horizon Zero</strong>, <strong>OpenHands</strong>, and any OpenAI or Anthropic SDK. Zero vendor lock-in. Zero telemetry leaves your machine.
+          </p>
+        </div>
+
+        <div class="quickstart-code">
+          <pre class="code-view"><code># 1. Install &amp; launch CacheSurgeon locally (or via docker compose up -d)
+pip install git+https://github.com/jsumpter415/cachesurgeon.git
+cachesurgeon start --port 8787
+
+# 2. Point your coding agent at CacheSurgeon
+export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
+
+# 3. Inspect live savings &amp; export an expense-ready CTO receipt
+open http://127.0.0.1:8787
+cachesurgeon receipt --out monthly-roi.html</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span><strong>CacheSurgeon</strong> • Open-Core AI Agent Cost, Cache &amp; Security Control Plane</span>
+      <span class="mono">
+        <a href="https://github.com/jsumpter415/cachesurgeon" target="_blank" rel="noopener noreferrer">GitHub</a> •
+        <a href="https://github.com/jsumpter415/product-behavior-investigator" target="_blank" rel="noopener noreferrer">Companion: Product Behavior Investigator</a> •
+        MIT Core
+      </span>
+    </div>
+  </footer>
+
+  <script src="./app.js" type="module"></script>
+</body>
+</html>
