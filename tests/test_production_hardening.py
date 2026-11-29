@@ -92,9 +92,10 @@ def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Pa
         assert "cachesurgeon_requests_total" in prom.text
         assert "cachesurgeon_proxy_overhead_ms" in prom.text
 
-        # Billing webhook rejects bad signature and mints valid Ed25519 key on valid Stripe HMAC
+        # Billing webhook rejects bad signature, supports multi-v1 rotation, mints valid Ed25519 key, and deduplicates retries
         stripe_payload = json.dumps(
             {
+                "id": "evt_test_idempotency_001",
                 "type": "checkout.session.completed",
                 "data": {
                     "object": {
@@ -114,10 +115,12 @@ def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Pa
 
         ts = "1700000000"
         sig = hmac.new(webhook_secret.encode(), f"{ts}.".encode() + stripe_payload, hashlib.sha256).hexdigest()
+        # Simulate Stripe secret rotation sending an old v1 alongside the active v1
+        rotated_header = f"t={ts},v1=oldrotatedsig000,v1={sig}"
         ok = client.post(
             "/api/webhooks/billing",
             content=stripe_payload,
-            headers={"Stripe-Signature": f"t={ts},v1={sig}"},
+            headers={"Stripe-Signature": rotated_header},
         )
         assert ok.status_code == 200
         minted = ok.json()
@@ -125,6 +128,16 @@ def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Pa
         assert minted["tier"] == "team"
         assert minted["org"] == "Hyperion Labs"
         assert minted["seats"] == 20
+
+        # Replay of the exact same Stripe event ID is deduplicated idempotently
+        dup = client.post(
+            "/api/webhooks/billing",
+            content=stripe_payload,
+            headers={"Stripe-Signature": rotated_header},
+        )
+        assert dup.status_code == 200
+        assert dup.json()["duplicate"] is True
+        assert dup.json()["provisioned"] is False
 
         verified = verify_license_key(minted["license_key"], pub)
         assert verified.valid is True

@@ -32,16 +32,25 @@ def verify_hmac_signature(
         return False
     sig = signature_header.strip()
 
-    # Stripe format: t=<unix_ts>,v1=<hex_hmac_of_t.body>
+    # Stripe format: t=<unix_ts>,v1=<hex_hmac_of_t.body>[,v1=<rotated_sig>]
     if "t=" in sig and "v1=" in sig:
-        parts = dict(item.split("=", 1) for item in sig.split(",") if "=" in item)
-        ts = parts.get("t", "")
-        v1 = parts.get("v1", "")
-        if not ts or not v1:
+        ts = ""
+        v1_sigs: list[str] = []
+        for item in sig.split(","):
+            if "=" not in item:
+                continue
+            k, v = item.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if k == "t" and not ts:
+                ts = v
+            elif k == "v1" and v:
+                v1_sigs.append(v)
+        if not ts or not v1_sigs:
             return False
         signed_payload = f"{ts}.".encode("utf-8") + raw_body
         expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, v1)
+        return any(hmac.compare_digest(expected, candidate) for candidate in v1_sigs)
 
     # Plain hex HMAC-SHA256 (LemonSqueezy `X-Signature` or `X-CacheSurgeon-Signature`)
     cleaned = sig.removeprefix("sha256=")
@@ -148,6 +157,7 @@ def _is_resend_sandbox(email_from: str) -> bool:
 def _build_license_email(
     provisioned: dict[str, Any],
     sandbox_owner_alert: bool,
+    billing_portal_url: str = "",
 ) -> tuple[str, str, str]:
     """Returns (subject, text_body, html_body) for either direct customer delivery or owner alert."""
     tier_upper = str(provisioned.get("tier", "pro")).upper()
@@ -181,6 +191,15 @@ def _build_license_email(
         return subject, text, html_body
 
     action_word = "Renewed" if is_renewal else "Ready"
+    portal_text = (
+        f"Manage subscription & invoices: {billing_portal_url}\n" if billing_portal_url else ""
+    )
+    portal_html = (
+        f"<p style=\"margin:14px 0 0;font-size:13px;\"><a href=\"{html.escape(billing_portal_url)}\" "
+        "style=\"color:#0f766e;font-weight:600;\">Manage your subscription, payment method &amp; invoices →</a></p>"
+        if billing_portal_url
+        else ""
+    )
     subject = f"Your CacheSurgeon {tier_upper} License Key is {action_word}"
     text = (
         f"Thank you for choosing CacheSurgeon ({tier_upper} — {org}, {seats} seat(s), valid {valid_days} days).\n\n"
@@ -189,7 +208,8 @@ def _build_license_email(
         "  1. Open your CacheSurgeon Cockpit (http://127.0.0.1:8787) -> Activate License -> paste key.\n"
         "  2. Or set CACHESURGEON_LICENSE_KEY in your Docker / .env configuration.\n\n"
         "Zero phone-home DRM: CacheSurgeon verifies your key 100% locally.\n"
-        "Docs & upgrades: https://github.com/jsumpter415/cachesurgeon\n"
+        f"{portal_text}"
+        "Docs & upgrades: https://cachesurgeon.com\n"
     )
     html_body = (
         "<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:600px;color:#111827;line-height:1.5;\">"
@@ -203,6 +223,7 @@ def _build_license_email(
         "<li>Or export <code>CACHESURGEON_LICENSE_KEY</code> in your Docker / <code>.env</code> deployment.</li>"
         "</ol>"
         "<p style=\"color:#475569;font-size:13px;\">100% offline Ed25519 verification — no telemetry or phone-home DRM required.</p>"
+        f"{portal_html}"
         "</div>"
     )
     return subject, text, html_body
@@ -214,6 +235,7 @@ async def send_license_email(
     resend_api_key: str,
     email_from: str,
     owner_email: str = "",
+    billing_portal_url: str = "",
     client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     """Delivers the minted Ed25519 license key via Resend (direct to buyer or owner-alert in sandbox mode)."""
@@ -254,7 +276,9 @@ async def send_license_email(
             }
 
     subject, text_body, html_body = _build_license_email(
-        provisioned, sandbox_owner_alert=(mode == "owner_alert")
+        provisioned,
+        sandbox_owner_alert=(mode == "owner_alert"),
+        billing_portal_url=billing_portal_url,
     )
     payload: dict[str, Any] = {
         "from": email_from,

@@ -178,6 +178,9 @@ class CacheSurgeonSettings(BaseModel):
     owner_email: str = Field(
         default_factory=lambda: os.environ.get("CACHESURGEON_OWNER_EMAIL", "").strip()
     )
+    billing_portal_url: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_BILLING_PORTAL_URL", "").strip()
+    )
     policy: GuardrailPolicy = Field(default_factory=GuardrailPolicy)
 
     @property

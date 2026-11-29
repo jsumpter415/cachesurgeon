@@ -865,9 +865,18 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         if not verify_hmac_signature(raw_body, cfg.webhook_secret, sig_header):
             raise HTTPException(status_code=401, detail="Invalid webhook HMAC signature.")
         event = json.loads(raw_body.decode("utf-8"))
+        event_id = str(event.get("id") or "").strip()
+        event_type = str(event.get("type") or "").strip()
         result = provision_from_webhook(event, cfg.vendor_private_key_b64)
         if result.get("ignored") or not result.get("provisioned"):
             return result
+        if event_id and not runtime.ledger.claim_webhook_event(event_id, event_type):
+            return {
+                "provisioned": False,
+                "duplicate": True,
+                "event_id": event_id,
+                "event_type": event_type,
+            }
         fp = hashlib.sha256(result["license_key"].encode("utf-8")).hexdigest()[:16]
         runtime.ledger.record_issued_license(
             tier=result["tier"],
@@ -875,12 +884,14 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             seats=result["seats"],
             customer_email=result["customer_email"],
             key_fingerprint=fp,
+            event_id=event_id,
         )
         result["email_delivery"] = await send_license_email(
             result,
             resend_api_key=cfg.resend_api_key,
             email_from=cfg.email_from,
             owner_email=cfg.owner_email,
+            billing_portal_url=cfg.billing_portal_url,
         )
         return result
 

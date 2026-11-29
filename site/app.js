@@ -195,6 +195,9 @@ document.querySelectorAll(".toggle-btn").forEach((btn) => {
     document.querySelectorAll("[data-monthly]").forEach((el) => {
       el.textContent = mode === "annual" ? el.dataset.annual : el.dataset.monthly;
     });
+    document.querySelectorAll("[data-monthly-url]").forEach((el) => {
+      el.href = mode === "annual" ? el.dataset.annualUrl : el.dataset.monthlyUrl;
+    });
   });
 });
 

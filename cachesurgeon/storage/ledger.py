@@ -79,7 +79,14 @@ class TelemetryLedger:
                     org TEXT NOT NULL,
                     seats INTEGER NOT NULL,
                     customer_email TEXT NOT NULL DEFAULT '',
-                    key_fingerprint TEXT NOT NULL
+                    key_fingerprint TEXT NOT NULL,
+                    event_id TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS processed_webhook_events (
+                    event_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    event_type TEXT NOT NULL DEFAULT ''
                 );
                 """
             )
@@ -88,6 +95,9 @@ class TelemetryLedger:
                 conn.execute("ALTER TABLE requests ADD COLUMN proxy_overhead_ms REAL NOT NULL DEFAULT 0.0")
             if "tools_blocked" not in cols:
                 conn.execute("ALTER TABLE requests ADD COLUMN tools_blocked INTEGER NOT NULL DEFAULT 0")
+            lic_cols = {r["name"] for r in conn.execute("PRAGMA table_info(issued_licenses)").fetchall()}
+            if "event_id" not in lic_cols:
+                conn.execute("ALTER TABLE issued_licenses ADD COLUMN event_id TEXT NOT NULL DEFAULT ''")
 
     def record_request(self, record: dict[str, Any]) -> int:
         with self._lock, self._connect() as conn:
@@ -241,6 +251,21 @@ class TelemetryLedger:
             out.append(item)
         return out
 
+    def claim_webhook_event(self, event_id: str, event_type: str = "") -> bool:
+        """Atomically claims a webhook event ID. Returns False if already processed (idempotency)."""
+        cleaned = (event_id or "").strip()
+        if not cleaned:
+            return True
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO processed_webhook_events (event_id, created_at, event_type)
+                VALUES (?, ?, ?)
+                """,
+                (cleaned, _utc_now(), event_type),
+            )
+            return cur.rowcount == 1
+
     def record_issued_license(
         self,
         tier: str,
@@ -248,14 +273,15 @@ class TelemetryLedger:
         seats: int,
         customer_email: str,
         key_fingerprint: str,
+        event_id: str = "",
     ) -> int:
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO issued_licenses (created_at, tier, org, seats, customer_email, key_fingerprint)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO issued_licenses (created_at, tier, org, seats, customer_email, key_fingerprint, event_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (_utc_now(), tier, org, int(seats), customer_email, key_fingerprint),
+                (_utc_now(), tier, org, int(seats), customer_email, key_fingerprint, event_id),
             )
             return int(cur.lastrowid or 0)
 
