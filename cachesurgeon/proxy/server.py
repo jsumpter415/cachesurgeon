@@ -32,7 +32,7 @@ from cachesurgeon.engine import (
     ToolCallFirewall,
     same_family_fallback,
 )
-from cachesurgeon.licensing import LicenseStatus, verify_license_key
+from cachesurgeon.licensing import DEFAULT_PUBLIC_KEY_B64, LicenseStatus, verify_license_key
 from cachesurgeon.licensing.billing import (
     provision_from_webhook,
     send_license_email,
@@ -81,7 +81,9 @@ class CacheSurgeonRuntime:
         self.firewall = ToolCallFirewall()
         self.ttl_warmer = TTLCacheWarmer()
         self.ledger = TelemetryLedger(settings.db_path)
-        self.public_key_b64 = os.environ.get("CACHESURGEON_PUBLIC_KEY_B64", "").strip()
+        self.public_key_b64 = (
+            os.environ.get("CACHESURGEON_PUBLIC_KEY_B64", "").strip() or DEFAULT_PUBLIC_KEY_B64
+        )
         self.license: LicenseStatus = verify_license_key(settings.license_key, self.public_key_b64)
         self._client: httpx.AsyncClient | None = None
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()

@@ -51,7 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ver_p = lic_sub.add_parser("verify", help="Verify a signed CacheSurgeon license key.")
     ver_p.add_argument("--key", required=True)
-    ver_p.add_argument("--public-key", required=True)
+    ver_p.add_argument("--public-key", default="")
 
     return parser
 

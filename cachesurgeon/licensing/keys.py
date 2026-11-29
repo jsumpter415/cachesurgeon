@@ -68,8 +68,8 @@ TIER_FEATURES: dict[str, list[str]] = {
     ],
 }
 
-# Default built-in verification public key (override with CACHESURGEON_PUBLIC_KEY_B64 for vendor builds)
-DEFAULT_PUBLIC_KEY_B64 = ""
+# Official CacheSurgeon vendor Ed25519 verification public key (override via CACHESURGEON_PUBLIC_KEY_B64 for custom builds)
+DEFAULT_PUBLIC_KEY_B64 = "JhtQ8MTio92uobkjRSUEK0isutRzvcq46Sr3UF6sKL0"
 
 
 def _b64e(raw: bytes) -> str:
@@ -126,12 +126,13 @@ def issue_license_key(
     return f"CS-{norm_tier.upper()}-{_b64e(payload_bytes)}.{_b64e(sig)}"
 
 
-def verify_license_key(license_key: str, public_key_b64: str) -> LicenseStatus:
+def verify_license_key(license_key: str, public_key_b64: str = "") -> LicenseStatus:
     """Verifies an offline Ed25519 CacheSurgeon license key."""
     cleaned = (license_key or "").strip()
     if not cleaned:
         return LicenseStatus(valid=True, tier="community")
-    if not public_key_b64:
+    effective_pub = (public_key_b64 or DEFAULT_PUBLIC_KEY_B64).strip()
+    if not effective_pub:
         return LicenseStatus(
             valid=False,
             tier="community",
@@ -145,7 +146,7 @@ def verify_license_key(license_key: str, public_key_b64: str) -> LicenseStatus:
         payload_bytes = _b64d(payload_b64)
         sig_bytes = _b64d(sig_b64)
 
-        pub = Ed25519PublicKey.from_public_bytes(_b64d(public_key_b64))
+        pub = Ed25519PublicKey.from_public_bytes(_b64d(effective_pub))
         pub.verify(sig_bytes, payload_bytes)
 
         data = json.loads(payload_bytes.decode("utf-8"))

@@ -6,6 +6,7 @@ from cachesurgeon.licensing.billing import (
     verify_hmac_signature,
 )
 from cachesurgeon.licensing.keys import (
+    DEFAULT_PUBLIC_KEY_B64,
     LicenseStatus,
     generate_keypair,
     issue_license_key,
@@ -13,6 +14,7 @@ from cachesurgeon.licensing.keys import (
 )
 
 __all__ = [
+    "DEFAULT_PUBLIC_KEY_B64",
     "LicenseStatus",
     "generate_keypair",
     "issue_license_key",
