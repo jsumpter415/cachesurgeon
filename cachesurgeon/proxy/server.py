@@ -33,7 +33,11 @@ from cachesurgeon.engine import (
     same_family_fallback,
 )
 from cachesurgeon.licensing import LicenseStatus, verify_license_key
-from cachesurgeon.licensing.billing import provision_from_webhook, verify_hmac_signature
+from cachesurgeon.licensing.billing import (
+    provision_from_webhook,
+    send_license_email,
+    verify_hmac_signature,
+)
 from cachesurgeon.receipts import render_executive_receipt_html
 from cachesurgeon.storage import TelemetryLedger
 
@@ -860,6 +864,8 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=401, detail="Invalid webhook HMAC signature.")
         event = json.loads(raw_body.decode("utf-8"))
         result = provision_from_webhook(event, cfg.vendor_private_key_b64)
+        if result.get("ignored") or not result.get("provisioned"):
+            return result
         fp = hashlib.sha256(result["license_key"].encode("utf-8")).hexdigest()[:16]
         runtime.ledger.record_issued_license(
             tier=result["tier"],
@@ -867,6 +873,12 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             seats=result["seats"],
             customer_email=result["customer_email"],
             key_fingerprint=fp,
+        )
+        result["email_delivery"] = await send_license_email(
+            result,
+            resend_api_key=cfg.resend_api_key,
+            email_from=cfg.email_from,
+            owner_email=cfg.owner_email,
         )
         return result
 

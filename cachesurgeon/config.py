@@ -167,6 +167,17 @@ class CacheSurgeonSettings(BaseModel):
     vendor_private_key_b64: str = Field(
         default_factory=lambda: os.environ.get("CACHESURGEON_VENDOR_PRIVATE_KEY_B64", "").strip()
     )
+    resend_api_key: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_RESEND_API_KEY", "").strip()
+    )
+    email_from: str = Field(
+        default_factory=lambda: os.environ.get(
+            "CACHESURGEON_EMAIL_FROM", "CacheSurgeon <onboarding@resend.dev>"
+        ).strip()
+    )
+    owner_email: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_OWNER_EMAIL", "").strip()
+    )
     policy: GuardrailPolicy = Field(default_factory=GuardrailPolicy)
 
     @property

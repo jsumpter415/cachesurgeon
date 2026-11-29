@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 from pathlib import Path
 
+import httpx
 from fastapi.testclient import TestClient
 
 from cachesurgeon.config import CacheSurgeonSettings
 from cachesurgeon.engine import PrefixSurgeon, SecretVault, StreamRehydrator
-from cachesurgeon.licensing import generate_keypair, verify_license_key
+from cachesurgeon.licensing import (
+    generate_keypair,
+    provision_from_webhook,
+    send_license_email,
+    verify_license_key,
+)
 from cachesurgeon.proxy.server import create_app
 
 
@@ -123,3 +130,106 @@ def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Pa
         assert verified.valid is True
         assert verified.tier == "team"
         assert verified.org == "Hyperion Labs"
+        assert minted["email_delivery"]["mode"] == "disabled"
+
+
+def test_stripe_renewal_and_event_filtering() -> None:
+    priv, pub = generate_keypair()
+
+    # Initial subscription_create invoice is skipped to prevent double-minting alongside checkout.session.completed
+    dup = provision_from_webhook(
+        {
+            "type": "invoice.paid",
+            "data": {
+                "object": {
+                    "billing_reason": "subscription_create",
+                    "customer_email": "dev@acme.io",
+                }
+            },
+        },
+        priv,
+    )
+    assert dup["provisioned"] is False
+    assert dup["ignored"] is True
+
+    # Monthly renewal invoice mints a valid renewed key from subscription_details.metadata
+    renewal = provision_from_webhook(
+        {
+            "type": "invoice.paid",
+            "data": {
+                "object": {
+                    "billing_reason": "subscription_cycle",
+                    "customer_email": "dev@acme.io",
+                    "subscription_details": {
+                        "metadata": {"tier": "pro", "org": "Acme IO", "seats": "1", "valid_days": "35"}
+                    },
+                }
+            },
+        },
+        priv,
+    )
+    assert renewal["provisioned"] is True
+    assert renewal["event_type"] == "invoice.paid"
+    assert renewal["valid_days"] == 35
+    status = verify_license_key(renewal["license_key"], pub)
+    assert status.valid is True
+    assert status.tier == "pro"
+    assert status.org == "Acme IO"
+
+    # Unrelated Stripe event is safely ignored
+    other = provision_from_webhook({"type": "payment_intent.created", "data": {"object": {}}}, priv)
+    assert other["provisioned"] is False
+    assert other["ignored"] is True
+
+
+def test_resend_license_email_direct_and_sandbox_modes() -> None:
+    sent_requests: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_requests.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={"id": "re_test_123"})
+
+    provisioned = {
+        "tier": "pro",
+        "org": "Hyperion Labs",
+        "seats": 1,
+        "valid_days": 35,
+        "customer_email": "buyer@hyperion.dev",
+        "license_key": "CS-PRO-testpayload.testsig",
+        "event_type": "checkout.session.completed",
+    }
+
+    async def run_cases() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as mock_client:
+            # 1. Resend sandbox mode -> routes alert to founder/owner_email
+            sandbox_res = await send_license_email(
+                provisioned,
+                resend_api_key="re_fake_key",
+                email_from="CacheSurgeon <onboarding@resend.dev>",
+                owner_email="founder@example.com",
+                client=mock_client,
+            )
+            assert sandbox_res["sent"] is True
+            assert sandbox_res["mode"] == "owner_alert"
+            assert sandbox_res["recipient"] == "founder@example.com"
+
+            # 2. Verified custom domain -> emails buyer directly + BCCs founder
+            direct_res = await send_license_email(
+                provisioned,
+                resend_api_key="re_fake_key",
+                email_from="CacheSurgeon <licenses@cachesurgeon.dev>",
+                owner_email="founder@example.com",
+                client=mock_client,
+            )
+            assert direct_res["sent"] is True
+            assert direct_res["mode"] == "direct_buyer"
+            assert direct_res["recipient"] == "buyer@hyperion.dev"
+            assert direct_res["bcc"] == ["founder@example.com"]
+
+    asyncio.run(run_cases())
+    assert len(sent_requests) == 2
+    assert sent_requests[0]["to"] == ["founder@example.com"]
+    assert "buyer@hyperion.dev" in sent_requests[0]["text"]
+    assert sent_requests[1]["to"] == ["buyer@hyperion.dev"]
+    assert sent_requests[1]["bcc"] == ["founder@example.com"]
+    assert "CS-PRO-testpayload.testsig" in sent_requests[1]["html"]

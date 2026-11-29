@@ -1,5 +1,10 @@
-"""Offline Ed25519 license key generation and verification for CacheSurgeon."""
+"""Offline Ed25519 license key generation, verification, and Resend billing delivery."""
 
+from cachesurgeon.licensing.billing import (
+    provision_from_webhook,
+    send_license_email,
+    verify_hmac_signature,
+)
 from cachesurgeon.licensing.keys import (
     LicenseStatus,
     generate_keypair,
@@ -11,5 +16,8 @@ __all__ = [
     "LicenseStatus",
     "generate_keypair",
     "issue_license_key",
+    "provision_from_webhook",
+    "send_license_email",
+    "verify_hmac_signature",
     "verify_license_key",
 ]
