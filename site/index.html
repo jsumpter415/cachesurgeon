@@ -5,6 +5,38 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CacheSurgeon — Stop Paying 10× for Broken AI Agent Prompt Caches</title>
   <meta name="description" content="The active prefix-cache surgeon, net-savings TTL warmer, reversible secret vault, and tool-call firewall for Codex, Claude Code, Cursor, and enterprise AI agents.">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="canonical" href="https://cachesurgeon.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="CacheSurgeon">
+  <meta property="og:title" content="CacheSurgeon — Stop Paying 10× for Broken AI Agent Prompt Caches">
+  <meta property="og:description" content="Active prefix-cache surgeon, net-savings 5-min TTL warmer, reversible secret vault, and pre-execution tool firewall for autonomous coding agents. MIT open-core.">
+  <meta property="og:url" content="https://cachesurgeon.com/">
+  <meta property="og:image" content="https://cachesurgeon.com/og-card.jpg">
+  <meta property="og:image:alt" content="CacheSurgeon — Stop Paying 10× for Broken AI Agent Prompt Caches (0% to 98.7% prefix cache hit, under 2ms overhead)">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="CacheSurgeon — Stop Paying 10× for Broken AI Agent Prompt Caches">
+  <meta name="twitter:description" content="Active prefix-cache surgeon, net-savings 5-min TTL warmer, reversible secret vault, and tool-call firewall for autonomous coding agents.">
+  <meta name="twitter:image" content="https://cachesurgeon.com/og-card.jpg">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "CacheSurgeon",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "macOS, Linux, Docker",
+    "softwareVersion": "0.1.0",
+    "url": "https://cachesurgeon.com/",
+    "downloadUrl": "https://github.com/jsumpter415/cachesurgeon",
+    "license": "https://opensource.org/licenses/MIT",
+    "description": "Active AI agent prefix-cache surgeon, net-savings TTL warmer, reversible secret vault, and pre-execution tool-call firewall.",
+    "offers": [
+      { "@type": "Offer", "name": "Community (MIT Open-Source)", "price": "0", "priceCurrency": "USD" },
+      { "@type": "Offer", "name": "Pro Solo", "price": "49", "priceCurrency": "USD" },
+      { "@type": "Offer", "name": "Team / On-Prem (25 seats)", "price": "299", "priceCurrency": "USD" }
+    ]
+  }
+  </script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -302,7 +334,12 @@
             <div class="tier-top">
               <span class="tier-name">Pro Solo</span>
               <strong class="tier-price" data-monthly="$49" data-annual="$39">$49</strong>
-              <span class="tier-cadence" data-cadence>per month • offline Ed25519 key</span>
+              <span
+                class="tier-cadence"
+                data-cadence
+                data-monthly-cadence="per month • offline Ed25519 key"
+                data-annual-cadence="per month, billed $468/yr • offline Ed25519 key"
+              >per month • offline Ed25519 key</span>
             </div>
             <ul class="tier-features">
               <li>Everything in Community</li>
@@ -325,7 +362,12 @@
             <div class="tier-top">
               <span class="tier-name">Team / On-Prem</span>
               <strong class="tier-price" data-monthly="$299" data-annual="$239">$299</strong>
-              <span class="tier-cadence" data-cadence>per month • up to 25 engineers</span>
+              <span
+                class="tier-cadence"
+                data-cadence
+                data-monthly-cadence="per month • up to 25 engineers"
+                data-annual-cadence="per month, billed $2,868/yr • up to 25 engineers"
+              >per month • up to 25 engineers</span>
             </div>
             <ul class="tier-features">
               <li>Everything in Pro</li>
@@ -344,6 +386,10 @@
             >Get Team / On-Prem License</a>
           </article>
         </div>
+        <p class="billing-portal-note">
+          Already subscribed? Manage invoices, payment methods, or renewals anytime in the
+          <a href="https://billing.stripe.com/p/login/7sYfZa8ZcfcRbQFcd08bS00" target="_blank" rel="noopener noreferrer">Stripe Customer Portal</a>.
+        </p>
       </div>
     </section>
 
@@ -380,7 +426,11 @@ cachesurgeon receipt --out monthly-roi.html</code></pre>
       <span><strong>CacheSurgeon</strong> • Open-Core AI Agent Cost, Cache &amp; Security Control Plane</span>
       <span class="mono">
         <a href="https://github.com/jsumpter415/cachesurgeon" target="_blank" rel="noopener noreferrer">GitHub</a> •
-        <a href="https://github.com/jsumpter415/product-behavior-investigator" target="_blank" rel="noopener noreferrer">Companion: Product Behavior Investigator</a> •
+        <a href="https://api.cachesurgeon.com/api/health" target="_blank" rel="noopener noreferrer">API Status</a> •
+        <a href="https://billing.stripe.com/p/login/7sYfZa8ZcfcRbQFcd08bS00" target="_blank" rel="noopener noreferrer">Billing Portal</a> •
+        <a href="./privacy.html">Privacy</a> •
+        <a href="./terms.html">Terms</a> •
+        <a href="https://github.com/jsumpter415/product-behavior-investigator" target="_blank" rel="noopener noreferrer">Companion: PBI</a> •
         MIT Core
       </span>
     </div>

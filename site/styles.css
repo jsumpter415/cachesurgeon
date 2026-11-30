@@ -732,6 +732,60 @@ body {
   color: var(--ink-1);
 }
 
+.billing-portal-note {
+  margin: var(--space-6) 0 0;
+  font-size: var(--text-sm);
+  color: var(--ink-1);
+}
+
+.billing-portal-note a,
+.legal-section a {
+  color: var(--teal);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.billing-portal-note a:hover,
+.legal-section a:hover {
+  color: var(--ink-0);
+}
+
+/* Legal Pages */
+.legal-shell {
+  max-width: 68ch;
+}
+
+.legal-lead {
+  margin: var(--space-3) 0 var(--space-8);
+  font-size: var(--text-base);
+  color: var(--ink-1);
+}
+
+.legal-section {
+  padding: var(--space-4) 0;
+  border-top: 1px solid var(--rule-subtle);
+}
+
+.legal-section h2 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-lg);
+  letter-spacing: -0.02em;
+}
+
+.legal-section p {
+  margin: 0;
+  color: var(--ink-1);
+}
+
+.legal-section code {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  background: var(--paper-1);
+  padding: 0.125rem var(--space-1);
+  border-radius: var(--radius-sm);
+}
+
 /* Quickstart */
 .quickstart-grid {
   display: grid;

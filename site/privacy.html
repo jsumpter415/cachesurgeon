@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Privacy &amp; Security — CacheSurgeon</title>
+  <meta name="description" content="CacheSurgeon privacy, zero-telemetry local processing, and billing data practices.">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="canonical" href="https://cachesurgeon.com/privacy.html">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./tokens.css">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="./" class="wordmark">
+        <span class="wordmark-cross" aria-hidden="true">✚</span>
+        <span class="wordmark-text">CacheSurgeon</span>
+      </a>
+      <nav class="site-nav" aria-label="Primary navigation">
+        <a href="./#theater" class="nav-link">Live Scalpel</a>
+        <a href="./#licensing" class="nav-link">Licensing</a>
+        <a href="./terms.html" class="nav-link">Terms</a>
+        <a href="./#quickstart" class="btn btn-ink">Run in 30s</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="section-band">
+    <div class="container legal-shell">
+      <p class="clinical-kicker">PRIVACY &amp; SECURITY • EFFECTIVE NOVEMBER 30, 2026</p>
+      <h1 class="section-heading">Privacy Policy</h1>
+      <p class="legal-lead">
+        CacheSurgeon is engineered for air-gapped and local-first operation. Your prompts, source code, and API keys never pass through CacheSurgeon servers.
+      </p>
+
+      <section class="legal-section">
+        <h2>1. Local &amp; Self-Hosted Software (Zero Telemetry)</h2>
+        <p>
+          When you run the CacheSurgeon CLI, Docker container, or Cockpit locally or inside your VPC, all proxy traffic flows directly between your environment and the upstream LLM providers you configure. CacheSurgeon does not phone home, collect usage analytics, or transmit prompts, tool calls, or redacted secret values to us.
+        </p>
+      </section>
+
+      <section class="legal-section">
+        <h2>2. Offline Ed25519 License Verification</h2>
+        <p>
+          Commercial Pro Solo and Team / On-Prem licenses are verified cryptographically offline using an embedded Ed25519 public key. No license check-in or outbound network request is required to run licensed features.
+        </p>
+      </section>
+
+      <section class="legal-section">
+        <h2>3. Billing &amp; License Delivery Data</h2>
+        <p>
+          If you purchase a commercial license, payment processing is handled by <strong>Stripe</strong>. When Stripe confirms a checkout or subscription renewal, our billing webhook receives your email address, organization name (if provided), and plan metadata solely to mint your offline Ed25519 license key and deliver it via <strong>Resend</strong>. We do not store credit card numbers or bank details.
+        </p>
+      </section>
+
+      <section class="legal-section">
+        <h2>4. Marketing Website</h2>
+        <p>
+          The static site at <code>cachesurgeon.com</code> is hosted on GitHub Pages and uses no advertising pixels, third-party behavioral trackers, or marketing cookies.
+        </p>
+      </section>
+
+      <section class="legal-section">
+        <h2>5. Managing or Deleting Your Billing Data</h2>
+        <p>
+          You can update billing details, download invoices, or cancel your subscription anytime in the
+          <a href="https://billing.stripe.com/p/login/7sYfZa8ZcfcRbQFcd08bS00" target="_blank" rel="noopener noreferrer">Stripe Customer Portal</a>.
+          For privacy or security inquiries, open an issue or security advisory on
+          <a href="https://github.com/jsumpter415/cachesurgeon" target="_blank" rel="noopener noreferrer">GitHub</a>
+          or email <code>licenses@cachesurgeon.com</code>.
+        </p>
+      </section>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span><strong>CacheSurgeon</strong> • Open-Core AI Agent Cost, Cache &amp; Security Control Plane</span>
+      <span class="mono">
+        <a href="./">Home</a> •
+        <a href="./privacy.html">Privacy</a> •
+        <a href="./terms.html">Terms</a> •
+        <a href="https://billing.stripe.com/p/login/7sYfZa8ZcfcRbQFcd08bS00" target="_blank" rel="noopener noreferrer">Billing Portal</a>
+      </span>
+    </div>
+  </footer>
+</body>
+</html>
