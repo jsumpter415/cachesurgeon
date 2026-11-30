@@ -1,0 +1,277 @@
+"""Payment confirmation and durable, retryable license delivery through the webhook API."""
+
+import hashlib
+import hmac
+import asyncio
+import json
+import sqlite3
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from cachesurgeon.config import CacheSurgeonSettings
+from cachesurgeon.licensing import generate_keypair, verify_license_key
+from cachesurgeon.licensing.billing import send_license_email
+from cachesurgeon.proxy.server import create_app
+from cachesurgeon.storage import TelemetryLedger
+
+
+@pytest.fixture
+def billing(tmp_path):
+    private, public = generate_keypair()
+    cfg = CacheSurgeonSettings(
+        data_dir=tmp_path, webhook_secret="local_test_webhook_secret", vendor_private_key_b64=private,
+        admin_token="test_admin", resend_api_key="re_test", email_from="CacheSurgeon <licenses@example.com>",
+        owner_email="", billing_portal_url="https://example.com/billing",
+    )
+    return cfg, public
+
+
+def checkout(status="paid", event_id="evt_test_1", session_id="cs_test_1", **metadata):
+    return {"id": event_id, "livemode": False, "type": "checkout.session.completed", "data": {"object": {
+        "id": session_id, "mode": "subscription", "payment_status": status,
+        "customer_details": {"email": "buyer@example.com"},
+        "metadata": {"tier": "pro", "seats": "1", "valid_days": "35", **metadata},
+    }}}
+
+
+def post(client, cfg, event):
+    raw = json.dumps(event).encode()
+    timestamp = str(int(time.time()))
+    signature = hmac.new(cfg.webhook_secret.encode(), timestamp.encode() + b"." + raw, hashlib.sha256).hexdigest()
+    return client.post("/api/webhooks/billing", content=raw,
+                       headers={"Stripe-Signature": f"t={timestamp},v1={signature}"})
+
+
+@pytest.mark.parametrize("status", ["unpaid", None, "", "unknown"])
+def test_unconfirmed_checkout_never_mints_or_emails(billing, monkeypatch, status):
+    cfg, _ = billing
+    async def unexpected(*args, **kwargs):
+        pytest.fail("An unconfirmed checkout must never send a license")
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", unexpected)
+    with TestClient(create_app(cfg)) as client:
+        response = post(client, cfg, checkout(status))
+    assert response.status_code == 200
+    assert response.json()["provisioned"] is False
+    with sqlite3.connect(cfg.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM issued_licenses").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("tier,seats,days", [("pro", 1, 35), ("pro", 1, 370), ("team", 25, 35), ("team", 25, 370)])
+def test_failed_email_retries_original_license_after_restart(billing, monkeypatch, tier, seats, days):
+    cfg, public = billing
+    attempts = []
+    async def delivery(result, **kwargs):
+        attempts.append((result.copy(), kwargs.copy()))
+        return {"sent": len(attempts) > 1, "mode": "direct_buyer"}
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivery)
+    event = checkout(tier=tier, seats=str(seats), valid_days=str(days))
+    with TestClient(create_app(cfg)) as client:
+        assert post(client, cfg, event).status_code == 503
+    # A new runtime and deliberately changed input/config must reuse the original delivery.
+    event["data"]["object"]["metadata"]["valid_days"] = "999"
+    cfg.billing_portal_url = "https://changed.example.com"
+    with TestClient(create_app(cfg)) as client:
+        response = post(client, cfg, event)
+        assert response.status_code == 200
+        key = response.json()["license_key"]
+        activation = client.post("/api/license", json={"license_key": key, "public_key_b64": public},
+                                 headers={"Authorization": "Bearer test_admin"})
+        assert activation.status_code == 200
+        assert activation.json()["license"]["tier"] == tier
+        assert post(client, cfg, event).json()["duplicate"] is True
+    assert len(attempts) == 2
+    assert attempts[0] == attempts[1]
+    status = verify_license_key(key, public)
+    assert status.valid and status.tier == tier and status.seats == seats
+    assert response.json()["valid_days"] == days
+    with sqlite3.connect(cfg.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM issued_licenses").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM processed_webhook_events").fetchone()[0] == 1
+        encrypted = conn.execute("SELECT payload_encrypted FROM billing_fulfillments").fetchone()[0]
+        assert key not in encrypted and "buyer@example.com" not in encrypted
+
+
+def test_delayed_payment_waits_then_fulfills_session_once(billing, monkeypatch):
+    cfg, _ = billing
+    calls = []
+    async def delivered(*args, **kwargs):
+        calls.append(1)
+        return {"sent": True}
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivered)
+    event = checkout("unpaid")
+    with TestClient(create_app(cfg)) as client:
+        assert post(client, cfg, event).json()["provisioned"] is False
+        event["id"] = "evt_async"
+        event["type"] = "checkout.session.async_payment_succeeded"
+        event["data"]["object"]["payment_status"] = "paid"
+        assert post(client, cfg, event).status_code == 200
+        event["id"] = "evt_completed_paid"
+        event["type"] = "checkout.session.completed"
+        assert post(client, cfg, event).json()["duplicate"] is True
+    assert len(calls) == 1
+
+
+def test_concurrent_delivery_and_expired_lease(billing, monkeypatch):
+    cfg, _ = billing
+    started, release = Event(), Event()
+    calls = []
+    async def delivered(*args, **kwargs):
+        calls.append(1)
+        started.set()
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+        return {"sent": True}
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivered)
+    with TestClient(create_app(cfg)) as one, TestClient(create_app(cfg)) as two:
+        with ThreadPoolExecutor() as pool:
+            pending = pool.submit(post, one, cfg, checkout())
+            try:
+                assert started.wait(5)
+                assert post(two, cfg, checkout()).status_code == 503
+            finally:
+                release.set()
+            assert pending.result(timeout=5).status_code == 200
+    assert len(calls) == 1
+    ledger = TelemetryLedger(cfg.db_path)
+    with sqlite3.connect(cfg.db_path) as conn:
+        conn.execute("UPDATE billing_fulfillments SET status='sending', claim_token='crashed', lease_until=0")
+    token = ledger.claim_billing_delivery("False/checkout/cs_test_1")
+    assert token and token != "crashed"
+    assert ledger.finish_billing_delivery("False/checkout/cs_test_1", "crashed", sent=True,
+                                         event_id="evt_old", event_type="checkout.session.completed") is False
+
+
+def test_resend_timeout_retries_with_identical_body_and_idempotency_key(billing, monkeypatch):
+    cfg, _ = billing
+    requests = []
+    def transport(request):
+        requests.append(request)
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("Simulated lost response after acceptance")
+        return httpx.Response(200, json={"id": "re_test"})
+    async def delivery(result, **kwargs):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            return await send_license_email(result, client=client, **kwargs)
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivery)
+    with TestClient(create_app(cfg)) as client:
+        assert post(client, cfg, checkout()).status_code == 503
+        assert post(client, cfg, checkout()).status_code == 200
+    assert len(requests) == 2
+    assert requests[0].content == requests[1].content
+    assert requests[0].headers["Idempotency-Key"] == requests[1].headers["Idempotency-Key"]
+
+
+def test_no_payment_required_checkout_is_preserved(billing, monkeypatch):
+    cfg, _ = billing
+    async def delivered(*args, **kwargs):
+        return {"sent": True}
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivered)
+    with TestClient(create_app(cfg)) as client:
+        assert post(client, cfg, checkout("no_payment_required")).status_code == 200
+
+
+def test_missing_email_config_is_retryable_without_claiming_event(billing):
+    cfg, _ = billing
+    cfg.resend_api_key = ""
+    with TestClient(create_app(cfg)) as client:
+        assert post(client, cfg, checkout()).status_code == 503
+    with sqlite3.connect(cfg.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM processed_webhook_events").fetchone()[0] == 0
+
+
+def test_captured_stripe_test_checkout_to_license_activation(billing, monkeypatch):
+    """Replay a real hosted test payment; email transport is isolated, not inbox verification."""
+    cfg, public = billing
+    event = json.loads((Path(__file__).parent / "fixtures" / "stripe_checkout_completed.json").read_text())
+    sent_payloads = []
+    def accepted(request):
+        sent_payloads.append(json.loads(request.content))
+        return httpx.Response(200, json={"id": "re_local_capture"})
+    async def delivery(result, **kwargs):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(accepted)) as client:
+            return await send_license_email(result, client=client, **kwargs)
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivery)
+    with TestClient(create_app(cfg)) as client:
+        response = post(client, cfg, event)
+        assert response.status_code == 200
+        result = response.json()
+        status = verify_license_key(result["license_key"], public)
+        assert status.valid and status.tier == "pro" and status.seats == 1
+        assert result["valid_days"] == 35
+        assert sent_payloads[0]["to"] == ["cachesurgeon-test@example.com"]
+        assert result["license_key"] in sent_payloads[0]["text"]
+        activated = client.post("/api/license", json={"license_key": result["license_key"], "public_key_b64": public},
+                                headers={"Authorization": "Bearer test_admin"})
+        assert activated.status_code == 200 and activated.json()["license"]["tier"] == "pro"
+        assert post(client, cfg, event).json()["duplicate"] is True
+        assert len(sent_payloads) == 1
+
+
+def test_renewal_and_generic_billing_preserve_their_delivery_paths(billing, monkeypatch):
+    cfg, public = billing
+    async def delivered(*args, **kwargs):
+        return {"sent": True}
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivered)
+    with TestClient(create_app(cfg)) as client:
+        invoice = {"id": "evt_renewal", "type": "invoice.paid", "data": {"object": {
+            "id": "in_test_renewal", "billing_reason": "subscription_cycle", "customer_email": "buyer@example.com",
+            "parent": {"subscription_details": {"metadata": {"tier": "team", "seats": "25", "valid_days": "370"}}},
+        }}}
+        renewed = post(client, cfg, invoice)
+        assert renewed.status_code == 200 and renewed.json()["valid_days"] == 370
+        assert verify_license_key(renewed.json()["license_key"], public).tier == "team"
+        invoice["id"] = "evt_initial_invoice"
+        invoice["data"]["object"]["billing_reason"] = "subscription_create"
+        assert post(client, cfg, invoice).json()["ignored"] is True
+        direct = post(client, cfg, {"id": "generic_order", "tier": "pro", "customer_email": "buyer@example.com"})
+        assert direct.status_code == 200 and direct.json()["provisioned"] is True
+
+
+def test_existing_processed_events_remain_deduplicated(billing, monkeypatch):
+    cfg, _ = billing
+    ledger = TelemetryLedger(cfg.db_path)
+    assert ledger.claim_webhook_event("evt_test_1", "checkout.session.completed")
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Legacy processed events must not be resent automatically")
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", unexpected)
+    with TestClient(create_app(cfg)) as client:
+        assert post(client, cfg, checkout()).json()["duplicate"] is True
+    with sqlite3.connect(cfg.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM billing_fulfillments").fetchone()[0] == 0
+
+
+def test_restart_recovers_crash_after_provider_accepts_before_local_commit(billing, monkeypatch):
+    cfg, _ = billing
+    requests, delivered_keys = [], set()
+    def accept_once(request):
+        requests.append(request)
+        delivered_keys.add(request.headers["Idempotency-Key"])
+        return httpx.Response(200, json={"id": "re_accepted_before_crash"})
+    async def delivery(result, **kwargs):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(accept_once)) as client:
+            return await send_license_email(result, client=client, **kwargs)
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivery)
+    original_finish = TelemetryLedger.finish_billing_delivery
+    def crash(*args, **kwargs):
+        raise RuntimeError("Simulated process loss before delivery commit")
+    monkeypatch.setattr(TelemetryLedger, "finish_billing_delivery", crash)
+    with TestClient(create_app(cfg), raise_server_exceptions=False) as client:
+        assert post(client, cfg, checkout()).status_code == 500
+    monkeypatch.setattr(TelemetryLedger, "finish_billing_delivery", original_finish)
+    with sqlite3.connect(cfg.db_path) as conn:
+        assert conn.execute("SELECT status FROM billing_fulfillments").fetchone()[0] == "sending"
+        # Simulate the 60-second lease elapsing during process downtime.
+        conn.execute("UPDATE billing_fulfillments SET lease_until = 0")
+    with TestClient(create_app(cfg)) as client:
+        assert post(client, cfg, checkout()).status_code == 200
+        assert post(client, cfg, checkout()).json()["duplicate"] is True
+    assert len(requests) == 2 and len(delivered_keys) == 1
+    assert requests[0].content == requests[1].content
+    with sqlite3.connect(cfg.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM issued_licenses").fetchone()[0] == 1

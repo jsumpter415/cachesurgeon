@@ -58,7 +58,11 @@ def test_multiturn_history_timestamp_stabilization() -> None:
     assert "2026-11-28T05:46:11Z" in healed["messages"][3]["content"]
 
 
-def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Path) -> None:
+def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Path, monkeypatch) -> None:
+    async def delivered(*args, **kwargs):
+        return {"sent": True, "mode": "direct_buyer"}
+
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivered)
     priv, pub = generate_keypair()
     webhook_secret = "whsec_test_987654"
     settings = CacheSurgeonSettings(
@@ -67,6 +71,8 @@ def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Pa
         proxy_api_keys=["cs_vk_123"],
         webhook_secret=webhook_secret,
         vendor_private_key_b64=priv,
+        resend_api_key="re_test",
+        email_from="CacheSurgeon <licenses@example.com>",
     )
     app = create_app(settings=settings)
 
@@ -99,6 +105,8 @@ def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Pa
                 "type": "checkout.session.completed",
                 "data": {
                     "object": {
+                        "id": "cs_test_idempotency_001",
+                        "payment_status": "paid",
                         "customer_details": {"email": "cto@hyperion.dev"},
                         "metadata": {"tier": "team", "org": "Hyperion Labs", "seats": "20"},
                     }
@@ -143,7 +151,7 @@ def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Pa
         assert verified.valid is True
         assert verified.tier == "team"
         assert verified.org == "Hyperion Labs"
-        assert minted["email_delivery"]["mode"] == "disabled"
+        assert minted["email_delivery"]["sent"] is True
 
 
 def test_stripe_renewal_and_event_filtering() -> None:

@@ -34,6 +34,7 @@ from cachesurgeon.engine import (
 )
 from cachesurgeon.licensing import DEFAULT_PUBLIC_KEY_B64, LicenseStatus, verify_license_key
 from cachesurgeon.licensing.billing import (
+    fulfillment_cipher,
     provision_from_webhook,
     send_license_email,
     verify_hmac_signature,
@@ -870,29 +871,59 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         result = provision_from_webhook(event, cfg.vendor_private_key_b64)
         if result.get("ignored") or not result.get("provisioned"):
             return result
-        if event_id and not runtime.ledger.claim_webhook_event(event_id, event_type):
+        if (not cfg.resend_api_key
+                or ("onboarding@resend.dev" in cfg.email_from.lower() and not cfg.owner_email)
+                or not (result["customer_email"] or cfg.owner_email)):
+            raise HTTPException(status_code=503, detail="License email delivery is not configured. Please retry later.")
+        data_obj = event.get("data", {}).get("object", {})
+        if event_type.startswith("checkout.session."):
+            if not event_id or not data_obj.get("id"):
+                raise HTTPException(status_code=400, detail="Checkout event identifiers are required.")
+            resource = f"checkout/{data_obj['id']}"
+        elif event_type == "invoice.paid" and data_obj.get("id"):
+            resource = f"invoice/{data_obj['id']}"
+        else:
+            resource = f"event/{event_id or uuid4().hex}"
+        fulfillment_id = f"{event.get('livemode', False)}/{resource}"
+        cipher = fulfillment_cipher(cfg.vendor_private_key_b64)
+        delivery_settings = {
+            "email_from": cfg.email_from,
+            "owner_email": cfg.owner_email,
+            "billing_portal_url": cfg.billing_portal_url,
+        }
+        encrypted = cipher.encrypt(json.dumps({
+            "result": result, "delivery_settings": delivery_settings,
+        }).encode()).decode()
+        record = runtime.ledger.prepare_billing_fulfillment(
+            fulfillment_id, event_id, encrypted,
+            {**result, "key_fingerprint": hashlib.sha256(result["license_key"].encode()).hexdigest()[:16]},
+        )
+        if record is None or record["status"] == "sent":
             return {
                 "provisioned": False,
                 "duplicate": True,
                 "event_id": event_id,
                 "event_type": event_type,
             }
-        fp = hashlib.sha256(result["license_key"].encode("utf-8")).hexdigest()[:16]
-        runtime.ledger.record_issued_license(
-            tier=result["tier"],
-            org=result["org"],
-            seats=result["seats"],
-            customer_email=result["customer_email"],
-            key_fingerprint=fp,
-            event_id=event_id,
-        )
-        result["email_delivery"] = await send_license_email(
-            result,
-            resend_api_key=cfg.resend_api_key,
-            email_from=cfg.email_from,
-            owner_email=cfg.owner_email,
-            billing_portal_url=cfg.billing_portal_url,
-        )
+        token = runtime.ledger.claim_billing_delivery(fulfillment_id)
+        if token is None:
+            raise HTTPException(status_code=503, detail="License delivery is in progress. Please retry.")
+        sent = False
+        try:
+            stored = json.loads(cipher.decrypt(record["payload_encrypted"].encode()))
+            result = stored["result"]
+            result["email_delivery"] = await send_license_email(
+                result, resend_api_key=cfg.resend_api_key,
+                **stored["delivery_settings"],
+                idempotency_key="cachesurgeon-license/" + hashlib.sha256(fulfillment_id.encode()).hexdigest(),
+            )
+            sent = result["email_delivery"].get("sent") is True
+        finally:
+            completed = runtime.ledger.finish_billing_delivery(
+                fulfillment_id, token, sent=sent, event_id=event_id, event_type=event_type,
+            )
+        if not sent or not completed:
+            raise HTTPException(status_code=503, detail="License email delivery is pending. Please retry.")
         return result
 
     @app.post("/api/demo/simulate")

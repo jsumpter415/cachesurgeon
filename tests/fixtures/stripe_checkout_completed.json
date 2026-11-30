@@ -1,0 +1,21 @@
+{
+  "id": "evt_1UhQ6G4bzB59ENlNe6FJa2xF",
+  "type": "checkout.session.completed",
+  "livemode": false,
+  "data": {
+    "object": {
+      "id": "cs_test_a0AKLLLsJT4ngCKYlN3a1Nxrpc1uJuqyHnGhc0EggzCEt2YwvL75L2XZQ6",
+      "object": "checkout.session",
+      "mode": "subscription",
+      "payment_status": "paid",
+      "payment_link": "plink_1UhQ4p4bzB59ENlNqKPIoQCH",
+      "amount_total": 4900,
+      "currency": "usd",
+      "customer_details": {
+        "email": "cachesurgeon-test@example.com",
+        "name": "CacheSurgeon Test"
+      },
+      "metadata": {"seats": "1", "tier": "pro", "valid_days": "35"}
+    }
+  }
+}

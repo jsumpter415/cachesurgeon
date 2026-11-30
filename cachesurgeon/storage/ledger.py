@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 
 def _utc_now() -> str:
@@ -87,6 +89,15 @@ class TelemetryLedger:
                     event_id TEXT PRIMARY KEY,
                     created_at TEXT NOT NULL,
                     event_type TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS billing_fulfillments (
+                    fulfillment_id TEXT PRIMARY KEY,
+                    payload_encrypted TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    lease_until REAL NOT NULL DEFAULT 0,
+                    claim_token TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
                 );
                 """
             )
@@ -250,6 +261,67 @@ class TelemetryLedger:
             item["is_demo"] = bool(item["is_demo"])
             out.append(item)
         return out
+
+    def prepare_billing_fulfillment(
+        self, fulfillment_id: str, event_id: str, payload_encrypted: str, license_record: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Atomically retain one license and encrypted retry payload, including across processes."""
+        with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT * FROM billing_fulfillments WHERE fulfillment_id = ?", (fulfillment_id,),
+            ).fetchone()
+            if existing:
+                return dict(existing)
+            # Pre-outbox events retain their existing duplicate behavior. Historical delivery
+            # failures cannot be safely inferred from the old schema.
+            if event_id and conn.execute(
+                "SELECT 1 FROM processed_webhook_events WHERE event_id = ?", (event_id,),
+            ).fetchone():
+                return None
+            conn.execute(
+                "INSERT INTO billing_fulfillments (fulfillment_id, payload_encrypted, created_at) VALUES (?, ?, ?)",
+                (fulfillment_id, payload_encrypted, _utc_now()),
+            )
+            conn.execute(
+                """INSERT INTO issued_licenses
+                (created_at, tier, org, seats, customer_email, key_fingerprint, event_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (_utc_now(), license_record["tier"], license_record["org"], license_record["seats"],
+                 license_record["customer_email"], license_record["key_fingerprint"], event_id),
+            )
+            return dict(conn.execute(
+                "SELECT * FROM billing_fulfillments WHERE fulfillment_id = ?", (fulfillment_id,),
+            ).fetchone())
+
+    def claim_billing_delivery(self, fulfillment_id: str, lease_seconds: int = 60) -> str | None:
+        token = uuid4().hex
+        now = time.time()
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """UPDATE billing_fulfillments SET status = 'sending', claim_token = ?, lease_until = ?
+                WHERE fulfillment_id = ? AND status != 'sent' AND lease_until <= ?""",
+                (token, now + lease_seconds, fulfillment_id, now),
+            )
+            return token if cur.rowcount == 1 else None
+
+    def finish_billing_delivery(
+        self, fulfillment_id: str, token: str, *, sent: bool, event_id: str, event_type: str,
+    ) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """UPDATE billing_fulfillments SET status = ?, claim_token = '', lease_until = 0
+                WHERE fulfillment_id = ? AND claim_token = ?""",
+                ('sent' if sent else 'pending', fulfillment_id, token),
+            )
+            if cur.rowcount != 1:
+                return False
+            if sent and event_id:
+                conn.execute(
+                    "INSERT OR IGNORE INTO processed_webhook_events (event_id, created_at, event_type) VALUES (?, ?, ?)",
+                    (event_id, _utc_now(), event_type),
+                )
+            return True
 
     def claim_webhook_event(self, event_id: str, event_type: str = "") -> bool:
         """Atomically claims a webhook event ID. Returns False if already processed (idempotency)."""

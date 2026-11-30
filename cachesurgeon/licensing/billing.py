@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import html
 from typing import Any
 
 import httpx
+from cryptography.fernet import Fernet
 
 from cachesurgeon.licensing.keys import issue_license_key
 
@@ -15,6 +17,7 @@ RESEND_API_URL = "https://api.resend.com/emails"
 PROVISIONABLE_EVENTS = {
     "",
     "checkout.session.completed",
+    "checkout.session.async_payment_succeeded",
     "invoice.paid",
     "order_created",
     "subscription_created",
@@ -100,6 +103,12 @@ def provision_from_webhook(
         else event
     )
 
+    if event_type in {"checkout.session.completed", "checkout.session.async_payment_succeeded"}:
+        allowed = {"paid", "no_payment_required"} if event_type == "checkout.session.completed" else {"paid"}
+        if data_obj.get("payment_status") not in allowed:
+            return {"provisioned": False, "ignored": True, "event_type": event_type,
+                    "reason": "Checkout payment is not confirmed."}
+
     # Avoid double-minting when both checkout.session.completed and initial invoice.paid are subscribed
     if event_type == "invoice.paid" and str(data_obj.get("billing_reason") or "") == "subscription_create":
         return {
@@ -148,6 +157,12 @@ def provision_from_webhook(
         "customer_email": customer_email,
         "license_key": license_key,
     }
+
+
+def fulfillment_cipher(vendor_private_key_b64: str) -> Fernet:
+    """Encrypt retry payloads at rest without storing the vendor key in SQLite."""
+    digest = hashlib.sha256(b"cachesurgeon-billing-outbox-v1:" + vendor_private_key_b64.encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(digest))
 
 
 def _is_resend_sandbox(email_from: str) -> bool:
@@ -236,6 +251,7 @@ async def send_license_email(
     email_from: str,
     owner_email: str = "",
     billing_portal_url: str = "",
+    idempotency_key: str = "",
     client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     """Delivers the minted Ed25519 license key via Resend (direct to buyer or owner-alert in sandbox mode)."""
@@ -298,6 +314,7 @@ async def send_license_email(
             headers={
                 "Authorization": f"Bearer {resend_api_key}",
                 "Content-Type": "application/json",
+                **({"Idempotency-Key": idempotency_key} if idempotency_key else {}),
             },
             json=payload,
         )
