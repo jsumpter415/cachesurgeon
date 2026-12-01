@@ -25,7 +25,7 @@ CacheSurgeon operates **in flight** in `< 2 ms`:
 ## 30-Second Quickstart
 
 ```bash
-pip install git+https://github.com/jsumpter415/cachesurgeon.git
+pip install cachesurgeon
 cachesurgeon start --port 8787
 ```
 

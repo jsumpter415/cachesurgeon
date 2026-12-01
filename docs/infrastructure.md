@@ -93,7 +93,7 @@ _Snapshot captured on 2026-11-29 from live GitHub, Cloudflare, Render, and Strip
 
 ## 5. Companion & Distribution Checklist
 
-- **PyPI**: `cachesurgeon` is not yet published on PyPI (`HTTP 404` as of 2026-11-29). Currently installed via `pip install git+https://github.com/jsumpter415/cachesurgeon.git`.
+- **PyPI**: `cachesurgeon==0.1.0` published live (`https://pypi.org/project/cachesurgeon/`) via GitHub Actions OIDC Trusted Publishing (`.github/workflows/publish.yml`). Install via `pip install cachesurgeon`.
 - **Linear**: No CacheSurgeon project/issues created yet.
 - **Google Drive**: No CacheSurgeon files found.
 - **Product Hunt**: MCP connection currently unauthorized — reconnect in Plugins Manager if you want to manage launches from here.
