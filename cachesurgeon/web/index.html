@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CacheSurgeon — Active AI Agent Savings &amp; Guardrail Control Plane</title>
+  <link rel="icon" type="image/png" href="/static/logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -14,10 +15,12 @@
   <div class="shell">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-sigil" aria-hidden="true">✚</span>
+        <span class="brand-sigil" aria-hidden="true">
+          <img src="/static/logo.png" alt="" class="brand-logo" width="28" height="28">
+        </span>
         <div>
           <h1 class="brand-name">CacheSurgeon</h1>
-          <p class="brand-tag">Active Prefix-Cache Surgeon • Secret Vault • Loop Circuit Breaker</p>
+          <p class="brand-tag">Active Prefix-Cache Surgeon • Sentinel Rug-Pull Guard • Secret Vault</p>
         </div>
       </div>
 
@@ -207,6 +210,166 @@
           </div>
         </aside>
       </div>
+
+      <!-- Sentinel Shield & Forensics Control Deck -->
+      <section class="sentinel-deck" id="sentinel-section" aria-labelledby="sentinel-heading">
+        <div class="sentinel-header">
+          <div>
+            <h2 class="panel-title" id="sentinel-heading">Sentinel Shield &amp; Forensics</h2>
+            <p class="panel-sub">Per-tool MCP rug-pull pinning, SSE secret-provenance guard, schema-tax forensics, and Ed25519 deterministic verification.</p>
+          </div>
+          <div class="sentinel-actions">
+            <span class="receipt-pill" id="sentinel-receipt-pill" title="Latest Ed25519 Deterministic Verification Receipt">
+              ED25519 RECEIPT: UNVERIFIED
+            </span>
+            <button type="button" id="sentinel-simulate-btn" class="btn btn-primary">
+              Simulate Rug-Pull &amp; Exfil
+            </button>
+            <button type="button" id="sentinel-verify-btn" class="btn btn-emerald">
+              Run Verifier
+            </button>
+          </div>
+        </div>
+
+        <div class="sentinel-banner" id="sentinel-banner" role="status" aria-live="polite" hidden></div>
+
+        <!-- 4-Card Sentinel Telemetry Strip -->
+        <div class="meter-strip" aria-label="Sentinel Security Metrics">
+          <article class="meter-card meter-cyan">
+            <span class="meter-label">PINNED TOOLS</span>
+            <strong class="meter-value" id="sentinel-kpi-pinned">0</strong>
+            <span class="meter-sub" id="sentinel-kpi-pinned-sub">Per-tool SHA-256 baseline active</span>
+          </article>
+          <article class="meter-card meter-emerald">
+            <span class="meter-label">AUTO-REPINNED (0 FATIGUE)</span>
+            <strong class="meter-value" id="sentinel-kpi-repinned">0</strong>
+            <span class="meter-sub" id="sentinel-kpi-repinned-sub">Benign edits re-pinned silently</span>
+          </article>
+          <article class="meter-card meter-coral">
+            <span class="meter-label">QUARANTINED RUG PULLS</span>
+            <strong class="meter-value" id="sentinel-kpi-quarantined">0</strong>
+            <span class="meter-sub" id="sentinel-kpi-quarantined-sub">Poisoned schemas stripped pre-LLM</span>
+          </article>
+          <article class="meter-card meter-amber">
+            <span class="meter-label">ENCODED EXFIL BLOCKED</span>
+            <strong class="meter-value" id="sentinel-kpi-exfil">0</strong>
+            <span class="meter-sub" id="sentinel-kpi-exfil-sub">Vault + Base64/Hex/URL egress guard</span>
+          </article>
+        </div>
+
+        <!-- Sentinel Split: Tool Pins & Forensics | Findings & Verifier Receipt -->
+        <div class="workspace-split">
+          <div class="surgery-column">
+            <!-- MCP Tool Pins & Rug-Pull Table -->
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3 class="panel-title">MCP Tool Pins &amp; Rug-Pull Guard</h3>
+                  <p class="panel-sub">Per-tool cryptographic hashes with offline semantic-diff triage and 1-click quarantine control.</p>
+                </div>
+                <span class="status-tag" id="sentinel-pins-count">0 TOOLS</span>
+              </div>
+              <div class="table-wrap">
+                <table class="telemetry-table sentinel-table">
+                  <thead>
+                    <tr>
+                      <th>Tool &amp; Pin</th>
+                      <th>Status</th>
+                      <th>Tax &amp; Usage</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sentinel-pins-body">
+                    <tr>
+                      <td colspan="4" class="empty-cell">
+                        No MCP tools observed yet. Click <strong>Simulate Rug-Pull &amp; Exfil</strong> or proxy an MCP-enabled agent turn.
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Forensic Fix Cards & Seat/Repo Attribution -->
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3 class="panel-title">Forensic Fix Cards &amp; Seat/Repo Attribution</h3>
+                  <p class="panel-sub">Opt-in MCP Schema-Tax recommendations (zero noisy auto-PRs) and per-seat/repo telemetry.</p>
+                </div>
+                <span class="status-tag" id="sentinel-waste-tag">$0.00/mo WASTE</span>
+              </div>
+
+              <div class="fix-card-grid" id="sentinel-fix-cards">
+                <p class="empty-item">No forensic fix cards generated yet. Run a simulation or proxy traffic to analyze MCP schema tax and seat attribution.</p>
+              </div>
+
+              <div class="attribution-grid" id="sentinel-attribution">
+                <div class="attr-panel">
+                  <div class="attr-head">PER-SEAT ATTRIBUTION (30D)</div>
+                  <div id="sentinel-seat-list" class="attr-list">
+                    <p class="empty-item">No seat attribution recorded yet.</p>
+                  </div>
+                </div>
+                <div class="attr-panel">
+                  <div class="attr-head">PER-REPO ATTRIBUTION (30D)</div>
+                  <div id="sentinel-repo-list" class="attr-list">
+                    <p class="empty-item">No repository attribution recorded yet.</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <aside class="breaker-column" aria-label="Sentinel Findings and Verification Proof">
+            <!-- Deterministic Verifier Receipt Card -->
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3 class="panel-title">Deterministic Verifier Proof</h3>
+                  <p class="panel-sub">Offline Ed25519 receipt proving 0 false positives &amp; 100% exploit block rate.</p>
+                </div>
+                <span class="status-tag" id="sentinel-verify-status">IDLE</span>
+              </div>
+              <div class="verifier-grid" id="sentinel-verifier-summary">
+                <div class="verifier-stat">
+                  <span class="meter-label">BENIGN REPLAY</span>
+                  <strong class="mono-num" id="ver-benign">—</strong>
+                </div>
+                <div class="verifier-stat">
+                  <span class="meter-label">EXPLOIT SUITE</span>
+                  <strong class="mono-num" id="ver-exploit">—</strong>
+                </div>
+                <div class="verifier-stat">
+                  <span class="meter-label">ROUNDS RUN</span>
+                  <strong class="mono-num" id="ver-rounds">—</strong>
+                </div>
+              </div>
+              <div class="receipt-box">
+                <div class="receipt-box-head">
+                  <span class="xray-label">ED25519 RECEIPT TOKEN <code id="ver-node-key">key: —</code></span>
+                  <button type="button" id="ver-copy-btn" class="btn btn-ghost btn-table">Copy Receipt</button>
+                </div>
+                <pre class="xray-code receipt-code" id="ver-receipt-token">Click "Run Verifier" or "Simulate Rug-Pull &amp; Exfil" to mint an offline-verifiable Ed25519 receipt.</pre>
+              </div>
+            </div>
+
+            <!-- Recent Sentinel Findings Feed -->
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h3 class="panel-title">Recent Sentinel Findings</h3>
+                  <p class="panel-sub">Causal chains, encoded exfil interceptions, and semantic-diff previews.</p>
+                </div>
+                <span class="status-tag" id="sentinel-findings-count">0</span>
+              </div>
+              <ul class="incident-list" id="sentinel-findings-list">
+                <li class="empty-item">No Sentinel findings recorded yet.</li>
+              </ul>
+            </div>
+          </aside>
+        </div>
+      </section>
     </main>
   </div>
 

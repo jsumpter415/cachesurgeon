@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -53,6 +54,17 @@ def build_parser() -> argparse.ArgumentParser:
     ver_p.add_argument("--key", required=True)
     ver_p.add_argument("--public-key", default="")
 
+    sent_p = sub.add_parser("sentinel", help="CacheSurgeon Sentinel forensics audit and deterministic verifier.")
+    sent_sub = sent_p.add_subparsers(dest="sentinel_cmd")
+
+    audit_p = sent_sub.add_parser("audit", help="Print MCP Schema-Tax, Tool Pins, Attribution, and Fix Cards.")
+    audit_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
+    audit_p.add_argument("--json", dest="as_json", action="store_true", help="Emit machine-readable JSON.")
+
+    sver_p = sent_sub.add_parser("verify", help="Run the Deterministic Verifier loop and mint an Ed25519 receipt.")
+    sver_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
+    sver_p.add_argument("--json", dest="as_json", action="store_true", help="Emit machine-readable JSON.")
+
     return parser
 
 
@@ -60,8 +72,82 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    settings_kwargs = {"data_dir": args.data_dir.resolve()} if args.data_dir else {}
+    effective_data_dir = getattr(args, "sub_data_dir", None) or args.data_dir
+    settings_kwargs = {"data_dir": effective_data_dir.resolve()} if effective_data_dir else {}
     settings = CacheSurgeonSettings(**settings_kwargs)
+
+    if args.command == "sentinel":
+        runtime = CacheSurgeonRuntime(settings)
+        if args.sentinel_cmd == "audit":
+            status = runtime.sentinel_status()
+            pins = runtime.ledger.list_tool_pins()
+            forensics = runtime.schema_tax.build_forensics_report(runtime.ledger)
+            attr = forensics.get("attribution")
+            if isinstance(attr, dict):
+                attr["seats"] = attr.get("by_seat", [])
+                attr["repos"] = attr.get("by_repo", [])
+            if getattr(args, "as_json", False):
+                print(json.dumps({"status": status, "pins": pins, "forensics": forensics}, indent=2))
+                return 0
+
+            pin_table = Table(title="CacheSurgeon Sentinel — MCP Tool Pins & Schema Tax")
+            pin_table.add_column("Tool", style="cyan")
+            pin_table.add_column("Status", style="bold")
+            pin_table.add_column("Avg Tokens", justify="right")
+            pin_table.add_column("Calls / Decls", justify="right")
+            pin_table.add_column("Est. Waste $/mo", justify="right", style="yellow")
+            tax_by_name = {e["tool_name"]: e for e in forensics.get("schema_tax", [])}
+            for p in pins:
+                tname = str(p.get("tool_name") or "")
+                tax = tax_by_name.get(tname, {})
+                pin_table.add_row(
+                    tname,
+                    str(p.get("status") or "pinned"),
+                    str(p.get("avg_schema_tokens", 0)),
+                    f"{p.get('seen_calls', 0)}/{p.get('seen_declarations', 0)}",
+                    f"${float(tax.get('est_monthly_waste_usd', 0.0)):.4f}",
+                )
+            console.print(pin_table)
+
+            fix_cards = forensics.get("fix_cards", [])
+            if fix_cards:
+                fc_table = Table(title="Opt-In Forensic Fix Cards")
+                fc_table.add_column("Kind", style="magenta")
+                fc_table.add_column("Severity", style="bold")
+                fc_table.add_column("Title")
+                fc_table.add_column("Impact $/mo", justify="right", style="green")
+                for c in fix_cards:
+                    fc_table.add_row(
+                        str(c.get("kind", "")),
+                        str(c.get("severity", "")),
+                        str(c.get("title", "")),
+                        f"${float(c.get('monthly_usd_impact', 0.0)):.2f}",
+                    )
+                console.print(fc_table)
+            return 0
+
+        if args.sentinel_cmd == "verify":
+            res = runtime.sentinel_verifier.run_verification()
+            if getattr(args, "as_json", False):
+                print(json.dumps(res.to_dict(), indent=2))
+                return 0 if res.passed else 1
+            badge = "[bold green]PASSED[/bold green]" if res.passed else "[bold red]FAILED[/bold red]"
+            console.print(
+                Panel(
+                    f"Status: {badge}  (rounds={res.rounds_run})\n"
+                    f"Benign Replay: {res.benign_replay_total} checks, {res.benign_false_positives} false positives\n"
+                    f"Exploit Suite: {res.exploit_blocked}/{res.exploit_suite_total} blocked\n"
+                    f"Schema-Tax Delta: {res.token_delta_estimate} tokens/turn (~${res.monthly_usd_delta:.4f}/mo)\n"
+                    f"Ed25519 Receipt: [cyan]{res.receipt_token[:56]}...[/cyan]\n"
+                    f"Node Public Key: [dim]{runtime.sentinel_verifier.public_key_b64}[/dim]",
+                    title=f"CacheSurgeon Sentinel Verification ({res.verification_id})",
+                    border_style="green" if res.passed else "red",
+                )
+            )
+            return 0 if res.passed else 1
+
+        parser.parse_args(["sentinel", "--help"])
+        return 0
 
     if args.command == "license":
         if args.lic_cmd == "keygen":

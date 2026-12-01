@@ -63,10 +63,16 @@ body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  padding: var(--space-1);
   border-radius: var(--radius-sm);
   background: var(--ink-0);
-  color: var(--teal-bright);
-  font-weight: 700;
+}
+
+.wordmark-logo {
+  width: 1.5rem;
+  height: 1.5rem;
+  object-fit: contain;
+  display: block;
 }
 
 .wordmark-text {

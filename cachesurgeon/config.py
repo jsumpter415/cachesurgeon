@@ -13,6 +13,8 @@ BreakerAction = Literal["warn", "pivot", "trip"]
 SecretMode = Literal["off", "redact", "reversible"]
 ToolFirewallMode = Literal["off", "audit", "block"]
 CascadeMode = Literal["off", "same_family", "auto", "local_fallback"]
+RugPullMode = Literal["off", "audit", "quarantine"]
+ProvenanceMode = Literal["off", "audit", "block"]
 
 
 @dataclass(frozen=True)
@@ -116,6 +118,10 @@ class GuardrailPolicy(BaseModel):
     cheap_cascade_model: str = "gpt-4.1-mini"
     local_fallback_model: str = "gemma4:e4b"
     local_speed_mode: Literal["turbo", "balanced", "deep"] = "turbo"
+    sentinel_enabled: bool = True
+    rug_pull_mode: RugPullMode = "quarantine"
+    sentinel_auto_repin_benign: bool = True
+    provenance_guard_mode: ProvenanceMode = "block"
 
 
 class CacheSurgeonSettings(BaseModel):

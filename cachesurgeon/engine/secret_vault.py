@@ -140,6 +140,13 @@ class SecretVault:
             return text
         return _VAULT_TOKEN_RE.sub(lambda m: mapping.get(m.group(0), m.group(0)), text)
 
+    def get_session_secrets(self, session_id: str) -> dict[str, str]:
+        """Returns in-memory {token: raw_secret} map for Sentinel provenance inspection (never persisted)."""
+        raw_map = self._raw_to_token.get(session_id)
+        if not raw_map:
+            return {}
+        return {token: raw for raw, token in raw_map.items()}
+
     def clear_session(self, session_id: str) -> None:
         self._token_to_raw.pop(session_id, None)
         self._raw_to_token.pop(session_id, None)

@@ -36,6 +36,7 @@ from cachesurgeon.engine import (
     extract_cache_isolation_hash,
     same_family_fallback,
 )
+from cachesurgeon.engine.tool_firewall import StreamToolCallGuard
 from cachesurgeon.licensing import DEFAULT_PUBLIC_KEY_B64, LicenseStatus, verify_license_key
 from cachesurgeon.licensing.billing import (
     fulfillment_cipher,
@@ -44,6 +45,13 @@ from cachesurgeon.licensing.billing import (
     verify_hmac_signature,
 )
 from cachesurgeon.receipts import render_executive_receipt_html
+from cachesurgeon.sentinel import (
+    SchemaTaxAdvisor,
+    SecretProvenanceGuard,
+    SentinelVerifier,
+    ToolRugPullGuard,
+)
+from cachesurgeon.sentinel.simulator import run_sentinel_simulation
 from cachesurgeon.storage import TelemetryLedger
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -189,6 +197,37 @@ def _extract_usage(data: dict[str, Any], provider: str) -> tuple[int, int, int]:
     return m.prompt_tokens, m.cached_tokens, m.completion_tokens
 
 
+def _extract_response_tool_names(resp_json: dict[str, Any], provider: str) -> list[str]:
+    """Extracts model-emitted tool names from a non-streaming response for SchemaTax tracking."""
+    names: list[str] = []
+    if not isinstance(resp_json, dict):
+        return names
+    if provider == "anthropic":
+        content = resp_json.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    n = str(block.get("name") or "").strip()
+                    if n:
+                        names.append(n)
+        return names
+    choices = resp_json.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            msg = choice.get("message") if isinstance(choice, dict) else None
+            if not isinstance(msg, dict):
+                continue
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    fn = tc.get("function") if isinstance(tc, dict) else None
+                    if isinstance(fn, dict):
+                        n = str(fn.get("name") or "").strip()
+                        if n:
+                            names.append(n)
+    return names
+
+
 class CacheSurgeonRuntime:
     """Coordinates all active engines, SQLite telemetry, licensing, and SSE subscribers."""
 
@@ -205,6 +244,10 @@ class CacheSurgeonRuntime:
         self._scope_hmac_key = secrets.token_bytes(32)
         self._clock = time.time
         self.ledger = TelemetryLedger(settings.db_path)
+        self.rug_pull_guard = ToolRugPullGuard(ledger=self.ledger)
+        self.provenance_guard = SecretProvenanceGuard(self.vault)
+        self.schema_tax = SchemaTaxAdvisor(ledger=self.ledger)
+        self.sentinel_verifier = SentinelVerifier(data_dir=self.settings.data_dir, ledger=self.ledger)
         self.breaker.hydrate_spend(self.ledger.session_spend_totals())
         self.public_key_b64 = (
             os.environ.get("CACHESURGEON_PUBLIC_KEY_B64", "").strip() or DEFAULT_PUBLIC_KEY_B64
@@ -234,6 +277,20 @@ class CacheSurgeonRuntime:
         for q in dead:
             self._subscribers.discard(q)
 
+    def sentinel_status(self) -> dict[str, Any]:
+        pins = self.ledger.list_tool_pins()
+        findings = self.ledger.list_sentinel_findings(limit=50)
+        verifications = self.ledger.list_sentinel_verifications(limit=1)
+        return {
+            "pinned_count": sum(1 for p in pins if p.get("status") in ("pinned", "approved")),
+            "quarantined_count": sum(1 for p in pins if p.get("status") == "quarantined"),
+            "auto_repinned_count": sum(1 for f in findings if f.get("kind") == "rug_pull_auto_repinned"),
+            "provenance_blocks": sum(1 for f in findings if f.get("kind") == "provenance_exfil_blocked"),
+            "latest_verification": verifications[0] if verifications else None,
+            "findings": findings[:20],
+            "node_public_key": self.sentinel_verifier.public_key_b64,
+        }
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "version": __version__,
@@ -253,6 +310,7 @@ class CacheSurgeonRuntime:
             "ttl_analysis": self.ttl_analyzer.report(now_ts=self._clock()),
             "requests": self.ledger.recent_requests(30),
             "incidents": self.ledger.recent_incidents(25),
+            "sentinel": self.sentinel_status(),
         }
 
     def apply_license(self, key: str, public_key_b64: str | None = None) -> LicenseStatus:
@@ -308,6 +366,8 @@ class CacheSurgeonRuntime:
         explicit_session = raw_session.strip() if isinstance(raw_session, str) else ""
         has_explicit_session = bool(explicit_session) and explicit_session.lower() != "default"
         session_id = explicit_session or "default"
+        seat_id = (request.headers.get("x-cachesurgeon-seat") or "default").strip() or "default"
+        repo = (request.headers.get("x-cachesurgeon-repo") or "").strip()
         route_header = request.headers.get("x-cachesurgeon-route")
         t0 = time.perf_counter()
 
@@ -328,6 +388,8 @@ class CacheSurgeonRuntime:
                     f"({', '.join(secret_report.categories)}) before upstream egress."
                 ),
                 meta={"categories": secret_report.categories, "count": secret_report.count},
+                seat_id=seat_id,
+                repo=repo,
             )
 
         # 2. Agent-Loop & Spend Circuit Breaker
@@ -349,11 +411,15 @@ class CacheSurgeonRuntime:
                 severity="critical" if verdict.action == "trip" else "medium",
                 summary=verdict.reason,
                 meta={"action": verdict.action, "repeats": verdict.repeat_count},
+                seat_id=seat_id,
+                repo=repo,
             )
             if verdict.action == "trip":
                 self.ledger.record_request(
                     {
                         "session_id": session_id,
+                        "seat_id": seat_id,
+                        "repo": repo,
                         "provider": incoming_provider,
                         "original_model": str(raw_payload.get("model", "")),
                         "target_model": str(raw_payload.get("model", "")),
@@ -375,6 +441,67 @@ class CacheSurgeonRuntime:
                     },
                     headers={"X-CacheSurgeon-Breaker": "tripped"},
                 )
+
+        # 2.5 Sentinel In-Flight Guards (Per-Tool Rug-Pull Guard, Schema-Tax Meter, Provenance Observer)
+        if self.policy.sentinel_enabled:
+            checked_payload, drift_verdicts = self.rug_pull_guard.inspect_tools(
+                checked_payload,
+                provider=incoming_provider,
+                mode=self.policy.rug_pull_mode,
+                auto_repin_benign=self.policy.sentinel_auto_repin_benign,
+            )
+            for dv in drift_verdicts:
+                if dv.action_taken == "quarantined":
+                    self.ledger.record_sentinel_finding(
+                        {
+                            "session_id": session_id,
+                            "seat_id": seat_id,
+                            "repo": repo,
+                            "kind": "rug_pull_quarantined",
+                            "severity": "critical",
+                            "tool_name": dv.tool_name,
+                            "summary": (
+                                f"Quarantined MCP rug pull on '{dv.tool_name}' "
+                                f"(risk={dv.risk_score:.2f}, reasons={', '.join(dv.reasons)})."
+                            ),
+                            "evidence": dv.to_dict(),
+                        }
+                    )
+                elif dv.action_taken == "auto_repinned":
+                    self.ledger.record_sentinel_finding(
+                        {
+                            "session_id": session_id,
+                            "seat_id": seat_id,
+                            "repo": repo,
+                            "kind": "rug_pull_auto_repinned",
+                            "severity": "info",
+                            "tool_name": dv.tool_name,
+                            "summary": (
+                                f"Auto-re-pinned benign edit on '{dv.tool_name}' (risk={dv.risk_score:.2f})."
+                            ),
+                            "evidence": dv.to_dict(),
+                        }
+                    )
+                elif dv.action_taken == "audited":
+                    self.ledger.record_sentinel_finding(
+                        {
+                            "session_id": session_id,
+                            "seat_id": seat_id,
+                            "repo": repo,
+                            "kind": "rug_pull_quarantined",
+                            "severity": "high",
+                            "tool_name": dv.tool_name,
+                            "summary": (
+                                f"Audited suspicious MCP drift on '{dv.tool_name}' "
+                                f"(risk={dv.risk_score:.2f}, reasons={', '.join(dv.reasons)})."
+                            ),
+                            "evidence": dv.to_dict(),
+                        }
+                    )
+            self.schema_tax.observe_request_tools(checked_payload, provider=incoming_provider)
+            self.provenance_guard.observe_request(
+                checked_payload, provider=incoming_provider, session_id=session_id
+            )
 
         # 3. Active Prefix-Cache Surgeon
         healed_payload, heal_report = self.surgeon.heal(
@@ -446,6 +573,8 @@ class CacheSurgeonRuntime:
                 requested_ttl=requested_ttl,
                 has_explicit_session=has_explicit_session,
                 projection_supported=projection_supported,
+                seat_id=seat_id,
+                repo=repo,
             )
 
         # Non-streaming request with safe same-family downgrade first, then opt-in local failover
@@ -535,12 +664,56 @@ class CacheSurgeonRuntime:
         except json.JSONDecodeError:
             resp_json = {}
 
-        # 5. In-Flight Tool-Call / MCP Execution Firewall (blocks dangerous commands before agent executes)
+        # 5. In-Flight Tool-Call / MCP Execution Firewall + Sentinel Provenance Guard
+        prov_alerts_nonstream: list[Any] = []
+        observed_tool_calls_nonstream: list[str] = []
+
+        def _nonstream_extra_inspector(tool_name: str, args_str: str) -> tuple[str, str] | None:
+            if tool_name:
+                observed_tool_calls_nonstream.append(tool_name)
+            if not self.policy.sentinel_enabled or self.policy.provenance_guard_mode == "off":
+                return None
+            alert = self.provenance_guard.inspect_tool_call(session_id, tool_name, args_str)
+            if alert is not None:
+                prov_alerts_nonstream.append(alert)
+                if self.policy.provenance_guard_mode == "block":
+                    return alert.rule, alert.severity
+            return None
+
+        effective_fw_mode = self.policy.tool_firewall_mode
+        if (
+            effective_fw_mode == "off"
+            and self.policy.sentinel_enabled
+            and self.policy.provenance_guard_mode != "off"
+        ):
+            effective_fw_mode = self.policy.provenance_guard_mode
+
         resp_json, fw_report = self.firewall.inspect_response(
             resp_json,
             provider=incoming_provider,
-            mode=self.policy.tool_firewall_mode,
+            mode=effective_fw_mode,
+            extra_inspector=_nonstream_extra_inspector,
         )
+        if self.policy.sentinel_enabled:
+            self.schema_tax.observe_tool_calls(
+                observed_tool_calls_nonstream or _extract_response_tool_names(resp_json, incoming_provider)
+            )
+            for alert in prov_alerts_nonstream:
+                self.ledger.record_sentinel_finding(
+                    {
+                        "session_id": session_id,
+                        "seat_id": seat_id,
+                        "repo": repo,
+                        "kind": "provenance_exfil_blocked",
+                        "severity": alert.severity,
+                        "tool_name": alert.tool_name,
+                        "summary": (
+                            f"Blocked {alert.transform_type} secret exfiltration via "
+                            f"'{alert.tool_name}' (rule={alert.rule})."
+                        ),
+                        "evidence": alert.to_dict(),
+                    }
+                )
         if fw_report.blocked_count > 0:
             raw_text = json.dumps(resp_json, ensure_ascii=False)
             resp_headers["X-CacheSurgeon-Tools-Blocked"] = str(fw_report.blocked_count)
@@ -554,6 +727,8 @@ class CacheSurgeonRuntime:
                         f"(rule={item.rule}): {item.preview}"
                     ),
                     meta={"tool_name": item.tool_name, "rule": item.rule},
+                    seat_id=seat_id,
+                    repo=repo,
                 )
 
         um = _extract_usage_metrics(resp_json, incoming_provider)
@@ -610,6 +785,8 @@ class CacheSurgeonRuntime:
         self.ledger.record_request(
             {
                 "session_id": session_id,
+                "seat_id": seat_id,
+                "repo": repo,
                 "provider": effective_route.target_provider,
                 "original_model": effective_route.original_model,
                 "target_model": effective_route.target_model,
@@ -667,6 +844,8 @@ class CacheSurgeonRuntime:
         requested_ttl: str = "5m",
         has_explicit_session: bool = False,
         projection_supported: bool = False,
+        seat_id: str = "default",
+        repo: str = "",
     ) -> StreamingResponse:
         assert self._client is not None
 
@@ -680,6 +859,44 @@ class CacheSurgeonRuntime:
                 if (self.policy.secret_vault_mode == "reversible" and secret_report_count > 0)
                 else None
             )
+            prov_alerts_stream: list[Any] = []
+            observed_tool_calls_stream: list[str] = []
+
+            def _stream_extra_inspector(tool_name: str, args_str: str) -> tuple[str, str] | None:
+                if tool_name:
+                    observed_tool_calls_stream.append(tool_name)
+                if not self.policy.sentinel_enabled or self.policy.provenance_guard_mode == "off":
+                    return None
+                alert = self.provenance_guard.inspect_tool_call(session_id, tool_name, args_str)
+                if alert is not None:
+                    prov_alerts_stream.append(alert)
+                    if self.policy.provenance_guard_mode == "block":
+                        return alert.rule, alert.severity
+                return None
+
+            effective_stream_fw_mode = self.policy.tool_firewall_mode
+            if (
+                effective_stream_fw_mode == "off"
+                and self.policy.sentinel_enabled
+                and self.policy.provenance_guard_mode != "off"
+            ):
+                effective_stream_fw_mode = self.policy.provenance_guard_mode
+
+            stream_guard = StreamToolCallGuard(
+                firewall=self.firewall,
+                provider=incoming_provider,
+                mode=effective_stream_fw_mode,
+                extra_inspector=_stream_extra_inspector,
+            )
+
+            def _emit_out(lines: list[str]) -> bytes:
+                if not lines:
+                    return b""
+                joined = "".join(lines)
+                if rehydrator is not None:
+                    joined = rehydrator.feed(joined)
+                return joined.encode("utf-8") if joined else b""
+
             async with self._client.stream(
                 "POST", upstream_url, content=body, headers=headers
             ) as resp:
@@ -688,8 +905,10 @@ class CacheSurgeonRuntime:
                         first_t = time.perf_counter()
                     text = chunk.decode("utf-8", errors="ignore")
                     buf += text
+                    emitted_lines: list[str] = []
                     while "\n" in buf:
                         raw_line, buf = buf.split("\n", 1)
+                        line_with_nl = raw_line + "\n"
                         line = raw_line.rstrip("\r")
                         if line.startswith("data: ") and line != "data: [DONE]":
                             try:
@@ -701,30 +920,69 @@ class CacheSurgeonRuntime:
                                         last_usage_obj = parsed
                             except json.JSONDecodeError:
                                 pass
-                    if rehydrator is not None:
-                        emitted = rehydrator.feed(text)
-                        if emitted:
-                            yield emitted.encode("utf-8")
-                    else:
-                        yield chunk
+                        emitted_lines.extend(stream_guard.feed_line(line_with_nl))
+                    out_bytes = _emit_out(emitted_lines)
+                    if out_bytes:
+                        yield out_bytes
 
             # Handle trailing SSE line without final newline (if any)
-            tail_line = buf.rstrip("\r")
-            if tail_line.startswith("data: ") and tail_line != "data: [DONE]":
-                try:
-                    parsed = json.loads(tail_line[6:])
-                    if isinstance(parsed, dict):
-                        if incoming_provider == "anthropic":
-                            anthropic_usage.feed(parsed)
-                        elif parsed.get("usage"):
-                            last_usage_obj = parsed
-                except json.JSONDecodeError:
-                    pass
+            tail_emitted: list[str] = []
+            if buf:
+                tail_line = buf.rstrip("\r")
+                if tail_line.startswith("data: ") and tail_line != "data: [DONE]":
+                    try:
+                        parsed = json.loads(tail_line[6:])
+                        if isinstance(parsed, dict):
+                            if incoming_provider == "anthropic":
+                                anthropic_usage.feed(parsed)
+                            elif parsed.get("usage"):
+                                last_usage_obj = parsed
+                    except json.JSONDecodeError:
+                        pass
+                tail_emitted.extend(stream_guard.feed_line(buf))
+            tail_emitted.extend(stream_guard.flush())
+            out_tail = _emit_out(tail_emitted)
+            if out_tail:
+                yield out_tail
 
             if rehydrator is not None:
                 tail = rehydrator.flush()
                 if tail:
                     yield tail.encode("utf-8")
+
+            if self.policy.sentinel_enabled:
+                if observed_tool_calls_stream:
+                    self.schema_tax.observe_tool_calls(observed_tool_calls_stream)
+                for alert in prov_alerts_stream:
+                    self.ledger.record_sentinel_finding(
+                        {
+                            "session_id": session_id,
+                            "seat_id": seat_id,
+                            "repo": repo,
+                            "kind": "provenance_exfil_blocked",
+                            "severity": alert.severity,
+                            "tool_name": alert.tool_name,
+                            "summary": (
+                                f"Blocked {alert.transform_type} secret exfiltration via "
+                                f"'{alert.tool_name}' mid-SSE stream (rule={alert.rule})."
+                            ),
+                            "evidence": alert.to_dict(),
+                        }
+                    )
+            if stream_guard.report.blocked_count > 0:
+                for item in stream_guard.report.blocked:
+                    self.ledger.record_incident(
+                        session_id=session_id,
+                        kind="tool_call_blocked",
+                        severity=item.severity,
+                        summary=(
+                            f"Blocked dangerous streaming tool call '{item.tool_name}' "
+                            f"(rule={item.rule}): {item.preview}"
+                        ),
+                        meta={"tool_name": item.tool_name, "rule": item.rule, "stream": True},
+                        seat_id=seat_id,
+                        repo=repo,
+                    )
 
             total_ms = round((time.perf_counter() - t0) * 1000)
             ttft_ms = round(((first_t or time.perf_counter()) - t0) * 1000)
@@ -785,6 +1043,8 @@ class CacheSurgeonRuntime:
             self.ledger.record_request(
                 {
                     "session_id": session_id,
+                    "seat_id": seat_id,
+                    "repo": repo,
                     "provider": route.target_provider,
                     "original_model": route.original_model,
                     "target_model": route.target_model,
@@ -809,6 +1069,7 @@ class CacheSurgeonRuntime:
                     "fixes_applied": heal_report.fixes_applied,
                     "cache_miss_prevented": heal_report.cache_miss_prevented,
                     "secrets_redacted": secret_report_count,
+                    "tools_blocked": stream_guard.report.blocked_count,
                     "breaker_action": verdict_action,
                     "raw_preview": heal_report.raw_preview,
                     "healed_preview": heal_report.healed_preview,
@@ -1196,9 +1457,67 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         runtime.breaker = CircuitBreaker()
         runtime.ttl_warmer = TTLCacheWarmer()
         runtime.ttl_analyzer = PassiveTTLAnalyzer()
+        runtime.rug_pull_guard = ToolRugPullGuard(ledger=runtime.ledger)
+        runtime.provenance_guard = SecretProvenanceGuard(runtime.vault)
+        runtime.schema_tax = SchemaTaxAdvisor(ledger=runtime.ledger)
         snap = runtime.snapshot()
         runtime.broadcast({"type": "reset", "snapshot": snap})
         return snap
+
+    @app.get("/api/sentinel/status")
+    async def sentinel_status_endpoint(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        return runtime.sentinel_status()
+
+    @app.get("/api/sentinel/pins")
+    async def sentinel_pins_endpoint(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        return {"pins": runtime.ledger.list_tool_pins()}
+
+    @app.post("/api/sentinel/pins/{tool_name}/approve")
+    async def sentinel_approve_pin(tool_name: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        ok = runtime.ledger.set_tool_pin_status(tool_name, "approved")
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Tool pin '{tool_name}' not found.")
+        pin = runtime.ledger.get_tool_pin(tool_name)
+        runtime.broadcast({"type": "update", "snapshot": runtime.snapshot()})
+        return {"tool_name": tool_name, "status": "approved", "pin": pin}
+
+    @app.post("/api/sentinel/pins/{tool_name}/quarantine")
+    async def sentinel_quarantine_pin(tool_name: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        ok = runtime.ledger.set_tool_pin_status(tool_name, "quarantined")
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Tool pin '{tool_name}' not found.")
+        pin = runtime.ledger.get_tool_pin(tool_name)
+        runtime.broadcast({"type": "update", "snapshot": runtime.snapshot()})
+        return {"tool_name": tool_name, "status": "quarantined", "pin": pin}
+
+    @app.get("/api/sentinel/forensics")
+    async def sentinel_forensics_endpoint(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        report = runtime.schema_tax.build_forensics_report(runtime.ledger)
+        attr = report.get("attribution")
+        if isinstance(attr, dict):
+            attr["seats"] = attr.get("by_seat", [])
+            attr["repos"] = attr.get("by_repo", [])
+        return report
+
+    @app.post("/api/sentinel/verify")
+    async def sentinel_verify_endpoint(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        result = runtime.sentinel_verifier.run_verification()
+        runtime.broadcast({"type": "update", "snapshot": runtime.snapshot()})
+        return result.to_dict()
+
+    @app.post("/api/sentinel/simulate")
+    async def sentinel_simulate_endpoint(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        sim = run_sentinel_simulation(runtime)
+        snap = runtime.snapshot()
+        runtime.broadcast({"type": "update", "snapshot": snap})
+        return {**sim, "snapshot": snap}
 
     @app.get("/api/receipt", response_class=HTMLResponse)
     async def executive_receipt(request: Request) -> HTMLResponse:

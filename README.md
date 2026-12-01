@@ -17,8 +17,9 @@ CacheSurgeon operates **in flight** in `< 2 ms`:
 | **01. Prefix-Cache Surgeon + X-Ray** | Deterministically sorts tool arrays & JSON keys, relocates volatile system timestamps/trace IDs to the trailing user turn, and injects Anthropic `cache_control` breakpoints. | **40–87%** cloud bill cut; **0% → 98.7%** cache hit & **64×** speedup verified on local MLX. |
 | **02. Cache TTL Metadata Tracker** | Observes session TTL metadata locally without running idle eligibility checks or sending background keep-alive pings in `0.1.0`. | From 0.1.1, eligible Anthropic sessions can show projected 5-minute vs. 1-hour cache costs in `/api/metrics` (`ttl_analysis`). Projections are not measured savings. No background keep-alive pings are sent. |
 | **03. Reversible Secret & PII Vault** | Scrubs AWS, OpenAI, Stripe, Anthropic, Google, GitHub, Slack, JWT, PEM, DB URLs, and PII into opaque tokens (`__CS_AWS_ACCESS_KEY_01__`) before cloud egress. | Zero raw credentials leave your VPC or touch SQLite audit logs. |
-| **04. Tool-Call / MCP Firewall** | Inspects model-emitted OpenAI `tool_calls` and Anthropic `tool_use` blocks *before* local execution, blocking `rm -rf`, `DROP TABLE`, `curl \| bash`, SSH key reads, and force-pushes to `main`. | Pre-execution CISO guardrail with structured compliance logs. |
+| **04. Streaming Tool-Call / MCP Firewall** | Inspects model-emitted OpenAI `tool_calls` and Anthropic `tool_use` blocks *before* local execution—across both JSON and live **SSE streams** with 0ms added text TTFT—blocking `rm -rf`, `DROP TABLE`, `curl \| bash`, SSH key reads, and force-pushes to `main`. | Pre-execution CISO guardrail with structured compliance logs. |
 | **05. Loop Breaker & Safe Failover** | Fingerprints repeating failing tool loops (`warn` / autonomous `pivot` / HTTP `429` hard `trip`), enforces hard USD session budgets, and defaults to same-family safe downgrade on upstream `429`. | Eliminates OWASP LLM10 Denial-of-Wallet surprises. |
+| **06. Sentinel Shield & Forensics (`v0.2.0`)** | Per-tool SHA-256 MCP rug-pull guard with 100% offline semantic-diff triage (auto-re-pins benign edits, quarantines poisoned tools), multi-turn encoded secret-provenance guard, MCP Schema-Tax + per-seat/repo attribution, and bounded deterministic verifier minting offline Ed25519 receipts. | Stops MCP supply-chain rug pulls & base64 exfiltration with zero alert fatigue. |
 
 ---
 
@@ -43,6 +44,17 @@ export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
 # Local Ollama (accelerated through CacheSurgeon)
 export OLLAMA_BASE_URL="http://127.0.0.1:8787/v1"
 ```
+
+### Run Sentinel Forensics & Deterministic Verifier (CLI)
+
+```bash
+cachesurgeon sentinel audit
+cachesurgeon sentinel verify
+```
+
+### Deploy for a 20-Person Team in 5 Minutes
+
+See [docs/team-rollout.md](docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
 
 ### Deploy On-Premise via Docker
 

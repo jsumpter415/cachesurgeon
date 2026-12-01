@@ -4,6 +4,7 @@ const state = {
   lastTriggerEl: null,
   adminToken: sessionStorage.getItem("cachesurgeon_admin_token") || "",
   eventSource: null,
+  sentinelRefreshTimer: null,
 };
 
 const els = {
@@ -52,6 +53,33 @@ const els = {
   polRepeats: document.getElementById("pol-repeats"),
   polBudget: document.getElementById("pol-budget"),
   polCascade: document.getElementById("pol-cascade"),
+  // Sentinel Shield & Forensics
+  sentinelReceiptPill: document.getElementById("sentinel-receipt-pill"),
+  sentinelSimulateBtn: document.getElementById("sentinel-simulate-btn"),
+  sentinelVerifyBtn: document.getElementById("sentinel-verify-btn"),
+  sentinelBanner: document.getElementById("sentinel-banner"),
+  sentinelKpiPinned: document.getElementById("sentinel-kpi-pinned"),
+  sentinelKpiPinnedSub: document.getElementById("sentinel-kpi-pinned-sub"),
+  sentinelKpiRepinned: document.getElementById("sentinel-kpi-repinned"),
+  sentinelKpiRepinnedSub: document.getElementById("sentinel-kpi-repinned-sub"),
+  sentinelKpiQuarantined: document.getElementById("sentinel-kpi-quarantined"),
+  sentinelKpiQuarantinedSub: document.getElementById("sentinel-kpi-quarantined-sub"),
+  sentinelKpiExfil: document.getElementById("sentinel-kpi-exfil"),
+  sentinelKpiExfilSub: document.getElementById("sentinel-kpi-exfil-sub"),
+  sentinelPinsCount: document.getElementById("sentinel-pins-count"),
+  sentinelPinsBody: document.getElementById("sentinel-pins-body"),
+  sentinelWasteTag: document.getElementById("sentinel-waste-tag"),
+  sentinelFixCards: document.getElementById("sentinel-fix-cards"),
+  sentinelSeatList: document.getElementById("sentinel-seat-list"),
+  sentinelRepoList: document.getElementById("sentinel-repo-list"),
+  sentinelVerifyStatus: document.getElementById("sentinel-verify-status"),
+  verBenign: document.getElementById("ver-benign"),
+  verExploit: document.getElementById("ver-exploit"),
+  verRounds: document.getElementById("ver-rounds"),
+  verNodeKey: document.getElementById("ver-node-key"),
+  verReceiptToken: document.getElementById("ver-receipt-token"),
+  sentinelFindingsCount: document.getElementById("sentinel-findings-count"),
+  sentinelFindingsList: document.getElementById("sentinel-findings-list"),
 };
 
 function esc(val) {
@@ -204,6 +232,354 @@ function renderSnapshot(snap) {
       )
       .join("");
   }
+
+  // Live Sentinel telemetry from SSE snapshot
+  if (snap.sentinel) {
+    renderSentinelStatus(snap.sentinel);
+    scheduleSentinelDetailsRefresh();
+  }
+}
+
+/* --- Sentinel Shield & Forensics --- */
+
+function showSentinelBanner(message, tone = "info") {
+  if (!els.sentinelBanner) return;
+  if (!message) {
+    els.sentinelBanner.hidden = true;
+    els.sentinelBanner.textContent = "";
+    return;
+  }
+  els.sentinelBanner.dataset.tone = tone;
+  els.sentinelBanner.textContent = message;
+  els.sentinelBanner.hidden = false;
+}
+
+function renderVerifierResult(ver, nodePublicKey = "") {
+  if (nodePublicKey && els.verNodeKey) {
+    els.verNodeKey.textContent = `key: ${nodePublicKey.slice(0, 14)}…`;
+  }
+  if (!ver) {
+    if (els.sentinelReceiptPill) {
+      els.sentinelReceiptPill.textContent = "ED25519 RECEIPT: UNVERIFIED";
+      els.sentinelReceiptPill.classList.remove("is-verified", "is-failed");
+    }
+    if (els.sentinelVerifyStatus) {
+      els.sentinelVerifyStatus.textContent = "IDLE";
+      els.sentinelVerifyStatus.classList.remove("status-live");
+    }
+    if (els.verBenign) els.verBenign.textContent = "—";
+    if (els.verExploit) els.verExploit.textContent = "—";
+    if (els.verRounds) els.verRounds.textContent = "—";
+    if (els.verReceiptToken) {
+      els.verReceiptToken.textContent =
+        'Click "Run Verifier" or "Simulate Rug-Pull & Exfil" to mint an offline-verifiable Ed25519 receipt.';
+    }
+    return;
+  }
+
+  const passed = Boolean(ver.passed);
+  const benignTotal = Number(ver.benign_replay_total ?? 0);
+  const benignFp = Number(ver.benign_false_positives ?? 0);
+  const exploitTotal = Number(ver.exploit_suite_total ?? 0);
+  const exploitBlocked = Number(ver.exploit_blocked ?? 0);
+  const rounds = Number(ver.rounds_run ?? 1);
+  const token = String(ver.receipt_token || "");
+  const shortReceipt = token ? `${token.slice(0, 22)}…` : "SIGNED";
+
+  if (els.sentinelReceiptPill) {
+    els.sentinelReceiptPill.classList.toggle("is-verified", passed);
+    els.sentinelReceiptPill.classList.toggle("is-failed", !passed);
+    els.sentinelReceiptPill.textContent = passed
+      ? `ED25519 VERIFIED • ${shortReceipt}`
+      : `ED25519 FAILED • ${benignFp} FP`;
+  }
+  if (els.sentinelVerifyStatus) {
+    els.sentinelVerifyStatus.textContent = passed ? "VERIFIED" : "FAILED";
+    els.sentinelVerifyStatus.classList.toggle("status-live", passed);
+  }
+  if (els.verBenign) els.verBenign.textContent = `${benignTotal} (${benignFp} FP)`;
+  if (els.verExploit) els.verExploit.textContent = `${exploitBlocked} / ${exploitTotal} blocked`;
+  if (els.verRounds) els.verRounds.textContent = `${rounds}`;
+  if (els.verReceiptToken) {
+    els.verReceiptToken.textContent = token || "(no receipt token returned)";
+  }
+}
+
+function formatFindingEvidence(ev) {
+  if (!ev || typeof ev !== "object") return "";
+  const lines = [];
+  if (Array.isArray(ev.causal_chain) && ev.causal_chain.length) {
+    lines.push(`chain: ${ev.causal_chain.join(" -> ")}`);
+  }
+  if (ev.transform_type) {
+    lines.push(`transform: ${ev.transform_type}`);
+  }
+  if (Array.isArray(ev.reasons) && ev.reasons.length) {
+    lines.push(`signals: ${ev.reasons.join("; ")}`);
+  }
+  if (ev.diff_preview) {
+    lines.push(`diff: ${String(ev.diff_preview).slice(0, 220)}`);
+  }
+  return lines.join("\n");
+}
+
+function renderSentinelStatus(status) {
+  if (!status) return;
+  const pinned = Number(status.pinned_count ?? 0);
+  const repinned = Number(status.auto_repinned_count ?? 0);
+  const quarantined = Number(status.quarantined_count ?? 0);
+  const exfil = Number(status.provenance_blocks ?? 0);
+
+  if (els.sentinelKpiPinned) els.sentinelKpiPinned.textContent = String(pinned);
+  if (els.sentinelKpiRepinned) els.sentinelKpiRepinned.textContent = String(repinned);
+  if (els.sentinelKpiQuarantined) els.sentinelKpiQuarantined.textContent = String(quarantined);
+  if (els.sentinelKpiExfil) els.sentinelKpiExfil.textContent = String(exfil);
+
+  renderVerifierResult(status.latest_verification || null, status.node_public_key || "");
+
+  const findings = status.findings || [];
+  if (els.sentinelFindingsCount) els.sentinelFindingsCount.textContent = String(findings.length);
+  if (els.sentinelFindingsList) {
+    if (!findings.length) {
+      els.sentinelFindingsList.innerHTML = `<li class="empty-item">No Sentinel findings recorded yet.</li>`;
+    } else {
+      els.sentinelFindingsList.innerHTML = findings
+        .map((f) => {
+          const evText = formatFindingEvidence(f.evidence);
+          const metaBits = [f.tool_name, f.seat_id && f.seat_id !== "default" ? `seat:${f.seat_id}` : "", f.repo]
+            .filter(Boolean)
+            .join(" • ");
+          const demoBadge = f.is_demo ? `<span class="badge badge-breaker">DEMO</span>` : "";
+          return `
+            <li class="incident-item" data-severity="${esc(f.severity || "medium")}">
+              <div class="incident-head">
+                <strong>${esc(f.kind || "sentinel_alert")} ${demoBadge}</strong>
+                <span>${esc(String(f.created_at || "").slice(11, 19))} UTC</span>
+              </div>
+              <p class="incident-body">${esc(f.summary)}</p>
+              ${metaBits ? `<span class="meter-sub">${esc(metaBits)}</span>` : ""}
+              ${evText ? `<pre class="finding-evidence">${esc(evText)}</pre>` : ""}
+            </li>`;
+        })
+        .join("");
+    }
+  }
+}
+
+function pinStatusBadge(pin) {
+  const rawStatus = String(pin.status || "pinned").toLowerCase();
+  const diffNote = String(pin.last_diff_summary || "").toLowerCase();
+  const isAutoRepinned =
+    rawStatus === "auto_repinned" ||
+    (rawStatus === "pinned" && Number(pin.mutation_count || 0) > 0 && diffNote.includes("auto"));
+
+  if (rawStatus === "quarantined") {
+    return `<span class="badge badge-quarantined">QUARANTINED</span>`;
+  }
+  if (isAutoRepinned) {
+    return `<span class="badge badge-repinned">AUTO-REPINNED</span>`;
+  }
+  if (rawStatus === "approved") {
+    return `<span class="badge badge-approved">APPROVED</span>`;
+  }
+  return `<span class="badge badge-pinned">PINNED</span>`;
+}
+
+function renderSentinelPins(payload) {
+  const pins = Array.isArray(payload) ? payload : payload?.pins || [];
+  if (els.sentinelPinsCount) {
+    els.sentinelPinsCount.textContent = `${pins.length} ${pins.length === 1 ? "TOOL" : "TOOLS"}`;
+  }
+  if (!els.sentinelPinsBody) return;
+
+  if (!pins.length) {
+    els.sentinelPinsBody.innerHTML = `
+      <tr>
+        <td colspan="4" class="empty-cell">
+          No MCP tools observed yet. Click <strong>Simulate Rug-Pull &amp; Exfil</strong> or proxy an MCP-enabled agent turn.
+        </td>
+      </tr>`;
+    return;
+  }
+
+  els.sentinelPinsBody.innerHTML = pins
+    .map((pin) => {
+      const name = String(pin.tool_name || "");
+      const hash = String(pin.canonical_hash || "");
+      const shortHash = hash ? `${hash.slice(0, 10)}…` : "pending";
+      const tokens = Number(pin.avg_schema_tokens || 0);
+      const calls = Number(pin.seen_calls || 0);
+      const decls = Number(pin.seen_declarations || 0);
+      const muts = Number(pin.mutation_count || 0);
+      const diff = String(pin.last_diff_summary || "");
+      const st = String(pin.status || "pinned").toLowerCase();
+      const approveDisabled = st === "approved" ? "disabled" : "";
+      const quarantineDisabled = st === "quarantined" ? "disabled" : "";
+
+      return `
+        <tr>
+          <td>
+            <div class="tool-pin-head">
+              <strong>${esc(name)}</strong>
+              <code class="hash-chip" title="${esc(hash)}">${esc(shortHash)}</code>
+              ${muts > 0 ? `<span class="badge badge-breaker">${muts}x DRIFT</span>` : ""}
+            </div>
+            ${diff ? `<p class="tool-diff-note">${esc(diff)}</p>` : ""}
+          </td>
+          <td>${pinStatusBadge(pin)}</td>
+          <td>
+            <div class="usage-stack mono-num">
+              <span>${tokens.toLocaleString()} tok</span>
+              <span class="meter-sub">${calls.toLocaleString()} / ${decls.toLocaleString()} calls</span>
+            </div>
+          </td>
+          <td>
+            <div class="action-cell">
+              <button type="button" class="btn btn-emerald btn-table" data-pin-action="approve" data-tool-name="${esc(name)}" ${approveDisabled}>Approve</button>
+              <button type="button" class="btn btn-coral btn-table" data-pin-action="quarantine" data-tool-name="${esc(name)}" ${quarantineDisabled}>Quarantine</button>
+            </div>
+          </td>
+        </tr>`;
+    })
+    .join("");
+}
+
+function renderAttributionRows(container, rows, keyField, emptyText) {
+  if (!container) return;
+  if (!rows || !rows.length) {
+    container.innerHTML = `<p class="empty-item">${esc(emptyText)}</p>`;
+    return;
+  }
+  container.innerHTML = rows
+    .map((r) => {
+      const label = String(r[keyField] || "default");
+      const reqs = Number(r.requests || 0);
+      const hit = Number(r.cache_hit_pct || 0).toFixed(1);
+      const cost = Number(r.actual_cost_usd || 0).toFixed(4);
+      const saved = Number(r.saved_usd || 0).toFixed(4);
+      const findings = Number(r.sentinel_findings || 0) + Number(r.incidents || 0);
+      return `
+        <div class="attr-row">
+          <span class="attr-name">${esc(label)}</span>
+          <span class="attr-stats">${reqs} reqs • ${hit}% hit • $${cost} ($${saved} saved)${
+            findings > 0 ? ` • ${findings} alerts` : ""
+          }</span>
+        </div>`;
+    })
+    .join("");
+}
+
+function renderSentinelForensics(forensics) {
+  if (!forensics) return;
+  const schemaTax = forensics.schema_tax || [];
+  const totalWaste =
+    forensics.total_monthly_schema_waste_usd != null
+      ? Number(forensics.total_monthly_schema_waste_usd)
+      : schemaTax.reduce((acc, item) => acc + Number(item.est_monthly_waste_usd || 0), 0);
+
+  if (els.sentinelWasteTag) {
+    els.sentinelWasteTag.textContent = `$${totalWaste.toFixed(2)}/mo WASTE`;
+  }
+
+  const fixCards = forensics.fix_cards || [];
+  if (els.sentinelFixCards) {
+    if (!fixCards.length && !schemaTax.length) {
+      els.sentinelFixCards.innerHTML = `<p class="empty-item">No forensic fix cards generated yet. Run a simulation or proxy traffic to analyze MCP schema tax and seat attribution.</p>`;
+    } else if (fixCards.length) {
+      els.sentinelFixCards.innerHTML = fixCards
+        .map((c) => {
+          const impact = Number(c.monthly_usd_impact || 0);
+          const impactBadge =
+            impact > 0
+              ? `<span class="badge badge-breaker">$${impact.toFixed(2)}/mo</span>`
+              : `<span class="badge badge-pinned">SECURITY</span>`;
+          const verifiedBadge = c.verified
+            ? `<span class="badge badge-heal">VERIFIED</span>`
+            : `<span class="badge">OPT-IN FIX</span>`;
+          return `
+            <article class="fix-card" data-severity="${esc(c.severity || "medium")}">
+              <div class="fix-card-head">
+                <h4 class="fix-card-title">${esc(c.title)}</h4>
+                <div class="pill-group">${impactBadge}${verifiedBadge}</div>
+              </div>
+              <div class="fix-card-meta">
+                <span>${esc(c.kind)}</span>
+                <span>•</span>
+                <span>${esc(c.seat_or_repo || "workspace")}</span>
+              </div>
+              <p class="fix-card-copy">${esc(c.root_cause)}</p>
+              <p class="fix-card-action"><strong>Recommended Opt-In Action:</strong> ${esc(c.suggested_fix)}</p>
+            </article>`;
+        })
+        .join("");
+    } else {
+      // Fallback: show observed MCP schema-tax entries when no fix cards triggered yet
+      els.sentinelFixCards.innerHTML = schemaTax
+        .slice(0, 4)
+        .map(
+          (e) => `
+            <article class="fix-card" data-severity="medium">
+              <div class="fix-card-head">
+                <h4 class="fix-card-title">${esc(e.tool_name)}</h4>
+                <span class="badge badge-pinned">${Number(e.avg_schema_tokens || 0).toLocaleString()} tok/turn</span>
+              </div>
+              <div class="fix-card-meta">
+                <span>${Number(e.calls || 0)}/${Number(e.declarations || 0)} calls (${(
+                  Number(e.usage_rate || 0) * 100
+                ).toFixed(1)}%)</span>
+                <span>•</span>
+                <span>$${Number(e.est_monthly_waste_usd || 0).toFixed(2)}/mo est. waste</span>
+              </div>
+              <p class="fix-card-action">${esc(e.recommendation)}</p>
+            </article>`
+        )
+        .join("");
+    }
+  }
+
+  const attr = forensics.attribution || {};
+  const seats = attr.by_seat || attr.seats || [];
+  const repos = attr.by_repo || attr.repos || [];
+  renderAttributionRows(els.sentinelSeatList, seats, "seat_id", "No seat attribution recorded yet.");
+  renderAttributionRows(els.sentinelRepoList, repos, "repo", "No repository attribution recorded yet.");
+}
+
+async function fetchSentinelDetails() {
+  try {
+    const [pinsRes, forensicsRes] = await Promise.all([
+      fetch("/api/sentinel/pins", { headers: authHeaders() }),
+      fetch("/api/sentinel/forensics", { headers: authHeaders() }),
+    ]);
+    if (pinsRes.ok) renderSentinelPins(await pinsRes.json());
+    if (forensicsRes.ok) renderSentinelForensics(await forensicsRes.json());
+  } catch {
+    // non-fatal during startup or reconnect
+  }
+}
+
+async function fetchSentinelAll() {
+  try {
+    const [statusRes, pinsRes, forensicsRes] = await Promise.all([
+      fetch("/api/sentinel/status", { headers: authHeaders() }),
+      fetch("/api/sentinel/pins", { headers: authHeaders() }),
+      fetch("/api/sentinel/forensics", { headers: authHeaders() }),
+    ]);
+    if (statusRes.ok) renderSentinelStatus(await statusRes.json());
+    if (pinsRes.ok) renderSentinelPins(await pinsRes.json());
+    if (forensicsRes.ok) renderSentinelForensics(await forensicsRes.json());
+  } catch {
+    // non-fatal during startup or reconnect
+  }
+}
+
+function scheduleSentinelDetailsRefresh() {
+  if (state.sentinelRefreshTimer) {
+    clearTimeout(state.sentinelRefreshTimer);
+  }
+  state.sentinelRefreshTimer = setTimeout(() => {
+    state.sentinelRefreshTimer = null;
+    fetchSentinelDetails();
+  }, 200);
 }
 
 function authHeaders(extra = {}) {
@@ -251,6 +627,7 @@ async function fetchInitial() {
   }
   if (res.ok) {
     renderSnapshot(await res.json());
+    await fetchSentinelAll();
     connectEvents();
     return true;
   }
@@ -293,8 +670,136 @@ function bindEvents() {
 
   els.resetBtn.addEventListener("click", async () => {
     const res = await fetch("/api/reset", { method: "POST", headers: authHeaders() });
-    if (res.ok) renderSnapshot(await res.json());
+    if (res.ok) {
+      renderSnapshot(await res.json());
+      await fetchSentinelAll();
+      showSentinelBanner("", "info");
+    }
   });
+
+  if (els.sentinelSimulateBtn) {
+    els.sentinelSimulateBtn.addEventListener("click", async () => {
+      els.sentinelSimulateBtn.disabled = true;
+      els.sentinelSimulateBtn.textContent = "Simulating Rug-Pull & Exfil...";
+      showSentinelBanner("Running 4-step Sentinel simulation (benign edit, rug pull, encoded exfil, Ed25519 verifier)...", "info");
+      try {
+        const res = await fetch("/api/sentinel/simulate", {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        if (!res.ok) {
+          showSentinelBanner(`Sentinel simulation failed (HTTP ${res.status}).`, "error");
+          return;
+        }
+        const data = await res.json();
+        if (data.snapshot) renderSnapshot(data.snapshot);
+        if (data.verification) renderVerifierResult(data.verification);
+        await fetchSentinelAll();
+        showSentinelBanner(
+          "Sentinel simulation complete: benign edit auto-repinned, rug pull quarantined, encoded exfil blocked, Ed25519 receipt minted.",
+          "success"
+        );
+      } catch {
+        showSentinelBanner("Unable to reach /api/sentinel/simulate. Check proxy connection.", "error");
+      } finally {
+        els.sentinelSimulateBtn.disabled = false;
+        els.sentinelSimulateBtn.textContent = "Simulate Rug-Pull & Exfil";
+      }
+    });
+  }
+
+  if (els.sentinelVerifyBtn) {
+    els.sentinelVerifyBtn.addEventListener("click", async () => {
+      els.sentinelVerifyBtn.disabled = true;
+      els.sentinelVerifyBtn.textContent = "Verifying Rules...";
+      showSentinelBanner("Running deterministic benign replay & adversarial exploit suite...", "info");
+      try {
+        const res = await fetch("/api/sentinel/verify", {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        if (!res.ok) {
+          showSentinelBanner(`Verifier run failed (HTTP ${res.status}).`, "error");
+          return;
+        }
+        const data = await res.json();
+        const ver = data.verification || data;
+        renderVerifierResult(ver, data.node_public_key || "");
+        await fetchSentinelAll();
+        if (ver.passed) {
+          showSentinelBanner(
+            `Ed25519 verification passed: ${ver.benign_replay_total} benign (${ver.benign_false_positives} FP), ${ver.exploit_blocked}/${ver.exploit_suite_total} exploits blocked.`,
+            "success"
+          );
+        } else {
+          showSentinelBanner(
+            `Verification flagged issues: ${ver.benign_false_positives} false positives, ${ver.exploit_blocked}/${ver.exploit_suite_total} exploits blocked.`,
+            "error"
+          );
+        }
+      } catch {
+        showSentinelBanner("Unable to reach /api/sentinel/verify. Check proxy connection.", "error");
+      } finally {
+        els.sentinelVerifyBtn.disabled = false;
+        els.sentinelVerifyBtn.textContent = "Run Verifier";
+      }
+    });
+  }
+
+  const verCopyBtn = document.getElementById("ver-copy-btn");
+  if (verCopyBtn) {
+    verCopyBtn.addEventListener("click", async () => {
+      const tokenText = (els.verReceiptToken?.textContent || "").trim();
+      if (!tokenText || !tokenText.startsWith("CS-VERIFY-")) {
+        showSentinelBanner("Run Verifier or Simulate first to generate a signed receipt token.", "info");
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(tokenText);
+        verCopyBtn.textContent = "Copied!";
+        setTimeout(() => {
+          verCopyBtn.textContent = "Copy Receipt";
+        }, 1600);
+      } catch {
+        showSentinelBanner("Clipboard unavailable; select and copy the token manually.", "error");
+      }
+    });
+  }
+
+  if (els.sentinelPinsBody) {
+    els.sentinelPinsBody.addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-pin-action]");
+      if (!btn || btn.disabled) return;
+      const action = btn.dataset.pinAction;
+      const toolName = btn.dataset.toolName;
+      if (!action || !toolName) return;
+
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = action === "approve" ? "Approving..." : "Quarantining...";
+      try {
+        const res = await fetch(
+          `/api/sentinel/pins/${encodeURIComponent(toolName)}/${encodeURIComponent(action)}`,
+          { method: "POST", headers: authHeaders() }
+        );
+        if (!res.ok) {
+          showSentinelBanner(`Failed to ${action} tool "${toolName}" (HTTP ${res.status}).`, "error");
+          btn.disabled = false;
+          btn.textContent = origText;
+          return;
+        }
+        await fetchSentinelAll();
+        showSentinelBanner(
+          `Tool "${toolName}" marked as ${action === "approve" ? "approved" : "quarantined"}.`,
+          "success"
+        );
+      } catch {
+        showSentinelBanner(`Network error updating tool "${toolName}".`, "error");
+        btn.disabled = false;
+        btn.textContent = origText;
+      }
+    });
+  }
 
   els.policyForm.addEventListener("submit", async (e) => {
     e.preventDefault();

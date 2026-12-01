@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -66,7 +66,9 @@ class TelemetryLedger:
                     breaker_action TEXT NOT NULL DEFAULT 'allow',
                     raw_preview TEXT NOT NULL DEFAULT '',
                     healed_preview TEXT NOT NULL DEFAULT '',
-                    is_demo INTEGER NOT NULL DEFAULT 0
+                    is_demo INTEGER NOT NULL DEFAULT 0,
+                    seat_id TEXT NOT NULL DEFAULT 'default',
+                    repo TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE TABLE IF NOT EXISTS incidents (
@@ -77,7 +79,55 @@ class TelemetryLedger:
                     severity TEXT NOT NULL,
                     summary TEXT NOT NULL,
                     meta_json TEXT NOT NULL DEFAULT '{}',
+                    is_demo INTEGER NOT NULL DEFAULT 0,
+                    seat_id TEXT NOT NULL DEFAULT 'default',
+                    repo TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS tool_pins (
+                    tool_name TEXT PRIMARY KEY,
+                    canonical_hash TEXT NOT NULL,
+                    description_snapshot TEXT NOT NULL,
+                    schema_snapshot TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pinned',
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    mutation_count INTEGER NOT NULL DEFAULT 0,
+                    last_diff_summary TEXT NOT NULL DEFAULT '',
+                    seen_calls INTEGER NOT NULL DEFAULT 0,
+                    seen_declarations INTEGER NOT NULL DEFAULT 0,
+                    avg_schema_tokens INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS sentinel_findings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    seat_id TEXT NOT NULL DEFAULT 'default',
+                    repo TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    tool_name TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL DEFAULT '{}',
                     is_demo INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS sentinel_verifications (
+                    verification_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    target_kind TEXT NOT NULL,
+                    target_id TEXT NOT NULL,
+                    rounds_run INTEGER NOT NULL,
+                    benign_replay_total INTEGER NOT NULL,
+                    benign_false_positives INTEGER NOT NULL,
+                    exploit_suite_total INTEGER NOT NULL,
+                    exploit_blocked INTEGER NOT NULL,
+                    token_delta_estimate INTEGER NOT NULL DEFAULT 0,
+                    monthly_usd_delta REAL NOT NULL DEFAULT 0.0,
+                    passed INTEGER NOT NULL DEFAULT 0,
+                    receipt_token TEXT NOT NULL DEFAULT '',
+                    details_json TEXT NOT NULL DEFAULT '{}'
                 );
 
                 CREATE TABLE IF NOT EXISTS issued_licenses (
@@ -125,6 +175,15 @@ class TelemetryLedger:
             if "usage_observed" not in cols:
                 # Leave legacy pre-migration rows as NULL (unknown telemetry status), never upgrading them to 1.
                 conn.execute("ALTER TABLE requests ADD COLUMN usage_observed INTEGER DEFAULT NULL")
+            if "seat_id" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN seat_id TEXT NOT NULL DEFAULT 'default'")
+            if "repo" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN repo TEXT NOT NULL DEFAULT ''")
+            inc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(incidents)").fetchall()}
+            if "seat_id" not in inc_cols:
+                conn.execute("ALTER TABLE incidents ADD COLUMN seat_id TEXT NOT NULL DEFAULT 'default'")
+            if "repo" not in inc_cols:
+                conn.execute("ALTER TABLE incidents ADD COLUMN repo TEXT NOT NULL DEFAULT ''")
             lic_cols = {r["name"] for r in conn.execute("PRAGMA table_info(issued_licenses)").fetchall()}
             if "event_id" not in lic_cols:
                 conn.execute("ALTER TABLE issued_licenses ADD COLUMN event_id TEXT NOT NULL DEFAULT ''")
@@ -141,8 +200,8 @@ class TelemetryLedger:
                     raw_cost_usd, actual_cost_usd, saved_usd,
                     ttft_ms, total_ms, proxy_overhead_ms, raw_prefix_hash, healed_prefix_hash,
                     fixes_json, cache_miss_prevented, secrets_redacted, tools_blocked,
-                    breaker_action, raw_preview, healed_preview, is_demo
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    breaker_action, raw_preview, healed_preview, is_demo, seat_id, repo
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.get("created_at") or _utc_now(),
@@ -176,6 +235,8 @@ class TelemetryLedger:
                     record.get("raw_preview", "")[:360],
                     record.get("healed_preview", "")[:360],
                     1 if record.get("is_demo") else 0,
+                    str(record.get("seat_id") or "default").strip() or "default",
+                    str(record.get("repo") or "").strip(),
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -188,12 +249,14 @@ class TelemetryLedger:
         summary: str,
         meta: dict[str, Any] | None = None,
         is_demo: bool = False,
+        seat_id: str = "default",
+        repo: str = "",
     ) -> int:
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO incidents (created_at, session_id, kind, severity, summary, meta_json, is_demo)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO incidents (created_at, session_id, kind, severity, summary, meta_json, is_demo, seat_id, repo)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     _utc_now(),
@@ -203,6 +266,8 @@ class TelemetryLedger:
                     summary,
                     json.dumps(meta or {}),
                     1 if is_demo else 0,
+                    str(seat_id or "default").strip() or "default",
+                    str(repo or "").strip(),
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -439,7 +504,338 @@ class TelemetryLedger:
                 if float(r["total_usd"] or 0.0) > 0.0
             }
 
+    # --- Sentinel Persistence & Team Attribution ---
+
+    def upsert_tool_pin(
+        self,
+        tool_name: str,
+        canonical_hash: str,
+        description_snapshot: str,
+        schema_snapshot: str,
+        status: str = "pinned",
+        last_diff_summary: str = "",
+        mutated: bool = False,
+    ) -> None:
+        now = _utc_now()
+        mut_inc = 1 if mutated else 0
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO tool_pins (
+                    tool_name, canonical_hash, description_snapshot, schema_snapshot,
+                    status, first_seen_at, last_seen_at, mutation_count, last_diff_summary
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tool_name) DO UPDATE SET
+                    canonical_hash = excluded.canonical_hash,
+                    description_snapshot = excluded.description_snapshot,
+                    schema_snapshot = excluded.schema_snapshot,
+                    status = excluded.status,
+                    last_seen_at = excluded.last_seen_at,
+                    mutation_count = tool_pins.mutation_count + ?,
+                    last_diff_summary = excluded.last_diff_summary
+                """,
+                (
+                    tool_name,
+                    canonical_hash,
+                    description_snapshot,
+                    schema_snapshot,
+                    status,
+                    now,
+                    now,
+                    mut_inc,
+                    last_diff_summary,
+                    mut_inc,
+                ),
+            )
+
+    def get_tool_pin(self, tool_name: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM tool_pins WHERE tool_name = ?",
+                (tool_name,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_tool_pins(self) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM tool_pins
+                ORDER BY
+                    CASE status WHEN 'quarantined' THEN 0 WHEN 'pinned' THEN 1 ELSE 2 END,
+                    last_seen_at DESC,
+                    tool_name ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def set_tool_pin_status(self, tool_name: str, status: str) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE tool_pins SET status = ?, last_seen_at = ? WHERE tool_name = ?",
+                (status, _utc_now(), tool_name),
+            )
+            return cur.rowcount > 0
+
+    def record_tool_observation(
+        self,
+        tool_name: str,
+        schema_tokens: int = 0,
+        was_called: bool = False,
+    ) -> None:
+        cleaned = (tool_name or "").strip()
+        if not cleaned:
+            return
+        now = _utc_now()
+        tokens = max(0, int(schema_tokens))
+        call_inc = 1 if was_called else 0
+        decl_inc = 1 if tokens > 0 else 0
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT seen_calls, seen_declarations, avg_schema_tokens FROM tool_pins WHERE tool_name = ?",
+                (cleaned,),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO tool_pins (
+                        tool_name, canonical_hash, description_snapshot, schema_snapshot,
+                        status, first_seen_at, last_seen_at, mutation_count, last_diff_summary,
+                        seen_calls, seen_declarations, avg_schema_tokens
+                    ) VALUES (?, '', '', '{}', 'pinned', ?, ?, 0, '', ?, ?, ?)
+                    """,
+                    (cleaned, now, now, call_inc, decl_inc, tokens),
+                )
+                return
+
+            prev_calls = int(row["seen_calls"] or 0)
+            prev_decls = int(row["seen_declarations"] or 0)
+            prev_avg = int(row["avg_schema_tokens"] or 0)
+            new_calls = prev_calls + call_inc
+            new_decls = prev_decls + decl_inc
+            if decl_inc:
+                new_avg = int(round(((prev_avg * prev_decls) + tokens) / new_decls))
+            else:
+                new_avg = prev_avg
+            conn.execute(
+                """
+                UPDATE tool_pins
+                SET seen_calls = ?, seen_declarations = ?, avg_schema_tokens = ?, last_seen_at = ?
+                WHERE tool_name = ?
+                """,
+                (new_calls, new_decls, new_avg, now, cleaned),
+            )
+
+    def record_sentinel_finding(self, finding: dict[str, Any]) -> int:
+        evidence_raw = finding.get("evidence_json")
+        if evidence_raw is None:
+            evidence_raw = json.dumps(finding.get("evidence", {}), ensure_ascii=False)
+        elif not isinstance(evidence_raw, str):
+            evidence_raw = json.dumps(evidence_raw, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO sentinel_findings (
+                    created_at, session_id, seat_id, repo, kind, severity,
+                    tool_name, summary, evidence_json, is_demo
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    finding.get("created_at") or _utc_now(),
+                    str(finding.get("session_id") or "default"),
+                    str(finding.get("seat_id") or "default").strip() or "default",
+                    str(finding.get("repo") or "").strip(),
+                    str(finding.get("kind") or "sentinel_alert"),
+                    str(finding.get("severity") or "medium"),
+                    str(finding.get("tool_name") or ""),
+                    str(finding.get("summary") or ""),
+                    evidence_raw,
+                    1 if finding.get("is_demo") else 0,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_sentinel_findings(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sentinel_findings ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["evidence"] = json.loads(item.pop("evidence_json", "{}"))
+            except json.JSONDecodeError:
+                item["evidence"] = {}
+            item["is_demo"] = bool(item["is_demo"])
+            out.append(item)
+        return out
+
+    def record_sentinel_verification(self, record: dict[str, Any]) -> None:
+        details_raw = record.get("details_json")
+        if details_raw is None:
+            details_raw = json.dumps(record.get("details", {}), ensure_ascii=False)
+        elif not isinstance(details_raw, str):
+            details_raw = json.dumps(details_raw, ensure_ascii=False)
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO sentinel_verifications (
+                    verification_id, created_at, target_kind, target_id,
+                    rounds_run, benign_replay_total, benign_false_positives,
+                    exploit_suite_total, exploit_blocked,
+                    token_delta_estimate, monthly_usd_delta,
+                    passed, receipt_token, details_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(record.get("verification_id") or f"ver-{uuid4().hex[:12]}"),
+                    record.get("created_at") or _utc_now(),
+                    str(record.get("target_kind") or "full_audit"),
+                    str(record.get("target_id") or "sentinel"),
+                    int(record.get("rounds_run", 1)),
+                    int(record.get("benign_replay_total", 0)),
+                    int(record.get("benign_false_positives", 0)),
+                    int(record.get("exploit_suite_total", 0)),
+                    int(record.get("exploit_blocked", 0)),
+                    int(record.get("token_delta_estimate", 0)),
+                    float(record.get("monthly_usd_delta", 0.0)),
+                    1 if record.get("passed") else 0,
+                    str(record.get("receipt_token") or ""),
+                    details_raw,
+                ),
+            )
+
+    def list_sentinel_verifications(self, limit: int = 25) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sentinel_verifications ORDER BY created_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            try:
+                item["details"] = json.loads(item.pop("details_json", "{}"))
+            except json.JSONDecodeError:
+                item["details"] = {}
+            item["passed"] = bool(item["passed"])
+            out.append(item)
+        return out
+
+    def seat_repo_attribution(self, days: int = 30) -> dict[str, Any]:
+        """Aggregates spend, cache hit rate, loops, and security incidents by seat and repo."""
+        window_days = max(1, int(days))
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
+        with self._lock, self._connect() as conn:
+            seat_rows = conn.execute(
+                """
+                SELECT
+                    seat_id,
+                    COUNT(*) AS requests,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                    COALESCE(SUM(actual_cost_usd), 0.0) AS actual_cost_usd,
+                    COALESCE(SUM(saved_usd), 0.0) AS saved_usd,
+                    COALESCE(SUM(CASE WHEN breaker_action IN ('pivot', 'trip') THEN 1 ELSE 0 END), 0) AS loops
+                FROM requests
+                WHERE created_at >= ?
+                GROUP BY seat_id
+                ORDER BY actual_cost_usd DESC, requests DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+            seat_inc_rows = conn.execute(
+                "SELECT seat_id, COUNT(*) AS c FROM incidents WHERE created_at >= ? GROUP BY seat_id",
+                (cutoff,),
+            ).fetchall()
+            seat_find_rows = conn.execute(
+                "SELECT seat_id, COUNT(*) AS c FROM sentinel_findings WHERE created_at >= ? GROUP BY seat_id",
+                (cutoff,),
+            ).fetchall()
+
+            repo_rows = conn.execute(
+                """
+                SELECT
+                    repo,
+                    COUNT(*) AS requests,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                    COALESCE(SUM(actual_cost_usd), 0.0) AS actual_cost_usd,
+                    COALESCE(SUM(saved_usd), 0.0) AS saved_usd,
+                    COALESCE(SUM(CASE WHEN breaker_action IN ('pivot', 'trip') THEN 1 ELSE 0 END), 0) AS loops
+                FROM requests
+                WHERE created_at >= ?
+                GROUP BY repo
+                ORDER BY actual_cost_usd DESC, requests DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+            repo_inc_rows = conn.execute(
+                "SELECT repo, COUNT(*) AS c FROM incidents WHERE created_at >= ? GROUP BY repo",
+                (cutoff,),
+            ).fetchall()
+            repo_find_rows = conn.execute(
+                "SELECT repo, COUNT(*) AS c FROM sentinel_findings WHERE created_at >= ? GROUP BY repo",
+                (cutoff,),
+            ).fetchall()
+
+        seat_inc = {str(r["seat_id"]): int(r["c"]) for r in seat_inc_rows}
+        seat_find = {str(r["seat_id"]): int(r["c"]) for r in seat_find_rows}
+        repo_inc = {str(r["repo"]): int(r["c"]) for r in repo_inc_rows}
+        repo_find = {str(r["repo"]): int(r["c"]) for r in repo_find_rows}
+
+        by_seat: list[dict[str, Any]] = []
+        for r in seat_rows:
+            sid = str(r["seat_id"] or "default")
+            pt = int(r["prompt_tokens"] or 0)
+            ct = int(r["cached_tokens"] or 0)
+            by_seat.append(
+                {
+                    "seat_id": sid,
+                    "requests": int(r["requests"] or 0),
+                    "prompt_tokens": pt,
+                    "cached_tokens": ct,
+                    "cache_hit_pct": round((ct / pt) * 100.0, 1) if pt else 0.0,
+                    "actual_cost_usd": round(float(r["actual_cost_usd"] or 0.0), 4),
+                    "saved_usd": round(float(r["saved_usd"] or 0.0), 4),
+                    "loops": int(r["loops"] or 0),
+                    "incidents": seat_inc.get(sid, 0),
+                    "sentinel_findings": seat_find.get(sid, 0),
+                }
+            )
+
+        by_repo: list[dict[str, Any]] = []
+        for r in repo_rows:
+            raw_repo = str(r["repo"] or "")
+            pt = int(r["prompt_tokens"] or 0)
+            ct = int(r["cached_tokens"] or 0)
+            by_repo.append(
+                {
+                    "repo": raw_repo or "(unattributed)",
+                    "requests": int(r["requests"] or 0),
+                    "prompt_tokens": pt,
+                    "cached_tokens": ct,
+                    "cache_hit_pct": round((ct / pt) * 100.0, 1) if pt else 0.0,
+                    "actual_cost_usd": round(float(r["actual_cost_usd"] or 0.0), 4),
+                    "saved_usd": round(float(r["saved_usd"] or 0.0), 4),
+                    "loops": int(r["loops"] or 0),
+                    "incidents": repo_inc.get(raw_repo, 0),
+                    "sentinel_findings": repo_find.get(raw_repo, 0),
+                }
+            )
+
+        return {
+            "days": window_days,
+            "by_seat": by_seat,
+            "by_repo": by_repo,
+        }
+
     def clear_all(self) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM requests")
             conn.execute("DELETE FROM incidents")
+            conn.execute("DELETE FROM tool_pins")
+            conn.execute("DELETE FROM sentinel_findings")
+            conn.execute("DELETE FROM sentinel_verifications")
