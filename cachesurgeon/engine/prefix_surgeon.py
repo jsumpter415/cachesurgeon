@@ -6,8 +6,11 @@ import copy
 import hashlib
 import json
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
+
+MAX_ANTHROPIC_CACHE_BREAKPOINTS = 4
 
 # Volatile metadata patterns that destroy strict top-down KV prefix caching
 _ISO_TS_RE = re.compile(
@@ -110,11 +113,52 @@ class PrefixHealReport:
     healed_preview: str = ""
 
 
+def _count_anthropic_cache_breakpoints(payload: dict[str, Any]) -> int:
+    """Counts existing Anthropic cache_control breakpoints across tools, system, and messages."""
+    count = 0
+    tools = payload.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, dict) and isinstance(tool.get("cache_control"), dict):
+                count += 1
+    sys_val = payload.get("system")
+    if isinstance(sys_val, list):
+        for block in sys_val:
+            if isinstance(block, dict) and isinstance(block.get("cache_control"), dict):
+                count += 1
+    msgs = payload.get("messages")
+    if isinstance(msgs, list):
+        for msg in msgs:
+            if not isinstance(msg, dict):
+                continue
+            if isinstance(msg.get("cache_control"), dict):
+                count += 1
+            content = msg.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and isinstance(part.get("cache_control"), dict):
+                        count += 1
+    return count
+
+
 class PrefixSurgeon:
     """Heals prompt prefixes in flight and tracks byte-level cache stability per session."""
 
-    def __init__(self) -> None:
-        self._last_hashes: dict[str, tuple[str, str]] = {}
+    def __init__(self, max_sessions: int = 2048) -> None:
+        self._max_sessions = max(1, max_sessions)
+        self._last_hashes: OrderedDict[str, tuple[str, str]] = OrderedDict()
+
+    def _get_last_hashes(self, session_id: str) -> tuple[str, str]:
+        if session_id in self._last_hashes:
+            self._last_hashes.move_to_end(session_id)
+            return self._last_hashes[session_id]
+        return ("", "")
+
+    def _set_last_hashes(self, session_id: str, raw_hash: str, healed_hash: str) -> None:
+        self._last_hashes[session_id] = (raw_hash, healed_hash)
+        self._last_hashes.move_to_end(session_id)
+        while len(self._last_hashes) > self._max_sessions:
+            self._last_hashes.popitem(last=False)
 
     def heal(
         self,
@@ -130,8 +174,8 @@ class PrefixSurgeon:
         raw_json = json.dumps(raw_prefix, ensure_ascii=False)
 
         if not enabled:
-            prev_raw, prev_healed = self._last_hashes.get(session_id, ("", ""))
-            self._last_hashes[session_id] = (raw_hash, raw_hash)
+            prev_raw, prev_healed = self._get_last_hashes(session_id)
+            self._set_last_hashes(session_id, raw_hash, raw_hash)
             return payload, PrefixHealReport(
                 raw_prefix_hash=raw_hash,
                 healed_prefix_hash=raw_hash,
@@ -207,28 +251,37 @@ class PrefixSurgeon:
                 if isinstance(msgs, list):
                     _append_relocated_to_last_user(msgs, relocated_all)
 
-        # 3. Auto-inject Anthropic ephemeral cache_control breakpoints if missing
+        # 3. Auto-inject Anthropic ephemeral cache_control breakpoints if missing (capped at 4 total)
         if provider == "anthropic" and inject_anthropic_cache_control:
             injected = False
+            breakpoints = _count_anthropic_cache_breakpoints(out)
             sys_val = out.get("system")
-            if isinstance(sys_val, str) and len(sys_val) >= 200:
-                out["system"] = [
-                    {
-                        "type": "text",
-                        "text": sys_val,
-                        "cache_control": {"type": "ephemeral"},
-                    }
-                ]
-                injected = True
-            elif isinstance(sys_val, list) and sys_val:
-                last_sys = sys_val[-1]
-                if isinstance(last_sys, dict) and "cache_control" not in last_sys:
-                    last_sys["cache_control"] = {"type": "ephemeral"}
+            if breakpoints < MAX_ANTHROPIC_CACHE_BREAKPOINTS:
+                if isinstance(sys_val, str) and len(sys_val) >= 200:
+                    out["system"] = [
+                        {
+                            "type": "text",
+                            "text": sys_val,
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ]
+                    breakpoints += 1
                     injected = True
-            if isinstance(out.get("tools"), list) and out["tools"]:
+                elif isinstance(sys_val, list) and sys_val:
+                    last_sys = sys_val[-1]
+                    if isinstance(last_sys, dict) and "cache_control" not in last_sys:
+                        last_sys["cache_control"] = {"type": "ephemeral"}
+                        breakpoints += 1
+                        injected = True
+            if (
+                breakpoints < MAX_ANTHROPIC_CACHE_BREAKPOINTS
+                and isinstance(out.get("tools"), list)
+                and out["tools"]
+            ):
                 last_tool = out["tools"][-1]
                 if isinstance(last_tool, dict) and "cache_control" not in last_tool:
                     last_tool["cache_control"] = {"type": "ephemeral"}
+                    breakpoints += 1
                     injected = True
             if injected:
                 fixes.append("injected_anthropic_cache_control")
@@ -237,8 +290,8 @@ class PrefixSurgeon:
         healed_hash = _sha256_short(healed_prefix)
         healed_json = json.dumps(healed_prefix, ensure_ascii=False)
 
-        prev_raw, prev_healed = self._last_hashes.get(session_id, ("", ""))
-        self._last_hashes[session_id] = (raw_hash, healed_hash)
+        prev_raw, prev_healed = self._get_last_hashes(session_id)
+        self._set_last_hashes(session_id, raw_hash, healed_hash)
 
         prev_raw_matched = bool(prev_raw and prev_raw == raw_hash)
         prev_healed_matched = bool(prev_healed and prev_healed == healed_hash)

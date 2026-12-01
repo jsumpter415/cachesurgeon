@@ -59,3 +59,29 @@ def test_circuit_breaker_trips_hard_on_session_budget_cap() -> None:
     assert verdict.triggered is True
     assert verdict.action == "trip"
     assert "hard cap" in verdict.reason
+
+
+def test_circuit_breaker_bounded_lru_and_restart_spend_hydration(tmp_path) -> None:
+    from cachesurgeon.config import CacheSurgeonSettings
+    from cachesurgeon.proxy.server import CacheSurgeonRuntime
+
+    breaker = CircuitBreaker(max_sessions=3)
+    for i in range(5):
+        breaker.record_spend(f"s{i}", 1.25)
+    assert len(breaker._session_spend) == 3
+    assert breaker.get_spend("s0") == 0.0
+    assert breaker.get_spend("s4") == 1.25
+
+    # Persist real spend in SQLite, then boot a fresh runtime to confirm hydration survives restart
+    settings = CacheSurgeonSettings(data_dir=tmp_path / "data")
+    rt1 = CacheSurgeonRuntime(settings)
+    rt1.ledger.record_request(
+        {"session_id": "persisted-sess", "actual_cost_usd": 4.50, "is_demo": False}
+    )
+    rt1.ledger.record_request(
+        {"session_id": "demo-sess", "actual_cost_usd": 99.00, "is_demo": True}
+    )
+
+    rt2 = CacheSurgeonRuntime(settings)
+    assert rt2.breaker.get_spend("persisted-sess") == 4.50
+    assert rt2.breaker.get_spend("demo-sess") == 0.0

@@ -58,3 +58,45 @@ def test_anthropic_cache_control_injection() -> None:
     assert isinstance(healed["system"], list)
     assert healed["system"][-1]["cache_control"] == {"type": "ephemeral"}
     assert healed["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+
+
+def test_anthropic_cache_control_respects_4_breakpoint_limit() -> None:
+    surgeon = PrefixSurgeon()
+    req_with_3 = {
+        "model": "claude-sonnet-4",
+        "system": "You are an autonomous coding agent. " * 15,
+        "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "m1", "cache_control": {"type": "ephemeral"}}]},
+            {"role": "user", "content": [{"type": "text", "text": "m2", "cache_control": {"type": "ephemeral"}}]},
+            {"role": "user", "content": [{"type": "text", "text": "m3", "cache_control": {"type": "ephemeral"}}]},
+        ],
+    }
+    healed_3, rep_3 = surgeon.heal(req_with_3, provider="anthropic", session_id="a-cap-3")
+    assert "injected_anthropic_cache_control" in rep_3.fixes_applied
+    assert healed_3["system"][-1]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in healed_3["tools"][-1]
+
+    req_with_4 = {
+        "model": "claude-sonnet-4",
+        "system": "You are an autonomous coding agent. " * 15,
+        "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": f"m{i}", "cache_control": {"type": "ephemeral"}}]}
+            for i in range(4)
+        ],
+    }
+    healed_4, rep_4 = surgeon.heal(req_with_4, provider="anthropic", session_id="a-cap-4")
+    assert "injected_anthropic_cache_control" not in rep_4.fixes_applied
+    assert isinstance(healed_4["system"], str)
+    assert "cache_control" not in healed_4["tools"][-1]
+
+
+def test_prefix_surgeon_evicts_sessions_beyond_max_lru() -> None:
+    surgeon = PrefixSurgeon(max_sessions=3)
+    for i in range(5):
+        surgeon.heal({"messages": [{"role": "user", "content": f"hi {i}"}]}, session_id=f"s{i}")
+    assert len(surgeon._last_hashes) == 3
+    assert "s0" not in surgeon._last_hashes
+    assert "s1" not in surgeon._last_hashes
+    assert "s4" in surgeon._last_hashes

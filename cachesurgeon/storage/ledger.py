@@ -392,6 +392,26 @@ class TelemetryLedger:
         ]
         return "\n".join(lines) + "\n"
 
+    def session_spend_totals(self, limit: int = 2048) -> dict[str, float]:
+        """Returns persisted non-demo USD spend totals per session for restart hydration."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT session_id, COALESCE(SUM(actual_cost_usd), 0.0) AS total_usd
+                FROM requests
+                WHERE is_demo = 0
+                GROUP BY session_id
+                ORDER BY MAX(id) DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            return {
+                str(r["session_id"]): round(float(r["total_usd"] or 0.0), 6)
+                for r in reversed(rows)
+                if float(r["total_usd"] or 0.0) > 0.0
+            }
+
     def clear_all(self) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM requests")

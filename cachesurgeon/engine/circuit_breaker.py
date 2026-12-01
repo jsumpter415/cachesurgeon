@@ -5,7 +5,8 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from collections import deque
+import threading
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -69,22 +70,46 @@ def _extract_latest_signature(payload: dict[str, Any]) -> tuple[str, str]:
 class CircuitBreaker:
     """Detects runaway autonomous agent loops and enforces hard USD session budgets."""
 
-    def __init__(self, window_size: int = 12) -> None:
+    def __init__(self, window_size: int = 12, max_sessions: int = 2048) -> None:
         self._window_size = window_size
-        self._fingerprints: dict[str, deque[str]] = {}
-        self._session_spend: dict[str, float] = {}
+        self._max_sessions = max(1, max_sessions)
+        self._lock = threading.Lock()
+        self._fingerprints: OrderedDict[str, deque[str]] = OrderedDict()
+        self._session_spend: OrderedDict[str, float] = OrderedDict()
+
+    def _evict_lru(self, store: OrderedDict[str, Any]) -> None:
+        while len(store) > self._max_sessions:
+            store.popitem(last=False)
+
+    def hydrate_spend(self, totals: dict[str, float]) -> None:
+        """Restores persisted session spend totals from SQLite on startup."""
+        with self._lock:
+            for session_id, usd in totals.items():
+                val = round(max(0.0, float(usd)), 6)
+                if val > 0:
+                    self._session_spend[session_id] = val
+                    self._session_spend.move_to_end(session_id)
+            self._evict_lru(self._session_spend)
 
     def record_spend(self, session_id: str, usd: float) -> float:
-        total = round(self._session_spend.get(session_id, 0.0) + max(0.0, usd), 6)
-        self._session_spend[session_id] = total
-        return total
+        with self._lock:
+            total = round(self._session_spend.get(session_id, 0.0) + max(0.0, usd), 6)
+            self._session_spend[session_id] = total
+            self._session_spend.move_to_end(session_id)
+            self._evict_lru(self._session_spend)
+            return total
 
     def get_spend(self, session_id: str) -> float:
-        return self._session_spend.get(session_id, 0.0)
+        with self._lock:
+            if session_id in self._session_spend:
+                self._session_spend.move_to_end(session_id)
+                return self._session_spend[session_id]
+            return 0.0
 
     def reset_session(self, session_id: str) -> None:
-        self._fingerprints.pop(session_id, None)
-        self._session_spend.pop(session_id, None)
+        with self._lock:
+            self._fingerprints.pop(session_id, None)
+            self._session_spend.pop(session_id, None)
 
     def evaluate(
         self,
@@ -95,27 +120,35 @@ class CircuitBreaker:
         repeat_threshold: int = 3,
         max_session_usd: float = 5.0,
     ) -> tuple[dict[str, Any], BreakerVerdict]:
-        spend = self.get_spend(session_id)
-        if not enabled:
-            return payload, BreakerVerdict(session_spend_usd=spend)
+        with self._lock:
+            spend = self._session_spend.get(session_id, 0.0)
+            if session_id in self._session_spend:
+                self._session_spend.move_to_end(session_id)
+            if not enabled:
+                return payload, BreakerVerdict(session_spend_usd=spend)
 
-        # 1. Hard USD Denial-of-Wallet ceiling always trips regardless of loop state
-        if spend >= max_session_usd:
-            return payload, BreakerVerdict(
-                triggered=True,
-                action="trip",
-                reason=f"Session spend (${spend:.4f}) reached hard cap (${max_session_usd:.2f}).",
-                session_spend_usd=spend,
-            )
+            # 1. Hard USD Denial-of-Wallet ceiling always trips regardless of loop state
+            if spend >= max_session_usd:
+                return payload, BreakerVerdict(
+                    triggered=True,
+                    action="trip",
+                    reason=f"Session spend (${spend:.4f}) reached hard cap (${max_session_usd:.2f}).",
+                    session_spend_usd=spend,
+                )
 
-        # 2. Sliding-window semantic loop detection
-        sig, label = _extract_latest_signature(payload)
-        if not sig:
-            return payload, BreakerVerdict(session_spend_usd=spend)
+            # 2. Sliding-window semantic loop detection
+            sig, label = _extract_latest_signature(payload)
+            if not sig:
+                return payload, BreakerVerdict(session_spend_usd=spend)
 
-        window = self._fingerprints.setdefault(session_id, deque(maxlen=self._window_size))
-        window.append(sig)
-        repeats = sum(1 for item in window if item == sig)
+            window = self._fingerprints.get(session_id)
+            if window is None:
+                window = deque(maxlen=self._window_size)
+                self._fingerprints[session_id] = window
+            self._fingerprints.move_to_end(session_id)
+            self._evict_lru(self._fingerprints)
+            window.append(sig)
+            repeats = sum(1 for item in window if item == sig)
 
         if repeats < repeat_threshold:
             return payload, BreakerVerdict(

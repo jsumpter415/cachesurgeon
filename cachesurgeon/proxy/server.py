@@ -82,6 +82,7 @@ class CacheSurgeonRuntime:
         self.firewall = ToolCallFirewall()
         self.ttl_warmer = TTLCacheWarmer()
         self.ledger = TelemetryLedger(settings.db_path)
+        self.breaker.hydrate_spend(self.ledger.session_spend_totals())
         self.public_key_b64 = (
             os.environ.get("CACHESURGEON_PUBLIC_KEY_B64", "").strip() or DEFAULT_PUBLIC_KEY_B64
         )
