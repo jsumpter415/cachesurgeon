@@ -5,10 +5,38 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cachesurgeon"
 version = "0.1.0"
-description = "CacheSurgeon — Active AI Agent Prefix-Cache Surgeon, Reversible Secret Vault, and Runaway-Loop Circuit Breaker Gateway."
+description = "CacheSurgeon — Active AI Agent Prefix-Cache Surgeon, Net-Savings TTL Warmer, Reversible Secret Vault, and Tool-Call Firewall."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
+authors = [
+    { name = "Jonathan Sumpter", email = "licenses@cachesurgeon.com" },
+]
+keywords = [
+    "ai-agents",
+    "prompt-caching",
+    "llm-proxy",
+    "anthropic",
+    "openai",
+    "ollama",
+    "mcp",
+    "security",
+    "finops",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn>=0.32.0",
@@ -17,6 +45,11 @@ dependencies = [
     "cryptography>=42.0.0",
     "rich>=13.9.0",
 ]
+
+[project.urls]
+Homepage = "https://cachesurgeon.com"
+Repository = "https://github.com/jsumpter415/cachesurgeon"
+Issues = "https://github.com/jsumpter415/cachesurgeon/issues"
 
 [project.optional-dependencies]
 dev = [
