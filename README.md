@@ -4,6 +4,8 @@
 
 > Stop paying 10× for broken prompt caches, runaway coding-agent loops, and accidental `.env` secret leaks.
 
+![CacheSurgeon Sentinel v0.2.0 Live Demo — Per-Tool MCP Rug-Pull Guard, Encoded Exfil Block & Ed25519 Verifier](docs/assets/sentinel_demo.gif)
+
 ---
 
 ## Why CacheSurgeon Exists
