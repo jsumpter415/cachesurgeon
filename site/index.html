@@ -25,7 +25,7 @@
     "name": "CacheSurgeon",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "macOS, Linux, Docker",
-    "softwareVersion": "0.1.0",
+    "softwareVersion": "0.1.1",
     "url": "https://cachesurgeon.com/",
     "downloadUrl": "https://github.com/jsumpter415/cachesurgeon",
     "license": "https://opensource.org/licenses/MIT",
@@ -66,7 +66,7 @@
     <section class="hero-band" id="theater">
       <div class="container hero-grid">
         <div class="hero-editorial">
-          <p class="clinical-kicker">OPEN-CORE ACTIVE AGENT GATEWAY • v0.1.0</p>
+          <p class="clinical-kicker">OPEN-CORE ACTIVE AGENT GATEWAY • v0.1.1</p>
           <h1 class="hero-title">
             Your coding agents are bleeding <em>90% of their prompt cache</em> on every turn.
           </h1>
@@ -170,12 +170,12 @@
             <span class="anatomy-num">02</span>
             <div class="anatomy-main">
               <h3>Cache TTL Metadata Tracker</h3>
-              <p>Anthropic's default 5-minute cache TTL punishes code reviews and coffee breaks: returning at minute 6 forces a full 1.25× cache rebuild. In <code>v0.1.0</code>, the runtime <strong>observes session TTL metadata only</strong>—it does not run idle eligibility checks or send background keep-alive pings, and the TTL tracker retains no prompts or upstream API keys.</p>
+              <p>Anthropic's default 5-minute cache TTL punishes code reviews and coffee breaks: returning at minute 6 forces a full 1.25× cache rebuild. In <code>v0.1.1</code>, the runtime <strong>observes session TTL metadata and passive 5m-vs-1h cache economics</strong>—it does not run idle eligibility checks or send background keep-alive pings, and the TTL tracker retains no prompts or upstream API keys.</p>
             </div>
             <div class="anatomy-metric">
-              <span class="metric-tag">OBSERVE ONLY v0.1.0</span>
+              <span class="metric-tag">PASSIVE v0.1.1</span>
               <strong>0 pings</strong>
-              <span>session metadata only</span>
+              <span>metadata &amp; 5m-vs-1h only</span>
             </div>
           </li>
 
