@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cachesurgeon"
-version = "0.1.0"
-description = "CacheSurgeon — Active AI Agent Prefix-Cache Surgeon, Net-Savings TTL Warmer, Reversible Secret Vault, and Tool-Call Firewall."
+version = "0.1.1"
+description = "CacheSurgeon — Active AI Agent Prefix-Cache Surgeon, Cache TTL Metadata Tracker, Reversible Secret Vault, and Tool-Call Firewall."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"

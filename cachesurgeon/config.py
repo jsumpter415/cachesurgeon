@@ -69,15 +69,21 @@ def estimate_costs(
     completion_tokens: int,
     assumed_unhealed_cached_tokens: int = 0,
     original_model: str | None = None,
+    cache_creation_5m_tokens: int = 0,
+    cache_creation_1h_tokens: int = 0,
 ) -> tuple[float, float, float]:
     """Returns (raw_unhealed_usd, actual_usd, saved_usd)."""
     actual_price = lookup_model_price(model)
     raw_price = lookup_model_price(original_model or model)
 
-    uncached_actual = max(0, prompt_tokens - cached_tokens)
+    c5m = max(0, int(cache_creation_5m_tokens))
+    c1h = max(0, int(cache_creation_1h_tokens))
+    uncached_actual = max(0, prompt_tokens - cached_tokens - c5m - c1h)
     actual_usd = (
         (uncached_actual * actual_price.input_per_m)
         + (cached_tokens * actual_price.cached_input_per_m)
+        + (c5m * actual_price.input_per_m * 1.25)
+        + (c1h * actual_price.input_per_m * 2.0)
         + (completion_tokens * actual_price.output_per_m)
     ) / 1_000_000.0
 

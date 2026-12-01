@@ -62,6 +62,128 @@ def _extract_prefix_slice(payload: dict[str, Any], provider: str) -> dict[str, A
     return prefix
 
 
+def _collect_anthropic_cache_controls(payload: dict[str, Any]) -> tuple[list[Any], bool, tuple[int, int | None] | None]:
+    """Collects Anthropic cache_control objects, flags unsupported shapes, and finds exact last message breakpoint.
+
+    Returns (cache_controls, has_unsupported_shape, last_msg_bp) where last_msg_bp is
+    (message_index, content_part_index_or_None).
+    """
+    controls: list[Any] = []
+    unsupported = False
+    last_msg_bp: tuple[int, int | None] | None = None
+
+    tools = payload.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, dict) and "cache_control" in tool:
+                cc = tool.get("cache_control")
+                controls.append(cc)
+                if not isinstance(cc, dict):
+                    unsupported = True
+
+    sys_val = payload.get("system")
+    if isinstance(sys_val, list):
+        for block in sys_val:
+            if isinstance(block, dict) and "cache_control" in block:
+                cc = block.get("cache_control")
+                controls.append(cc)
+                if not isinstance(cc, dict):
+                    unsupported = True
+
+    msgs = payload.get("messages")
+    if isinstance(msgs, list):
+        for m_idx, msg in enumerate(msgs):
+            if not isinstance(msg, dict):
+                continue
+            if "cache_control" in msg:
+                cc = msg.get("cache_control")
+                controls.append(cc)
+                if not isinstance(cc, dict):
+                    unsupported = True
+                last_msg_bp = (m_idx, None)
+            content = msg.get("content")
+            if isinstance(content, list):
+                for p_idx, part in enumerate(content):
+                    if not isinstance(part, dict):
+                        continue
+                    if "cache_control" in part:
+                        cc = part.get("cache_control")
+                        controls.append(cc)
+                        if not isinstance(cc, dict):
+                            unsupported = True
+                        last_msg_bp = (m_idx, p_idx)
+                    # Nested cache_control inside tool_result.content is an unsupported/ambiguous shape
+                    nested_content = part.get("content")
+                    if isinstance(nested_content, list):
+                        for sub in nested_content:
+                            if isinstance(sub, dict) and "cache_control" in sub:
+                                controls.append(sub.get("cache_control"))
+                                unsupported = True
+
+    if len(controls) > MAX_ANTHROPIC_CACHE_BREAKPOINTS:
+        unsupported = True
+
+    return controls, unsupported, last_msg_bp
+
+
+def _classify_anthropic_requested_ttl(controls: list[Any]) -> tuple[str, bool]:
+    """Returns (requested_ttl, ttl_is_clean) where requested_ttl is '5m', '1h', 'mixed', 'unknown', or 'none'."""
+    if not controls:
+        return "none", False
+
+    ttls: set[str] = set()
+    for cc in controls:
+        if not isinstance(cc, dict):
+            return "unknown", False
+        if cc.get("type") != "ephemeral":
+            return "unknown", False
+        raw_ttl = cc.get("ttl")
+        if raw_ttl is None:
+            ttls.add("5m")
+        else:
+            norm = str(raw_ttl).strip().lower()
+            if norm in ("5m", "1h"):
+                ttls.add(norm)
+            else:
+                return "unknown", False
+
+    if len(ttls) > 1:
+        return "mixed", False
+    ttl = next(iter(ttls))
+    return ttl, True
+
+
+def extract_cache_isolation_hash(payload: dict[str, Any], provider: str) -> tuple[str, str, bool]:
+    """Returns (canonical_prefix_hash, requested_ttl, projection_supported).
+
+    Covers tools, system, and the exact Anthropic message/part prefix up to the last
+    cache_control breakpoint. Produces a one-way SHA-256 digest without retaining raw prompts.
+    """
+    scope: dict[str, Any] = _extract_prefix_slice(payload, provider)
+    if provider == "anthropic":
+        controls, unsupported, last_msg_bp = _collect_anthropic_cache_controls(payload)
+        requested_ttl, ttl_clean = _classify_anthropic_requested_ttl(controls)
+        msgs = payload.get("messages")
+        if isinstance(msgs, list) and last_msg_bp is not None:
+            m_idx, p_idx = last_msg_bp
+            prefix_msgs: list[Any] = list(msgs[:m_idx])
+            bp_msg = msgs[m_idx]
+            if p_idx is not None and isinstance(bp_msg, dict) and isinstance(bp_msg.get("content"), list):
+                trimmed_msg = dict(bp_msg)
+                trimmed_msg["content"] = bp_msg["content"][: p_idx + 1]
+                prefix_msgs.append(trimmed_msg)
+            else:
+                prefix_msgs.append(bp_msg)
+            scope["cached_messages_prefix"] = prefix_msgs
+        projection_supported = (not unsupported) and ttl_clean and requested_ttl in ("5m", "1h")
+    else:
+        requested_ttl = "provider_default"
+        projection_supported = False
+    canonical = _canonicalize(scope)
+    encoded = json.dumps(canonical, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:24], requested_ttl, projection_supported
+
+
 def _strip_volatile(text: str) -> tuple[str, list[str]]:
     """Removes per-second timestamps & trace IDs from static system text, returning relocated snippets."""
     relocated: list[str] = []

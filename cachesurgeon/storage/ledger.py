@@ -44,7 +44,13 @@ class TelemetryLedger:
                     route_reason TEXT NOT NULL,
                     prompt_tokens INTEGER NOT NULL DEFAULT 0,
                     cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_5m_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_1h_tokens INTEGER NOT NULL DEFAULT 0,
+                    cache_creation_unknown_tokens INTEGER NOT NULL DEFAULT 0,
                     completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    is_stream INTEGER NOT NULL DEFAULT 0,
+                    usage_observed INTEGER DEFAULT NULL,
                     raw_cost_usd REAL NOT NULL DEFAULT 0.0,
                     actual_cost_usd REAL NOT NULL DEFAULT 0.0,
                     saved_usd REAL NOT NULL DEFAULT 0.0,
@@ -106,6 +112,19 @@ class TelemetryLedger:
                 conn.execute("ALTER TABLE requests ADD COLUMN proxy_overhead_ms REAL NOT NULL DEFAULT 0.0")
             if "tools_blocked" not in cols:
                 conn.execute("ALTER TABLE requests ADD COLUMN tools_blocked INTEGER NOT NULL DEFAULT 0")
+            if "cache_creation_tokens" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0")
+            if "cache_creation_5m_tokens" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN cache_creation_5m_tokens INTEGER NOT NULL DEFAULT 0")
+            if "cache_creation_1h_tokens" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN cache_creation_1h_tokens INTEGER NOT NULL DEFAULT 0")
+            if "cache_creation_unknown_tokens" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN cache_creation_unknown_tokens INTEGER NOT NULL DEFAULT 0")
+            if "is_stream" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN is_stream INTEGER NOT NULL DEFAULT 0")
+            if "usage_observed" not in cols:
+                # Leave legacy pre-migration rows as NULL (unknown telemetry status), never upgrading them to 1.
+                conn.execute("ALTER TABLE requests ADD COLUMN usage_observed INTEGER DEFAULT NULL")
             lic_cols = {r["name"] for r in conn.execute("PRAGMA table_info(issued_licenses)").fetchall()}
             if "event_id" not in lic_cols:
                 conn.execute("ALTER TABLE issued_licenses ADD COLUMN event_id TEXT NOT NULL DEFAULT ''")
@@ -116,12 +135,14 @@ class TelemetryLedger:
                 """
                 INSERT INTO requests (
                     created_at, session_id, provider, original_model, target_model, route_reason,
-                    prompt_tokens, cached_tokens, completion_tokens,
+                    prompt_tokens, cached_tokens, cache_creation_tokens,
+                    cache_creation_5m_tokens, cache_creation_1h_tokens, cache_creation_unknown_tokens,
+                    completion_tokens, is_stream, usage_observed,
                     raw_cost_usd, actual_cost_usd, saved_usd,
                     ttft_ms, total_ms, proxy_overhead_ms, raw_prefix_hash, healed_prefix_hash,
                     fixes_json, cache_miss_prevented, secrets_redacted, tools_blocked,
                     breaker_action, raw_preview, healed_preview, is_demo
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.get("created_at") or _utc_now(),
@@ -132,7 +153,13 @@ class TelemetryLedger:
                     record.get("route_reason", "primary_upstream"),
                     int(record.get("prompt_tokens", 0)),
                     int(record.get("cached_tokens", 0)),
+                    int(record.get("cache_creation_tokens", 0)),
+                    int(record.get("cache_creation_5m_tokens", 0)),
+                    int(record.get("cache_creation_1h_tokens", 0)),
+                    int(record.get("cache_creation_unknown_tokens", 0)),
                     int(record.get("completion_tokens", 0)),
+                    1 if record.get("is_stream") else 0,
+                    (1 if record["usage_observed"] else 0) if "usage_observed" in record and record["usage_observed"] is not None else None,
                     float(record.get("raw_cost_usd", 0.0)),
                     float(record.get("actual_cost_usd", 0.0)),
                     float(record.get("saved_usd", 0.0)),
@@ -386,7 +413,7 @@ class TelemetryLedger:
             "# HELP cachesurgeon_proxy_overhead_ms Average surgical proxy overhead in milliseconds.",
             "# TYPE cachesurgeon_proxy_overhead_ms gauge",
             f"cachesurgeon_proxy_overhead_ms {s['avg_overhead_ms']}",
-            "# HELP cachesurgeon_ttl_net_saved_usd Net USD saved by TTL cache warmer.",
+            "# HELP cachesurgeon_ttl_net_saved_usd Recorded TTL keep-alive net USD (0.0 when passive/no pings sent).",
             "# TYPE cachesurgeon_ttl_net_saved_usd counter",
             f"cachesurgeon_ttl_net_saved_usd {ttl.get('net_ttl_saved_usd', 0.0)}",
         ]

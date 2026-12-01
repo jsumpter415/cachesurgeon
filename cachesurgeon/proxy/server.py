@@ -7,8 +7,10 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, AsyncIterator
 from uuid import uuid4
@@ -25,11 +27,13 @@ from cachesurgeon.config import CacheSurgeonSettings, GuardrailPolicy, estimate_
 from cachesurgeon.engine import (
     CascadeRouter,
     CircuitBreaker,
+    PassiveTTLAnalyzer,
     PrefixSurgeon,
     SecretVault,
     StreamRehydrator,
     TTLCacheWarmer,
     ToolCallFirewall,
+    extract_cache_isolation_hash,
     same_family_fallback,
 )
 from cachesurgeon.licensing import DEFAULT_PUBLIC_KEY_B64, LicenseStatus, verify_license_key
@@ -50,23 +54,139 @@ class LicenseApplyRequest(BaseModel):
     public_key_b64: str | None = None
 
 
-def _extract_usage(data: dict[str, Any], provider: str) -> tuple[int, int, int]:
-    """Returns (prompt_tokens, cached_tokens, completion_tokens) across OpenAI/Anthropic/Ollama."""
+@dataclass(frozen=True)
+class UsageMetrics:
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    input_tokens: int = 0
+    cache_creation_tokens: int = 0
+    cache_creation_5m_tokens: int = 0
+    cache_creation_1h_tokens: int = 0
+    cache_creation_unknown_tokens: int = 0
+    usage_observed: bool = False
+
+
+def _anthropic_usage_metrics(usage: dict[str, Any]) -> UsageMetrics:
+    """Extracts Anthropic usage including nested cache_creation 5m/1h tiers without double counting.
+
+    Requires at least one input-side usage field so incomplete streams (e.g. output_tokens only)
+    are not treated as settled input_tokens=0. Unattributed cache_creation tokens without an
+    explicit 5m/1h breakdown are recorded in cache_creation_unknown_tokens rather than assumed 5m.
+    """
+    input_side_observed = any(
+        usage.get(k) is not None
+        for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+    )
+    out_tok = max(0, int(usage.get("output_tokens") or 0))
+    if not input_side_observed:
+        return UsageMetrics(completion_tokens=out_tok, usage_observed=False)
+
+    base_in = max(0, int(usage.get("input_tokens") or 0))
+    cache_read = max(0, int(usage.get("cache_read_input_tokens") or 0))
+    cache_create_top = max(0, int(usage.get("cache_creation_input_tokens") or 0))
+    nested = usage.get("cache_creation")
+    c5m = 0
+    c1h = 0
+    if isinstance(nested, dict):
+        if nested.get("ephemeral_5m_input_tokens") is not None:
+            c5m = max(0, int(nested.get("ephemeral_5m_input_tokens") or 0))
+        if nested.get("ephemeral_1h_input_tokens") is not None:
+            c1h = max(0, int(nested.get("ephemeral_1h_input_tokens") or 0))
+
+    cache_create = max(cache_create_top, c5m + c1h)
+    c_unk = max(0, cache_create - (c5m + c1h))
+
+    return UsageMetrics(
+        prompt_tokens=base_in + cache_read + cache_create,
+        cached_tokens=cache_read,
+        completion_tokens=out_tok,
+        input_tokens=base_in,
+        cache_creation_tokens=cache_create,
+        cache_creation_5m_tokens=c5m,
+        cache_creation_1h_tokens=c1h,
+        cache_creation_unknown_tokens=c_unk,
+        usage_observed=True,
+    )
+
+
+class _AnthropicStreamUsageAccumulator:
+    """Merges Anthropic SSE message_start.message.usage and cumulative message_delta.usage without double counting."""
+
+    def __init__(self) -> None:
+        self._merged: dict[str, Any] = {}
+        self._nested_cc: dict[str, int] = {}
+        self._seen = False
+
+    def _merge_usage(self, usage: dict[str, Any]) -> None:
+        for key in (
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "output_tokens",
+        ):
+            val = usage.get(key)
+            if val is not None:
+                self._seen = True
+                prev = int(self._merged.get(key) or 0)
+                self._merged[key] = max(prev, max(0, int(val)))
+        nested = usage.get("cache_creation")
+        if isinstance(nested, dict):
+            for sub in ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"):
+                sub_val = nested.get(sub)
+                if sub_val is not None:
+                    self._seen = True
+                    prev = int(self._nested_cc.get(sub) or 0)
+                    self._nested_cc[sub] = max(prev, max(0, int(sub_val)))
+            if self._nested_cc:
+                self._merged["cache_creation"] = dict(self._nested_cc)
+
+    def feed(self, event: dict[str, Any]) -> None:
+        event_type = event.get("type")
+        if event_type == "message_start":
+            msg = event.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("usage"), dict):
+                self._merge_usage(msg["usage"])
+        elif event_type == "message_delta":
+            if isinstance(event.get("usage"), dict):
+                self._merge_usage(event["usage"])
+        elif isinstance(event.get("usage"), dict):
+            self._merge_usage(event["usage"])
+
+    def to_metrics(self) -> UsageMetrics:
+        if not self._seen:
+            return UsageMetrics(usage_observed=False)
+        return _anthropic_usage_metrics(self._merged)
+
+
+def _extract_usage_metrics(data: dict[str, Any], provider: str) -> UsageMetrics:
+    """Returns structured UsageMetrics across OpenAI/Anthropic/Ollama."""
     usage = data.get("usage")
     if not isinstance(usage, dict):
-        return 0, 0, 0
+        return UsageMetrics(usage_observed=False)
     if provider == "anthropic":
-        base_in = int(usage.get("input_tokens") or 0)
-        cache_read = int(usage.get("cache_read_input_tokens") or 0)
-        cache_create = int(usage.get("cache_creation_input_tokens") or 0)
-        out_tok = int(usage.get("output_tokens") or 0)
-        return base_in + cache_read + cache_create, cache_read, out_tok
+        return _anthropic_usage_metrics(usage)
 
-    prompt_tok = int(usage.get("prompt_tokens") or 0)
-    comp_tok = int(usage.get("completion_tokens") or 0)
+    observed = usage.get("prompt_tokens") is not None
+    comp_tok = max(0, int(usage.get("completion_tokens") or 0))
+    if not observed:
+        return UsageMetrics(completion_tokens=comp_tok, usage_observed=False)
+    prompt_tok = max(0, int(usage.get("prompt_tokens") or 0))
     details = usage.get("prompt_tokens_details") or {}
-    cached_tok = int(details.get("cached_tokens") or 0)
-    return prompt_tok, cached_tok, comp_tok
+    cached_tok = max(0, int(details.get("cached_tokens") or 0)) if isinstance(details, dict) else 0
+    return UsageMetrics(
+        prompt_tokens=prompt_tok,
+        cached_tokens=cached_tok,
+        completion_tokens=comp_tok,
+        input_tokens=max(0, prompt_tok - cached_tok),
+        usage_observed=True,
+    )
+
+
+def _extract_usage(data: dict[str, Any], provider: str) -> tuple[int, int, int]:
+    """Returns (prompt_tokens, cached_tokens, completion_tokens) across OpenAI/Anthropic/Ollama."""
+    m = _extract_usage_metrics(data, provider)
+    return m.prompt_tokens, m.cached_tokens, m.completion_tokens
 
 
 class CacheSurgeonRuntime:
@@ -81,6 +201,9 @@ class CacheSurgeonRuntime:
         self.router = CascadeRouter()
         self.firewall = ToolCallFirewall()
         self.ttl_warmer = TTLCacheWarmer()
+        self.ttl_analyzer = PassiveTTLAnalyzer()
+        self._scope_hmac_key = secrets.token_bytes(32)
+        self._clock = time.time
         self.ledger = TelemetryLedger(settings.db_path)
         self.breaker.hydrate_spend(self.ledger.session_spend_totals())
         self.public_key_b64 = (
@@ -127,6 +250,7 @@ class CacheSurgeonRuntime:
             "policy": self.policy.model_dump(),
             "summary": self.ledger.summary(),
             "ttl_warmer": self.ttl_warmer.stats(),
+            "ttl_analysis": self.ttl_analyzer.report(now_ts=self._clock()),
             "requests": self.ledger.recent_requests(30),
             "incidents": self.ledger.recent_incidents(25),
         }
@@ -161,15 +285,29 @@ class CacheSurgeonRuntime:
                 headers[key] = val
         return headers
 
+    def _auth_scope_fingerprint(self, request: Request) -> str:
+        """One-way ephemeral HMAC over auth/beta headers for prefix isolation (retains zero raw keys)."""
+        material = "|".join(
+            [
+                request.headers.get("x-api-key", ""),
+                request.headers.get("authorization", ""),
+                request.headers.get("anthropic-beta", ""),
+                request.headers.get("anthropic-version", ""),
+            ]
+        ).encode("utf-8")
+        return hmac.new(self._scope_hmac_key, material, hashlib.sha256).hexdigest()[:16]
+
     async def handle_proxy_request(self, request: Request, incoming_provider: str) -> Response:
         assert self._client is not None
         raw_payload = await request.json()
-        session_id = (
+        raw_session = (
             request.headers.get("x-cachesurgeon-session")
             or request.headers.get("x-session-id")
-            or raw_payload.get("user")
-            or "default"
+            or (raw_payload.get("user") if isinstance(raw_payload.get("user"), str) else "")
         )
+        explicit_session = raw_session.strip() if isinstance(raw_session, str) else ""
+        has_explicit_session = bool(explicit_session) and explicit_session.lower() != "default"
+        session_id = explicit_session or "default"
         route_header = request.headers.get("x-cachesurgeon-route")
         t0 = time.perf_counter()
 
@@ -273,6 +411,10 @@ class CacheSurgeonRuntime:
 
         upstream_url = self._resolve_upstream(route.target_provider, incoming_provider)
         headers = self._forward_headers(request, route.target_provider)
+        auth_scope = self._auth_scope_fingerprint(request)
+        prefix_iso_hash, requested_ttl, projection_supported = extract_cache_isolation_hash(
+            outbound, incoming_provider
+        )
         serialized = json.dumps(outbound, sort_keys=True, ensure_ascii=False).encode("utf-8")
         overhead_ms = round((time.perf_counter() - t0) * 1000, 2)
 
@@ -299,6 +441,11 @@ class CacheSurgeonRuntime:
                 verdict_action=verdict.action,
                 overhead_ms=overhead_ms,
                 t0=t0,
+                auth_scope=auth_scope,
+                prefix_iso_hash=prefix_iso_hash,
+                requested_ttl=requested_ttl,
+                has_explicit_session=has_explicit_session,
+                projection_supported=projection_supported,
             )
 
         # Non-streaming request with safe same-family downgrade first, then opt-in local failover
@@ -409,24 +556,54 @@ class CacheSurgeonRuntime:
                     meta={"tool_name": item.tool_name, "rule": item.rule},
                 )
 
-        prompt_tok, cached_tok, comp_tok = _extract_usage(resp_json, incoming_provider)
-        if self.policy.ttl_warmer_enabled and prompt_tok > 0:
-            self.ttl_warmer.observe(
-                session_id=session_id,
+        um = _extract_usage_metrics(resp_json, incoming_provider)
+        now_ts = self._clock()
+        ttl_s = 3600 if requested_ttl == "1h" else (300 if incoming_provider == "anthropic" else 600)
+        if self.policy.ttl_warmer_enabled:
+            if um.usage_observed and um.prompt_tokens > 0:
+                self.ttl_warmer.observe(
+                    session_id=session_id,
+                    provider=effective_route.target_provider,
+                    model=effective_route.target_model,
+                    prefix_tokens=um.prompt_tokens,
+                    ttl_seconds=ttl_s,
+                    now_ts=now_ts,
+                )
+            prefix_key = (
+                f"{session_id}|{effective_route.target_provider}|{effective_route.target_model}|"
+                f"{effective_route.reason}|{auth_scope}|{prefix_iso_hash}"
+            )
+            projection_eligible = (
+                has_explicit_session
+                and projection_supported
+                and requested_ttl in ("5m", "1h")
+                and um.cache_creation_unknown_tokens == 0
+                and not (um.cache_creation_5m_tokens > 0 and um.cache_creation_1h_tokens > 0)
+            )
+            self.ttl_analyzer.observe(
                 provider=effective_route.target_provider,
                 model=effective_route.target_model,
-                prefix_tokens=prompt_tok,
-                ttl_seconds=300 if incoming_provider == "anthropic" else 600,
+                prefix_key=prefix_key,
+                input_tokens=um.input_tokens,
+                cache_read_tokens=um.cached_tokens,
+                cache_creation_5m_tokens=um.cache_creation_5m_tokens,
+                cache_creation_1h_tokens=um.cache_creation_1h_tokens,
+                cache_creation_unknown_tokens=um.cache_creation_unknown_tokens,
+                usage_observed=um.usage_observed,
+                projection_eligible=projection_eligible,
+                now_ts=now_ts,
             )
 
-        assumed_unhealed_cached = 0 if heal_report.cache_miss_prevented else cached_tok
+        assumed_unhealed_cached = 0 if heal_report.cache_miss_prevented else um.cached_tokens
         raw_usd, actual_usd, saved_usd = estimate_costs(
             model=effective_route.target_model,
-            prompt_tokens=prompt_tok,
-            cached_tokens=cached_tok,
-            completion_tokens=comp_tok,
+            prompt_tokens=um.prompt_tokens,
+            cached_tokens=um.cached_tokens,
+            completion_tokens=um.completion_tokens,
             assumed_unhealed_cached_tokens=assumed_unhealed_cached,
             original_model=effective_route.original_model,
+            cache_creation_5m_tokens=um.cache_creation_5m_tokens,
+            cache_creation_1h_tokens=um.cache_creation_1h_tokens,
         )
         self.breaker.record_spend(session_id, actual_usd)
 
@@ -437,9 +614,15 @@ class CacheSurgeonRuntime:
                 "original_model": effective_route.original_model,
                 "target_model": effective_route.target_model,
                 "route_reason": effective_route.reason,
-                "prompt_tokens": prompt_tok,
-                "cached_tokens": cached_tok,
-                "completion_tokens": comp_tok,
+                "prompt_tokens": um.prompt_tokens,
+                "cached_tokens": um.cached_tokens,
+                "cache_creation_tokens": um.cache_creation_tokens,
+                "cache_creation_5m_tokens": um.cache_creation_5m_tokens,
+                "cache_creation_1h_tokens": um.cache_creation_1h_tokens,
+                "cache_creation_unknown_tokens": um.cache_creation_unknown_tokens,
+                "completion_tokens": um.completion_tokens,
+                "is_stream": False,
+                "usage_observed": um.usage_observed,
                 "raw_cost_usd": raw_usd,
                 "actual_cost_usd": actual_usd,
                 "saved_usd": saved_usd,
@@ -479,12 +662,18 @@ class CacheSurgeonRuntime:
         verdict_action: str,
         overhead_ms: float,
         t0: float,
+        auth_scope: str = "",
+        prefix_iso_hash: str = "",
+        requested_ttl: str = "5m",
+        has_explicit_session: bool = False,
+        projection_supported: bool = False,
     ) -> StreamingResponse:
         assert self._client is not None
 
         async def _gen() -> AsyncIterator[bytes]:
             first_t: float | None = None
             last_usage_obj: dict[str, Any] = {}
+            anthropic_usage = _AnthropicStreamUsageAccumulator()
             buf = ""
             rehydrator = (
                 StreamRehydrator(self.vault, session_id)
@@ -500,12 +689,16 @@ class CacheSurgeonRuntime:
                     text = chunk.decode("utf-8", errors="ignore")
                     buf += text
                     while "\n" in buf:
-                        line, buf = buf.split("\n", 1)
+                        raw_line, buf = buf.split("\n", 1)
+                        line = raw_line.rstrip("\r")
                         if line.startswith("data: ") and line != "data: [DONE]":
                             try:
                                 parsed = json.loads(line[6:])
-                                if isinstance(parsed, dict) and parsed.get("usage"):
-                                    last_usage_obj = parsed
+                                if isinstance(parsed, dict):
+                                    if incoming_provider == "anthropic":
+                                        anthropic_usage.feed(parsed)
+                                    elif parsed.get("usage"):
+                                        last_usage_obj = parsed
                             except json.JSONDecodeError:
                                 pass
                     if rehydrator is not None:
@@ -515,6 +708,19 @@ class CacheSurgeonRuntime:
                     else:
                         yield chunk
 
+            # Handle trailing SSE line without final newline (if any)
+            tail_line = buf.rstrip("\r")
+            if tail_line.startswith("data: ") and tail_line != "data: [DONE]":
+                try:
+                    parsed = json.loads(tail_line[6:])
+                    if isinstance(parsed, dict):
+                        if incoming_provider == "anthropic":
+                            anthropic_usage.feed(parsed)
+                        elif parsed.get("usage"):
+                            last_usage_obj = parsed
+                except json.JSONDecodeError:
+                    pass
+
             if rehydrator is not None:
                 tail = rehydrator.flush()
                 if tail:
@@ -522,15 +728,58 @@ class CacheSurgeonRuntime:
 
             total_ms = round((time.perf_counter() - t0) * 1000)
             ttft_ms = round(((first_t or time.perf_counter()) - t0) * 1000)
-            prompt_tok, cached_tok, comp_tok = _extract_usage(last_usage_obj, incoming_provider)
-            assumed_unhealed = 0 if heal_report.cache_miss_prevented else cached_tok
+            um = (
+                anthropic_usage.to_metrics()
+                if incoming_provider == "anthropic"
+                else _extract_usage_metrics(last_usage_obj, incoming_provider)
+            )
+            now_ts = self._clock()
+            ttl_s = 3600 if requested_ttl == "1h" else (300 if incoming_provider == "anthropic" else 600)
+            if self.policy.ttl_warmer_enabled:
+                if um.usage_observed and um.prompt_tokens > 0:
+                    self.ttl_warmer.observe(
+                        session_id=session_id,
+                        provider=route.target_provider,
+                        model=route.target_model,
+                        prefix_tokens=um.prompt_tokens,
+                        ttl_seconds=ttl_s,
+                        now_ts=now_ts,
+                    )
+                prefix_key = (
+                    f"{session_id}|{route.target_provider}|{route.target_model}|"
+                    f"{route.reason}|{auth_scope}|{prefix_iso_hash}"
+                )
+                projection_eligible = (
+                    has_explicit_session
+                    and projection_supported
+                    and requested_ttl in ("5m", "1h")
+                    and um.cache_creation_unknown_tokens == 0
+                    and not (um.cache_creation_5m_tokens > 0 and um.cache_creation_1h_tokens > 0)
+                )
+                self.ttl_analyzer.observe(
+                    provider=route.target_provider,
+                    model=route.target_model,
+                    prefix_key=prefix_key,
+                    input_tokens=um.input_tokens,
+                    cache_read_tokens=um.cached_tokens,
+                    cache_creation_5m_tokens=um.cache_creation_5m_tokens,
+                    cache_creation_1h_tokens=um.cache_creation_1h_tokens,
+                    cache_creation_unknown_tokens=um.cache_creation_unknown_tokens,
+                    usage_observed=um.usage_observed,
+                    projection_eligible=projection_eligible,
+                    now_ts=now_ts,
+                )
+
+            assumed_unhealed = 0 if heal_report.cache_miss_prevented else um.cached_tokens
             raw_usd, actual_usd, saved_usd = estimate_costs(
                 model=route.target_model,
-                prompt_tokens=prompt_tok,
-                cached_tokens=cached_tok,
-                completion_tokens=comp_tok,
+                prompt_tokens=um.prompt_tokens,
+                cached_tokens=um.cached_tokens,
+                completion_tokens=um.completion_tokens,
                 assumed_unhealed_cached_tokens=assumed_unhealed,
                 original_model=route.original_model,
+                cache_creation_5m_tokens=um.cache_creation_5m_tokens,
+                cache_creation_1h_tokens=um.cache_creation_1h_tokens,
             )
             self.breaker.record_spend(session_id, actual_usd)
             self.ledger.record_request(
@@ -540,9 +789,15 @@ class CacheSurgeonRuntime:
                     "original_model": route.original_model,
                     "target_model": route.target_model,
                     "route_reason": route.reason,
-                    "prompt_tokens": prompt_tok,
-                    "cached_tokens": cached_tok,
-                    "completion_tokens": comp_tok,
+                    "prompt_tokens": um.prompt_tokens,
+                    "cached_tokens": um.cached_tokens,
+                    "cache_creation_tokens": um.cache_creation_tokens,
+                    "cache_creation_5m_tokens": um.cache_creation_5m_tokens,
+                    "cache_creation_1h_tokens": um.cache_creation_1h_tokens,
+                    "cache_creation_unknown_tokens": um.cache_creation_unknown_tokens,
+                    "completion_tokens": um.completion_tokens,
+                    "is_stream": True,
+                    "usage_observed": um.usage_observed,
                     "raw_cost_usd": raw_usd,
                     "actual_cost_usd": actual_usd,
                     "saved_usd": saved_usd,
@@ -939,6 +1194,8 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         runtime.surgeon = PrefixSurgeon()
         runtime.vault = SecretVault()
         runtime.breaker = CircuitBreaker()
+        runtime.ttl_warmer = TTLCacheWarmer()
+        runtime.ttl_analyzer = PassiveTTLAnalyzer()
         snap = runtime.snapshot()
         runtime.broadcast({"type": "reset", "snapshot": snap})
         return snap
