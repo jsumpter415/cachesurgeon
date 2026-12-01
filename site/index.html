@@ -4,19 +4,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CacheSurgeon — Stop Paying 10× for Broken AI Agent Prompt Caches</title>
-  <meta name="description" content="The active prefix-cache surgeon, net-savings TTL warmer, reversible secret vault, and tool-call firewall for Codex, Claude Code, Cursor, and enterprise AI agents.">
+  <meta name="description" content="The active prefix-cache surgeon, cache TTL metadata tracker, reversible secret vault, and tool-call firewall for Codex, Claude Code, Cursor, and enterprise AI agents.">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="canonical" href="https://cachesurgeon.com/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="CacheSurgeon">
   <meta property="og:title" content="CacheSurgeon — Stop Paying 10× for Broken AI Agent Prompt Caches">
-  <meta property="og:description" content="Active prefix-cache surgeon, net-savings 5-min TTL warmer, reversible secret vault, and pre-execution tool firewall for autonomous coding agents. MIT open-core.">
+  <meta property="og:description" content="Active prefix-cache surgeon, cache TTL metadata tracker, reversible secret vault, and pre-execution tool firewall for autonomous coding agents. MIT open-core.">
   <meta property="og:url" content="https://cachesurgeon.com/">
   <meta property="og:image" content="https://cachesurgeon.com/og-card.jpg">
   <meta property="og:image:alt" content="CacheSurgeon — Stop Paying 10× for Broken AI Agent Prompt Caches (0% to 98.7% prefix cache hit, under 2ms overhead)">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="CacheSurgeon — Stop Paying 10× for Broken AI Agent Prompt Caches">
-  <meta name="twitter:description" content="Active prefix-cache surgeon, net-savings 5-min TTL warmer, reversible secret vault, and tool-call firewall for autonomous coding agents.">
+  <meta name="twitter:description" content="Active prefix-cache surgeon, cache TTL metadata tracker, reversible secret vault, and tool-call firewall for autonomous coding agents.">
   <meta name="twitter:image" content="https://cachesurgeon.com/og-card.jpg">
   <script type="application/ld+json">
   {
@@ -29,7 +29,7 @@
     "url": "https://cachesurgeon.com/",
     "downloadUrl": "https://github.com/jsumpter415/cachesurgeon",
     "license": "https://opensource.org/licenses/MIT",
-    "description": "Active AI agent prefix-cache surgeon, net-savings TTL warmer, reversible secret vault, and pre-execution tool-call firewall.",
+    "description": "Active AI agent prefix-cache surgeon, cache TTL metadata tracker, reversible secret vault, and pre-execution tool-call firewall.",
     "offers": [
       { "@type": "Offer", "name": "Community (MIT Open-Source)", "price": "0", "priceCurrency": "USD" },
       { "@type": "Offer", "name": "Pro Solo", "price": "49", "priceCurrency": "USD" },
@@ -71,7 +71,7 @@
             Your coding agents are bleeding <em>90% of their prompt cache</em> on every turn.
           </h1>
           <p class="hero-lead">
-            Passive LLM proxies watch your bill burn. <strong>CacheSurgeon</strong> operates in flight—sorting randomized tool schemas, relocating per-second timestamps, warming idle 5-minute TTL caches, vaulting leaked <code>.env</code> secrets, and blocking rogue <code>rm -rf</code> / <code>DROP TABLE</code> tool calls before execution.
+            Passive LLM proxies watch your bill burn. <strong>CacheSurgeon</strong> operates in flight—sorting randomized tool schemas, relocating per-second timestamps, tracking 5-minute TTL window metadata, vaulting leaked <code>.env</code> secrets, and blocking rogue <code>rm -rf</code> / <code>DROP TABLE</code> tool calls before execution.
           </p>
 
           <div class="install-bar">
@@ -114,7 +114,7 @@
               03 Rogue rm -rf
             </button>
             <button type="button" class="specimen-btn" role="tab" aria-selected="false" data-specimen="ttl">
-              04 TTL Warmer
+              04 TTL Math (Demo)
             </button>
           </div>
 
@@ -169,13 +169,13 @@
           <li class="anatomy-row">
             <span class="anatomy-num">02</span>
             <div class="anatomy-main">
-              <h3>Net-Savings TTL Cache Warmer</h3>
-              <p>Anthropic's default 5-minute cache TTL punishes code reviews and coffee breaks: returning at minute 6 forces a full 1.25× cache rebuild. CacheSurgeon pings only when <code>cold_rebuild_cost &gt; 2× ping_cost</code> and accounts for <strong>Gross Savings − Ping Spend</strong> transparently.</p>
+              <h3>Cache TTL Metadata Tracker</h3>
+              <p>Anthropic's default 5-minute cache TTL punishes code reviews and coffee breaks: returning at minute 6 forces a full 1.25× cache rebuild. In <code>v0.1.0</code>, the runtime <strong>observes session TTL metadata only</strong>—it does not run idle eligibility checks or send background keep-alive pings, and the TTL tracker retains no prompts or upstream API keys.</p>
             </div>
             <div class="anatomy-metric">
-              <span class="metric-tag">ANTHROPIC 5M TTL</span>
-              <strong>10×</strong>
-              <span>cheaper than rebuild</span>
+              <span class="metric-tag">OBSERVE ONLY v0.1.0</span>
+              <strong>0 pings</strong>
+              <span>session metadata only</span>
             </div>
           </li>
 
@@ -227,7 +227,7 @@
         <div class="calc-controls">
           <p class="clinical-kicker">FINOPS TELEMETRY SIMULATOR</p>
           <h2 class="section-heading">Calculate your team's silent cache bleed.</h2>
-          <p class="calc-lead">Estimate what unhealed prompt caches and idle 5-minute TTL expirations cost your engineering org every year.</p>
+          <p class="calc-lead">Estimate what unhealed prompt caches cost your engineering org every year.</p>
 
           <label class="slider-field">
             <div class="slider-head">
@@ -343,7 +343,7 @@
             </div>
             <ul class="tier-features">
               <li>Everything in Community</li>
-              <li>Net-Savings 5-Min TTL Cache Warmer</li>
+              <li>Cache TTL Session Metadata Tracking</li>
               <li>Reversible Secret Vault re-hydration</li>
               <li>Autonomous Loop Pivot &amp; Hard Trip Breaker</li>
               <li>Printable Executive ROI &amp; Audit Receipt</li>

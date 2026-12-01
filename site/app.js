@@ -95,25 +95,25 @@ OWNER_EMAIL=__CS_EMAIL_04__
     rule: "Rules: destructive_rm_rf, pipe_to_shell_rce • compliance event logged",
   },
   ttl: {
-    verdict: "NET-POSITIVE TTL REFRESH",
-    rawLabel: "IDLE 5-MIN ANTHROPIC TTL EXPIRATION",
-    rawHash: "session: 120K tokens idle 4m 15s",
-    rawCode: `// Developer pauses 6 min to review PR diff.
-// Without CacheSurgeon:
+    verdict: "ILLUSTRATIVE TTL MATH (NOT RUN AT IDLE IN v0.1.0)",
+    rawLabel: "ILLUSTRATIVE 5-MIN ANTHROPIC TTL EXPIRATION",
+    rawHash: "example: 120K tokens idle 6m",
+    rawCode: `// Illustrative scenario (not executed at idle in v0.1.0):
+// Developer pauses 6 min to review PR diff.
 // - 5m cache expires at 05:00
 // - Next turn forces 120,000-token 1.25x cache write
-// - Cold rebuild cost: $0.4500 for ONE turn!`,
-    healedLabel: "CACHESURGEON SMART TTL WARMER",
-    healedHash: "roi_ratio: 12.4x (net +11.4x)",
-    healedCode: `// At 04:10 idle, CacheSurgeon checks math:
+// - Cold rebuild cost: $0.4500 for ONE turn`,
+    healedLabel: "v0.1.0 RUNTIME BEHAVIOR (OBSERVE ONLY)",
+    healedHash: "mode: observe sessions only (0 pings)",
+    healedCode: `// Illustrative formula (not invoked at idle by v0.1.0 proxy):
 cold_rebuild_usd = $0.4500  (120K * $3.00 * 1.25)
-keep_alive_ping  = $0.0362  (120K * $0.30 + 16 out)
-ROI ratio        = 12.4x (> 2.0x minimum gate)
+est_ping_usd     = $0.0362  (120K * $0.30 + 16 out)
 
--> Micro-ping sent. Cache stays hot.
--> Net saved on resume: +$0.4138`,
-    impact: "Net TTL savings: +$0.4138 (Gross $0.4500 − Ping $0.0362)",
-    rule: "Rule: net_positive_ttl_refresh (never pings small prefixes)",
+-> v0.1.0 runtime observes session TTL metadata only.
+-> No idle checks or background pings are sent.
+-> The TTL tracker retains no prompts or upstream API keys.`,
+    impact: "Illustrative example only — v0.1.0 observes sessions and sends 0 pings",
+    rule: "v0.1.0: passive session metadata only (no idle evaluation or replay)",
   },
 };
 

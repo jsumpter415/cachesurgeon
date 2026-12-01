@@ -1,8 +1,8 @@
 # CacheSurgeon
 
-**Active Prefix-Cache Surgeon, Net-Savings TTL Warmer, Reversible Secret Vault, and Tool-Call Firewall for Autonomous AI Agents.**
+**Active Prefix-Cache Surgeon, Cache TTL Metadata Tracker, Reversible Secret Vault, and Tool-Call Firewall for Autonomous AI Agents.**
 
-> Stop paying 10× for broken prompt caches, idle 5-minute TTL rebuilds, runaway coding-agent loops, and accidental `.env` secret leaks.
+> Stop paying 10× for broken prompt caches, runaway coding-agent loops, and accidental `.env` secret leaks.
 
 ---
 
@@ -15,7 +15,7 @@ CacheSurgeon operates **in flight** in `< 2 ms`:
 | Stage | What It Does | Real Impact |
 |---|---|---|
 | **01. Prefix-Cache Surgeon + X-Ray** | Deterministically sorts tool arrays & JSON keys, relocates volatile system timestamps/trace IDs to the trailing user turn, and injects Anthropic `cache_control` breakpoints. | **40–87%** cloud bill cut; **0% → 98.7%** cache hit & **64×** speedup verified on local MLX. |
-| **02. Net-Savings TTL Warmer** | Tracks active Anthropic 5-min / OpenAI TTL windows and pings *only* when `cold_rebuild_cost > 2× ping_cost`, reporting transparent `Gross − Ping = Net` savings. | Prevents **10×** cold cache rebuild spikes after short code-review pauses. |
+| **02. Cache TTL Metadata Tracker** | Observes session TTL metadata locally without running idle eligibility checks or sending background keep-alive pings in `0.1.0`. | Basic session TTL visibility; the TTL tracker itself retains no prompts or upstream API keys. |
 | **03. Reversible Secret & PII Vault** | Scrubs AWS, OpenAI, Stripe, Anthropic, Google, GitHub, Slack, JWT, PEM, DB URLs, and PII into opaque tokens (`__CS_AWS_ACCESS_KEY_01__`) before cloud egress. | Zero raw credentials leave your VPC or touch SQLite audit logs. |
 | **04. Tool-Call / MCP Firewall** | Inspects model-emitted OpenAI `tool_calls` and Anthropic `tool_use` blocks *before* local execution, blocking `rm -rf`, `DROP TABLE`, `curl \| bash`, SSH key reads, and force-pushes to `main`. | Pre-execution CISO guardrail with structured compliance logs. |
 | **05. Loop Breaker & Safe Failover** | Fingerprints repeating failing tool loops (`warn` / autonomous `pivot` / HTTP `429` hard `trip`), enforces hard USD session budgets, and defaults to same-family safe downgrade on upstream `429`. | Eliminates OWASP LLM10 Denial-of-Wallet surprises. |

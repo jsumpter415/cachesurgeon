@@ -34,7 +34,7 @@ When I inspected the raw HTTP payloads, the culprits weren't the prompts themsel
 Passive LLM proxies just log the waste after the fact. CacheSurgeon sits at `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` and repairs requests in flight (~2ms overhead):
 
 - **Prefix-Cache Surgeon**: Canonically sorts tool schemas, pins/relocates volatile timestamps out of the cached prefix, stabilizes older history turns, and injects Anthropic `cache_control` breakpoints. On our local MLX/Ollama benchmark, Turn 2 cache hits jumped from 0% to 98.7% (109s -> 1.07s).
-- **Net-Savings 5-Min TTL Warmer**: Only sends a keep-alive ping if `expected_cache_savings > ping_cost`.
+- **Cache TTL Metadata Tracker**: Observes session TTL window metadata locally (`0.1.0` does not run idle eligibility checks or send background keep-alive pings; the TTL tracker retains no prompts or upstream API keys).
 - **Reversible Secret & PII Egress Vault**: Scrubs AWS/GitHub/Stripe/DB credentials before cloud egress and re-hydrates across split SSE streaming chunks so local tool calls keep working.
 - **Pre-Execution Tool-Call / MCP Firewall**: Blocks destructive calls (`rm -rf`, `DROP TABLE`, `git push --force`) before the agent executes them.
 - **Runaway-Loop Circuit Breaker**: Pivots repeating tool loops and enforces hard USD session caps, with same-family failover by default (no silent cross-model downgrades).
@@ -84,21 +84,21 @@ Would love feedback from anyone running OpenHands, Codex, Claude Code, or Cline 
 
 ---
 
-## 3. Reddit — `r/ClaudeAI` (Anthropic Caching + 5-Min TTL + Safety Angle)
+## 3. Reddit — `r/ClaudeAI` (Anthropic Caching + Prefix Healing + Safety Angle)
 
 **Title:**
 ```text
-Built an open-source local gateway that heals broken Claude prompt caches, warms the 5-min TTL only when net-positive, and blocks rogue tool calls
+Built an open-source local gateway that heals broken Claude prompt caches, injects cache_control breakpoints, and blocks rogue tool calls
 ```
 
 **Body:**
 ```markdown
-Coding agents resend tens of thousands of tokens every turn—and tiny mutations (tool schema ordering, timestamps, missing `cache_control` breakpoints, or a 6-minute coffee break expiring Anthropic's 5-minute TTL) silently make you pay 10× uncached rates.
+Coding agents resend tens of thousands of tokens every turn—and tiny mutations (tool schema ordering, timestamps, or missing `cache_control` breakpoints) silently make you pay 10× uncached rates.
 
 I open-sourced **CacheSurgeon** (MIT core), a drop-in local proxy (`ANTHROPIC_BASE_URL=http://127.0.0.1:8787`) that operates in flight (~2ms overhead):
 
 1. **Prefix-Cache Surgeon + X-Ray Diff**: Stabilizes tool schemas & timestamps and automatically injects Anthropic `cache_control` breakpoints, with a live side-by-side Prefix X-Ray UI showing exactly what was healed.
-2. **Net-Savings 5-Min TTL Warmer**: Keeps hot prefixes warm across short pauses *only* when `expected_cache_savings > ping_cost`.
+2. **Cache TTL Metadata Tracker**: Observes session TTL window metadata locally (`v0.1.0` does not run idle checks or send background pings; the TTL tracker retains no prompts or upstream keys).
 3. **Reversible Secret & PII Vault**: Scrubs AWS/GitHub/Stripe keys before egress and re-hydrates across SSE stream boundaries.
 4. **Pre-Execution Tool/MCP Firewall + Loop Breaker**: Blocks destructive shell/SQL tool calls and halts infinite retry loops with a hard session USD cap.
 
@@ -133,9 +133,8 @@ Why do agent prompt caches silently miss?
 • Tool schemas serialize in slightly different key/array orders
 • Per-second timestamps sit inside system prompts & old turns
 • Missing Anthropic `cache_control` breakpoints
-• A 6-minute pause expires the 5-min KV TTL
 
-CacheSurgeon fixes all four in flight. On local MLX/Ollama, our cache hit rate jumped 0% → 98.7%.
+CacheSurgeon fixes all three in flight. On local MLX/Ollama, our cache hit rate jumped 0% → 98.7%.
 ```
 
 **Post 3 (Security & Guardrails):**
@@ -181,7 +180,7 @@ Most teams adopting AI coding agents (Claude Code, Codex, Cursor, OpenHands) hit
 Today I'm releasing **CacheSurgeon** (MIT open-core)—an active, self-hosted AI agent cost, cache, and security control plane that runs locally or inside your VPC with ~2ms overhead:
 
 • Active Prefix-Cache Surgeon + side-by-side Prefix X-Ray diff
-• Net-Savings 5-Min TTL Cache Warmer
+• Cache TTL Session Metadata Tracking (observe-only in v0.1.0—no idle checks or background pings)
 • Reversible Secret & PII Egress Vault (works across streaming SSE chunks)
 • Pre-Execution Tool-Call & MCP Firewall
 • Runaway-Loop Circuit Breaker + Printable Executive ROI & Security Receipts
@@ -202,7 +201,7 @@ Open-source repo (MIT): https://github.com/jsumpter415/cachesurgeon
 - **URL:** `https://cachesurgeon.com`
 - **Topics:** `Developer Tools`, `Artificial Intelligence`, `Open Source`, `Security`, `Productivity`
 - **Short Description:**
-  > CacheSurgeon is an open-core local & on-prem gateway for Codex, Claude Code, Cursor, and Ollama agents. Unlike passive LLM loggers, it operates in flight (~2ms overhead) to heal broken prompt caches, warm idle 5-min TTLs only when net-positive, vault leaked secrets reversibly across SSE streams, block destructive tool calls, and halt runaway loops.
+  > CacheSurgeon is an open-core local & on-prem gateway for Codex, Claude Code, Cursor, and Ollama agents. Unlike passive LLM loggers, it operates in flight (~2ms overhead) to heal broken prompt caches, track TTL window metadata, vault leaked secrets reversibly across SSE streams, block destructive tool calls, and halt runaway loops.
 
 ---
 
@@ -211,7 +210,7 @@ Open-source repo (MIT): https://github.com/jsumpter415/cachesurgeon
 *Great for `#showcase` channels in Ollama, Anthropic/Claude, AI Engineer, LocalLLaMA, and Cursor Discords:*
 
 ```text
-Hey everyone! Just open-sourced **CacheSurgeon** (MIT) — a drop-in local proxy (`OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`) that fixes broken AI agent prompt caches in flight (sorted tool schemas, timestamp relocation, Anthropic `cache_control`, net-positive 5-min TTL warming) + reversible `.env` secret vaulting + pre-execution `rm -rf`/`DROP TABLE` tool firewall + runaway loop breaker (~2ms overhead).
+Hey everyone! Just open-sourced **CacheSurgeon** (MIT) — a drop-in local proxy (`OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL`) that fixes broken AI agent prompt caches in flight (sorted tool schemas, timestamp relocation, Anthropic `cache_control`) + reversible `.env` secret vaulting + pre-execution `rm -rf`/`DROP TABLE` tool firewall + runaway loop breaker (~2ms overhead).
 
 Live interactive diff & bleed calculator: https://cachesurgeon.com
 GitHub: https://github.com/jsumpter415/cachesurgeon
