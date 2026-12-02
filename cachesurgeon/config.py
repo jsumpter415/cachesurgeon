@@ -27,18 +27,52 @@ class ModelPrice:
 
 
 MODEL_PRICING: dict[str, ModelPrice] = {
-    "gpt-5": ModelPrice(2.50, 0.25, 10.00),
+    # OpenAI — active GPT-6 & GPT-5 families (verified Nov 2026)
+    "gpt-6.2-astra": ModelPrice(8.00, 0.40, 40.00),
+    "gpt-6.2-sol": ModelPrice(2.00, 0.10, 10.00),
+    "gpt-6-astra": ModelPrice(10.00, 1.00, 50.00),
+    "gpt-6.1-sol": ModelPrice(2.00, 0.10, 10.00),
+    "gpt-6.1-terra": ModelPrice(1.00, 0.05, 5.00),
+    "gpt-6-sol": ModelPrice(2.00, 0.20, 10.00),
+    "gpt-6-luna": ModelPrice(0.10, 0.01, 0.50),
+    "gpt-5.6-sol": ModelPrice(5.00, 0.50, 30.00),
+    "gpt-5.6-terra": ModelPrice(2.00, 0.20, 12.00),
+    "gpt-5.6-luna": ModelPrice(0.20, 0.02, 1.20),
+    "gpt-5.5": ModelPrice(5.00, 0.50, 30.00),
+    "gpt-5.4": ModelPrice(2.50, 0.25, 15.00),
+    "gpt-5.4-mini": ModelPrice(0.75, 0.075, 4.50),
+    "gpt-5.4-nano": ModelPrice(0.20, 0.02, 1.25),
+    "gpt-5": ModelPrice(1.25, 0.125, 10.00),
+    "gpt-5-mini": ModelPrice(0.25, 0.025, 2.00),
+    "gpt-5-nano": ModelPrice(0.05, 0.005, 0.40),
+    "o3": ModelPrice(2.00, 0.50, 8.00),
+    "o4-mini": ModelPrice(1.10, 0.275, 4.40),
+    # OpenAI — legacy (API shutdown scheduled 2027-01-14; kept for pre-shutdown & replay accuracy)
     "gpt-4.1": ModelPrice(2.00, 0.50, 8.00),
     "gpt-4.1-mini": ModelPrice(0.40, 0.10, 1.60),
     "gpt-4o": ModelPrice(2.50, 1.25, 10.00),
     "gpt-4o-mini": ModelPrice(0.15, 0.075, 0.60),
-    "o3": ModelPrice(2.00, 0.50, 8.00),
-    "o4-mini": ModelPrice(1.10, 0.275, 4.40),
+    # Anthropic — active Claude 5.x & 4.x (verified Nov 2026)
+    "claude-fable-5-2": ModelPrice(8.00, 0.80, 40.00),
+    "claude-opus-5-5": ModelPrice(4.00, 0.20, 20.00),
+    "claude-sonnet-5-5": ModelPrice(2.00, 0.10, 10.00),
+    "claude-haiku-5-5": ModelPrice(0.10, 0.01, 0.50),
+    "claude-opus-5": ModelPrice(5.00, 0.50, 25.00),
+    "claude-sonnet-5": ModelPrice(2.00, 0.20, 10.00),
+    "claude-opus-4-8": ModelPrice(5.00, 0.50, 25.00),
+    "claude-opus-4-7": ModelPrice(5.00, 0.50, 25.00),
+    "claude-opus-4-6": ModelPrice(5.00, 0.50, 25.00),
+    "claude-opus-4-5": ModelPrice(5.00, 0.50, 25.00),
+    "claude-sonnet-4-6": ModelPrice(3.00, 0.30, 15.00),
+    "claude-sonnet-4-5": ModelPrice(3.00, 0.30, 15.00),
+    "claude-haiku-4-5": ModelPrice(1.00, 0.10, 5.00),
+    # Anthropic — legacy (Bedrock/Vertex & replay accuracy)
     "claude-sonnet-4": ModelPrice(3.00, 0.30, 15.00),
     "claude-opus-4": ModelPrice(15.00, 1.50, 75.00),
     "claude-3-7-sonnet": ModelPrice(3.00, 0.30, 15.00),
     "claude-3-5-sonnet": ModelPrice(3.00, 0.30, 15.00),
     "claude-3-5-haiku": ModelPrice(0.80, 0.08, 4.00),
+    # Google Gemini
     "gemini-2.5-pro": ModelPrice(1.25, 0.31, 10.00),
     "gemini-2.5-flash": ModelPrice(0.15, 0.0375, 0.60),
     "gemini-3.8-flash": ModelPrice(0.20, 0.05, 0.80),
@@ -46,8 +80,30 @@ MODEL_PRICING: dict[str, ModelPrice] = {
     "gemini-4-neon": ModelPrice(2.50, 0.625, 12.00),
 }
 
+_MODEL_PREFIX_DELIMITERS = ("-", "_", ":", ".", "/")
+_MODEL_KEYS_BY_LONGEST_PREFIX: tuple[str, ...] = tuple(
+    sorted(MODEL_PRICING.keys(), key=len, reverse=True)
+)
+
 DEFAULT_CLOUD_PRICE = ModelPrice(2.50, 0.50, 10.00)
 LOCAL_FREE_PRICE = ModelPrice(0.0, 0.0, 0.0)
+
+
+def resolve_model_key(model: str) -> str | None:
+    """Resolves a model identifier to its canonical MODEL_PRICING key via exact or longest delimiter-bounded prefix."""
+    normalized = (model or "").strip().lower()
+    if not normalized:
+        return None
+    if normalized in MODEL_PRICING:
+        return normalized
+    for prefix in _MODEL_KEYS_BY_LONGEST_PREFIX:
+        if (
+            normalized.startswith(prefix)
+            and len(normalized) > len(prefix)
+            and normalized[len(prefix)] in _MODEL_PREFIX_DELIMITERS
+        ):
+            return prefix
+    return None
 
 
 def lookup_model_price(model: str) -> ModelPrice:
@@ -58,9 +114,9 @@ def lookup_model_price(model: str) -> ModelPrice:
         and not any(cloud in normalized for cloud in ("gpt", "claude", "gemini"))
     ):
         return LOCAL_FREE_PRICE
-    for prefix, price in MODEL_PRICING.items():
-        if normalized == prefix or normalized.startswith(prefix):
-            return price
+    key = resolve_model_key(normalized)
+    if key is not None:
+        return MODEL_PRICING[key]
     return DEFAULT_CLOUD_PRICE
 
 
@@ -115,7 +171,7 @@ class GuardrailPolicy(BaseModel):
     loop_repeat_threshold: int = Field(default=3, ge=2, le=20)
     max_session_usd: float = Field(default=5.00, ge=0.05, le=10_000.0)
     cascade_mode: CascadeMode = "same_family"
-    cheap_cascade_model: str = "gpt-4.1-mini"
+    cheap_cascade_model: str = "gpt-6-luna"
     local_fallback_model: str = "gemma4:e4b"
     local_speed_mode: Literal["turbo", "balanced", "deep"] = "turbo"
     sentinel_enabled: bool = True

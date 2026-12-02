@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from cachesurgeon.config import resolve_model_key
+
 _ROUTINE_HINTS = (
     "format",
     "prettier",
@@ -20,27 +22,77 @@ _ROUTINE_HINTS = (
 
 # Same-family fallback map prevents silent cross-provider prompt/schema breakage
 SAME_FAMILY_FALLBACKS: dict[str, str] = {
-    "gpt-5": "gpt-4.1",
+    # OpenAI — active GPT-6 & GPT-5 families
+    "gpt-6.2-astra": "gpt-6.2-sol",
+    "gpt-6.2-sol": "gpt-6.1-terra",
+    "gpt-6-astra": "gpt-6.1-sol",
+    "gpt-6.1-sol": "gpt-6.1-terra",
+    "gpt-6.1-terra": "gpt-6-luna",
+    "gpt-6-sol": "gpt-6-luna",
+    "gpt-5.6-sol": "gpt-5.6-terra",
+    "gpt-5.6-terra": "gpt-5.6-luna",
+    "gpt-5.5": "gpt-5.4-mini",
+    "gpt-5.4": "gpt-5.4-mini",
+    "gpt-5": "gpt-5-mini",
+    "o3": "o4-mini",
+    # OpenAI — legacy (retiring 2027-01-14)
     "gpt-4.1": "gpt-4.1-mini",
     "gpt-4o": "gpt-4o-mini",
-    "o3": "o4-mini",
+    # Anthropic — active Claude 5.x & 4.x
+    "claude-fable-5-2": "claude-opus-5-5",
+    "claude-opus-5-5": "claude-sonnet-5-5",
+    "claude-sonnet-5-5": "claude-haiku-5-5",
+    "claude-opus-5": "claude-sonnet-5",
+    "claude-sonnet-5": "claude-haiku-5-5",
+    "claude-opus-4-8": "claude-sonnet-4-6",
+    "claude-opus-4-7": "claude-sonnet-4-6",
+    "claude-opus-4-6": "claude-sonnet-4-6",
+    "claude-opus-4-5": "claude-sonnet-4-5",
+    "claude-sonnet-4-6": "claude-haiku-4-5",
+    "claude-sonnet-4-5": "claude-haiku-4-5",
+    # Anthropic — legacy
     "claude-opus-4": "claude-sonnet-4",
     "claude-sonnet-4": "claude-3-5-haiku",
     "claude-3-7-sonnet": "claude-3-5-haiku",
     "claude-3-5-sonnet": "claude-3-5-haiku",
+    # Google Gemini
     "gemini-2.5-pro": "gemini-2.5-flash",
     "gemini-4-neon": "gemini-3.8-flash",
     "gemini-4-hydrogen": "gemini-3.8-flash",
 }
 
+_FALLBACK_PREFIX_DELIMITERS = ("-", "_", ":", ".", "/")
+_SAME_FAMILY_BY_LONGEST_PREFIX: tuple[tuple[str, str], ...] = tuple(
+    sorted(SAME_FAMILY_FALLBACKS.items(), key=lambda item: len(item[0]), reverse=True)
+)
+
+
+def _matches_prefix(norm: str, prefix: str) -> bool:
+    return (
+        norm.startswith(prefix)
+        and len(norm) > len(prefix)
+        and norm[len(prefix)] in _FALLBACK_PREFIX_DELIMITERS
+    )
+
 
 def same_family_fallback(model: str) -> str | None:
     """Returns a cheaper/higher-quota model within the exact same model family, if one exists."""
     norm = (model or "").strip().lower()
-    for prefix, target in SAME_FAMILY_FALLBACKS.items():
-        if norm == prefix or norm.startswith(prefix):
-            return target
-    return None
+    if not norm:
+        return None
+    canonical = resolve_model_key(norm)
+    if canonical is not None:
+        target = SAME_FAMILY_FALLBACKS.get(canonical)
+    else:
+        target = SAME_FAMILY_FALLBACKS.get(norm)
+        if target is None:
+            for prefix, candidate in _SAME_FAMILY_BY_LONGEST_PREFIX:
+                if _matches_prefix(norm, prefix):
+                    target = candidate
+                    break
+    if target is None or norm == target or _matches_prefix(norm, target):
+        return None
+    return target
 
 
 @dataclass(frozen=True)
@@ -60,7 +112,7 @@ class CascadeRouter:
         payload: dict[str, Any],
         incoming_provider: str,
         cascade_mode: str = "local_fallback",
-        cheap_cascade_model: str = "gpt-4.1-mini",
+        cheap_cascade_model: str = "gpt-6-luna",
         local_fallback_model: str = "gemma4:e4b",
         route_header: str | None = None,
     ) -> RouteDecision:

@@ -816,7 +816,7 @@ function bindEvents() {
       loop_repeat_threshold: Number(els.polRepeats.value) || 3,
       max_session_usd: Number(els.polBudget.value) || 5.0,
       cascade_mode: els.polCascade.value,
-      cheap_cascade_model: "gpt-4.1-mini",
+      cheap_cascade_model: "gpt-6-luna",
       local_fallback_model: "gemma4:e4b",
       local_speed_mode: "turbo",
     };
