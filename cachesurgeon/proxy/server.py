@@ -1382,7 +1382,12 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         )
         if not verify_hmac_signature(raw_body, cfg.webhook_secret, sig_header):
             raise HTTPException(status_code=401, detail="Invalid webhook HMAC signature.")
-        event = json.loads(raw_body.decode("utf-8"))
+        try:
+            event = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="Malformed webhook JSON payload.") from exc
+        if not isinstance(event, dict):
+            raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object.")
         event_id = str(event.get("id") or "").strip()
         event_type = str(event.get("type") or "").strip()
         result = provision_from_webhook(event, cfg.vendor_private_key_b64)

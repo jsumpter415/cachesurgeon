@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import html
+import time
 from typing import Any
 
 import httpx
@@ -25,10 +26,16 @@ PROVISIONABLE_EVENTS = {
 }
 
 
+DEFAULT_STRIPE_TOLERANCE_SECONDS = 300
+
+
 def verify_hmac_signature(
     raw_body: bytes,
     secret: str,
     signature_header: str,
+    *,
+    tolerance_seconds: int | None = DEFAULT_STRIPE_TOLERANCE_SECONDS,
+    now: float | None = None,
 ) -> bool:
     """Verifies either plain hex HMAC-SHA256 (LemonSqueezy / generic) or Stripe `t=...,v1=...` format."""
     if not secret or not signature_header:
@@ -51,6 +58,16 @@ def verify_hmac_signature(
                 v1_sigs.append(v)
         if not ts or not v1_sigs:
             return False
+        try:
+            ts_int = int(ts)
+        except ValueError:
+            return False
+        if ts_int <= 0:
+            return False
+        if tolerance_seconds is not None:
+            current_ts = time.time() if now is None else float(now)
+            if abs(current_ts - ts_int) > tolerance_seconds:
+                return False
         signed_payload = f"{ts}.".encode("utf-8") + raw_body
         expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
         return any(hmac.compare_digest(expected, candidate) for candidate in v1_sigs)

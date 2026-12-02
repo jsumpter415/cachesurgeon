@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from cachesurgeon.config import CacheSurgeonSettings
 from cachesurgeon.licensing import generate_keypair, verify_license_key
-from cachesurgeon.licensing.billing import send_license_email
+from cachesurgeon.licensing.billing import send_license_email, verify_hmac_signature
 from cachesurgeon.proxy.server import create_app
 from cachesurgeon.storage import TelemetryLedger
 
@@ -275,3 +275,75 @@ def test_restart_recovers_crash_after_provider_accepts_before_local_commit(billi
     assert requests[0].content == requests[1].content
     with sqlite3.connect(cfg.db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM issued_licenses").fetchone()[0] == 1
+
+
+def test_stripe_webhook_signature_freshness_and_generic_hmac_preserved() -> None:
+    secret = "whsec_test_secret"
+    body = b'{"id":"evt_1","type":"checkout.session.completed"}'
+    now_ts = 1_750_000_000
+
+    def _stripe_header(ts: str, key: str = secret) -> str:
+        sig = hmac.new(key.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+        return f"t={ts},v1={sig}"
+
+    # Fresh signature within 300s window passes
+    assert verify_hmac_signature(body, secret, _stripe_header(str(now_ts - 299)), now=now_ts) is True
+    assert verify_hmac_signature(body, secret, _stripe_header(str(now_ts + 299)), now=now_ts) is True
+    # Rotated multi-v1 header with fresh timestamp passes
+    rotated = f"t={now_ts},v1=0000old,v1=" + hmac.new(
+        secret.encode(), f"{now_ts}.".encode() + body, hashlib.sha256
+    ).hexdigest()
+    assert verify_hmac_signature(body, secret, rotated, now=now_ts) is True
+
+    # Stale (>300s old), far-future (>300s ahead), non-numeric, and zero timestamps fail
+    assert verify_hmac_signature(body, secret, _stripe_header(str(now_ts - 301)), now=now_ts) is False
+    assert verify_hmac_signature(body, secret, _stripe_header(str(now_ts + 301)), now=now_ts) is False
+    assert verify_hmac_signature(body, secret, _stripe_header("not-a-ts"), now=now_ts) is False
+    assert verify_hmac_signature(body, secret, _stripe_header("0"), now=now_ts) is False
+
+    # Generic / LemonSqueezy plain-hex HMAC (no t=/v1=) remains unaffected
+    generic_sig = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    assert verify_hmac_signature(body, secret, generic_sig, now=now_ts) is True
+    assert verify_hmac_signature(body, secret, f"sha256={generic_sig}", now=now_ts) is True
+
+
+def test_webhook_rejects_stale_timestamp_and_malformed_json_cleanly(billing) -> None:
+    cfg, _ = billing
+    with TestClient(create_app(cfg)) as client:
+        # Stale Stripe timestamp -> 401
+        raw_ok = json.dumps(checkout()).encode()
+        stale_ts = str(int(time.time()) - 600)
+        stale_sig = hmac.new(
+            cfg.webhook_secret.encode(), f"{stale_ts}.".encode() + raw_ok, hashlib.sha256
+        ).hexdigest()
+        r_stale = client.post(
+            "/api/webhooks/billing",
+            content=raw_ok,
+            headers={"Stripe-Signature": f"t={stale_ts},v1={stale_sig}"},
+        )
+        assert r_stale.status_code == 401
+
+        # Validly signed malformed JSON -> 400 (not 500)
+        bad_json = b"{not valid json"
+        fresh_ts = str(int(time.time()))
+        bad_sig = hmac.new(
+            cfg.webhook_secret.encode(), f"{fresh_ts}.".encode() + bad_json, hashlib.sha256
+        ).hexdigest()
+        r_bad = client.post(
+            "/api/webhooks/billing",
+            content=bad_json,
+            headers={"Stripe-Signature": f"t={fresh_ts},v1={bad_sig}"},
+        )
+        assert r_bad.status_code == 400
+
+        # Validly signed non-object JSON -> 400
+        list_json = b"[1, 2, 3]"
+        list_sig = hmac.new(
+            cfg.webhook_secret.encode(), f"{fresh_ts}.".encode() + list_json, hashlib.sha256
+        ).hexdigest()
+        r_list = client.post(
+            "/api/webhooks/billing",
+            content=list_json,
+            headers={"Stripe-Signature": f"t={fresh_ts},v1={list_sig}"},
+        )
+        assert r_list.status_code == 400

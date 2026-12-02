@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import time
 from pathlib import Path
 
 import httpx
@@ -121,7 +122,7 @@ def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Pa
         )
         assert bad.status_code == 401
 
-        ts = "1700000000"
+        ts = str(int(time.time()))
         sig = hmac.new(webhook_secret.encode(), f"{ts}.".encode() + stripe_payload, hashlib.sha256).hexdigest()
         # Simulate Stripe secret rotation sending an old v1 alongside the active v1
         rotated_header = f"t={ts},v1=oldrotatedsig000,v1={sig}"
