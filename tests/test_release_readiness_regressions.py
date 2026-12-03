@@ -264,7 +264,7 @@ def test_anthropic_messages_preserves_beta_query_and_headers_json_and_stream(tmp
 
     settings = CacheSurgeonSettings(
         data_dir=tmp_path / "data",
-        anthropic_upstream="https://api.anthropic.com",
+        anthropic_upstream="http://127.0.0.1:19002",
     )
     app = create_app(settings=settings)
     with TestClient(app) as client:
@@ -301,7 +301,7 @@ def test_anthropic_messages_preserves_beta_query_and_headers_json_and_stream(tmp
 
     assert len(seen) == 2
     for url, headers, _ in seen:
-        assert url == "https://api.anthropic.com/v1/messages?beta=true"
+        assert url == "http://127.0.0.1:19002/v1/messages?beta=true"
         assert headers.get("x-api-key") == "sk-ant-dummy-123"
         assert headers.get("anthropic-version") == "2023-06-01"
         assert headers.get("anthropic-beta") == "prompt-caching-2024-07-31"
@@ -350,7 +350,7 @@ def test_local_models_route_to_ollama_never_cloud_and_strip_api_key(
 
     settings = CacheSurgeonSettings(
         data_dir=tmp_path / "data",
-        openai_upstream="https://api.openai.com/v1",
+        openai_upstream="http://127.0.0.1:19001/v1",
         ollama_upstream="http://127.0.0.1:11434/v1",
     )
     app = create_app(settings=settings)
@@ -367,7 +367,7 @@ def test_local_models_route_to_ollama_never_cloud_and_strip_api_key(
     assert len(seen) == 1
     url, headers, body = seen[0]
     assert url == "http://127.0.0.1:11434/v1/chat/completions"
-    assert "api.openai.com" not in url
+    assert "authorization" not in headers
     assert "beta=true" not in url
     assert "x-api-key" not in headers
     assert body["model"] == expected_target

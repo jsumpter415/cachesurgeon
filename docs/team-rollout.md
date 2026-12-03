@@ -50,6 +50,20 @@ export ANTHROPIC_BASE_URL="https://cachesurgeon.internal"
 export OPENAI_BASE_URL="https://cachesurgeon.internal/v1"
 ```
 
+### Preserve spend caps when upgrading an existing keyed gateway
+
+Older ledgers record the caller's session label without the gateway key that owned the charge. After upgrade, a billable request for a label with unresolved historical charges receives HTTP 409 with code `legacy_spend_unassigned`. Other labels continue serving traffic.
+
+On the gateway host, use the existing data directory, Sentinel node key, and configured proxy keys. List the pending rows and verify their owners against your team's records. Seat and repo values were supplied by clients. A shared label alone cannot establish ownership. Leave rows with unknown ownership pending.
+
+```sh
+cachesurgeon spend pending
+# TEAM_OWNER_KEY is an environment variable populated from your secret manager.
+cachesurgeon spend assign --session project-build --owner-key-env TEAM_OWNER_KEY --request-id 17 19
+```
+
+Assign each owner's request IDs separately. Each command is atomic and can be retried with the same IDs and owner. Once all charged rows for the label are assigned, the next request uses its owner's accumulated balance. An owner at the cap receives HTTP 429. The original ledger rows retain their session labels, charges, and timestamps.
+
 ### Enable Per-Seat & Per-Repo Attribution (Optional, Recommended)
 
 To slice 30-day spend, cache hit rate, MCP Schema-Tax, and Sentinel security findings by developer and repository, configure your agent harness or wrapper to pass:

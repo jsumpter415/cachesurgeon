@@ -405,6 +405,7 @@ function renderSentinelPins(payload) {
   els.sentinelPinsBody.innerHTML = pins
     .map((pin) => {
       const name = String(pin.tool_name || "");
+      const session = String(pin.session_id || "");
       const hash = String(pin.canonical_hash || "");
       const shortHash = hash ? `${hash.slice(0, 10)}…` : "pending";
       const tokens = Number(pin.avg_schema_tokens || 0);
@@ -413,8 +414,8 @@ function renderSentinelPins(payload) {
       const muts = Number(pin.mutation_count || 0);
       const diff = String(pin.last_diff_summary || "");
       const st = String(pin.status || "pinned").toLowerCase();
-      const approveDisabled = st === "approved" ? "disabled" : "";
-      const quarantineDisabled = st === "quarantined" ? "disabled" : "";
+      const approveDisabled = st === "approved" || (!session && st !== "quarantined") ? "disabled" : "";
+      const quarantineDisabled = !session && st === "quarantined" ? "disabled" : "";
 
       return `
         <tr>
@@ -424,6 +425,7 @@ function renderSentinelPins(payload) {
               <code class="hash-chip" title="${esc(hash)}">${esc(shortHash)}</code>
               ${muts > 0 ? `<span class="badge badge-breaker">${muts}x DRIFT</span>` : ""}
             </div>
+            <small>${session ? "Session " + esc(session) : "Node policy"}</small>
             ${diff ? `<p class="tool-diff-note">${esc(diff)}</p>` : ""}
           </td>
           <td>${pinStatusBadge(pin)}</td>
@@ -435,8 +437,8 @@ function renderSentinelPins(payload) {
           </td>
           <td>
             <div class="action-cell">
-              <button type="button" class="btn btn-emerald btn-table" data-pin-action="approve" data-tool-name="${esc(name)}" ${approveDisabled}>Approve</button>
-              <button type="button" class="btn btn-coral btn-table" data-pin-action="quarantine" data-tool-name="${esc(name)}" ${quarantineDisabled}>Quarantine</button>
+              <button type="button" class="btn btn-emerald btn-table" data-pin-action="approve" data-session="${esc(session)}" data-tool-name="${esc(name)}" ${approveDisabled}>${session ? "Approve for session" : "Clear node quarantine"}</button>
+              <button type="button" class="btn btn-coral btn-table" data-pin-action="quarantine" data-tool-name="${esc(name)}" ${quarantineDisabled}>Quarantine node-wide</button>
             </div>
           </td>
         </tr>`;
@@ -778,8 +780,9 @@ function bindEvents() {
       btn.disabled = true;
       btn.textContent = action === "approve" ? "Approving..." : "Quarantining...";
       try {
+        const scope = btn.dataset.session ? "?session_id=" + encodeURIComponent(btn.dataset.session) : "";
         const res = await fetch(
-          `/api/sentinel/pins/${encodeURIComponent(toolName)}/${encodeURIComponent(action)}`,
+          `/api/sentinel/pins/${encodeURIComponent(toolName)}/${encodeURIComponent(action)}${scope}`,
           { method: "POST", headers: authHeaders() }
         );
         if (!res.ok) {

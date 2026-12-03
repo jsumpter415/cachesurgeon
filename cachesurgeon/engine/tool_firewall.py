@@ -112,12 +112,20 @@ def _detect_eol(lines: list[str]) -> str:
 class ToolCallFirewall:
     """Intercepts and blocks dangerous model-generated tool/MCP invocations in flight."""
 
+    def __init__(self, quarantined_tools: frozenset[str] = frozenset()) -> None:
+        self.quarantined_tools = quarantined_tools
+
     def inspect_tool_call(
         self,
         name: str,
         args_str: str,
         extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
+        mode: str = "block",
     ) -> tuple[str, str] | None:
+        if name in self.quarantined_tools:
+            return "sentinel_quarantine", "critical"
+        if mode == "off":
+            return None
         hit = _match_dangerous_rules(name, args_str)
         if hit is None and extra_inspector is not None:
             hit = extra_inspector(name, args_str)
@@ -131,7 +139,7 @@ class ToolCallFirewall:
         extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
         api_style: str | None = None,
     ) -> tuple[dict[str, Any], ToolFirewallReport]:
-        if mode == "off" or not isinstance(response_json, dict):
+        if (mode == "off" and not self.quarantined_tools) or not isinstance(response_json, dict):
             return response_json, ToolFirewallReport()
 
         out = copy.deepcopy(response_json)
@@ -147,7 +155,7 @@ class ToolCallFirewall:
                         inspected += 1
                         name = str(block.get("name", ""))
                         args_str = json.dumps(block.get("input", {}), ensure_ascii=False)
-                        hit = self.inspect_tool_call(name, args_str, extra_inspector=extra_inspector)
+                        hit = self.inspect_tool_call(name, args_str, extra_inspector=extra_inspector, mode=mode)
                         if hit:
                             rule, sev = hit
                             blocked.append(
@@ -158,7 +166,7 @@ class ToolCallFirewall:
                                     preview=args_str[:160],
                                 )
                             )
-                            if mode == "block":
+                            if mode == "block" or name in self.quarantined_tools:
                                 new_content.append(
                                     {
                                         "type": "text",
@@ -167,9 +175,11 @@ class ToolCallFirewall:
                                 )
                                 continue
                     new_content.append(block)
-                if mode == "block" and blocked:
+                if blocked:
                     out["content"] = new_content
-                    if out.get("stop_reason") == "tool_use":
+                    if out.get("stop_reason") == "tool_use" and not any(
+                        isinstance(b, dict) and b.get("type") == "tool_use" for b in new_content
+                    ):
                         out["stop_reason"] = "end_turn"
             return out, ToolFirewallReport(blocked=blocked, inspected_count=inspected)
 
@@ -182,7 +192,7 @@ class ToolCallFirewall:
                         inspected += 1
                         name = str(item.get("name", ""))
                         args_str = _extract_responses_item_args(item)
-                        hit = self.inspect_tool_call(name, args_str, extra_inspector=extra_inspector)
+                        hit = self.inspect_tool_call(name, args_str, extra_inspector=extra_inspector, mode=mode)
                         if hit:
                             rule, sev = hit
                             blocked.append(
@@ -193,14 +203,14 @@ class ToolCallFirewall:
                                     preview=args_str[:160],
                                 )
                             )
-                            if mode == "block":
+                            if mode == "block" or name in self.quarantined_tools:
                                 item_id = str(item.get("id") or item.get("call_id") or inspected)
                                 new_output.append(
                                     _make_responses_blocked_message_item(item_id, name, rule, sev)
                                 )
                                 continue
                     new_output.append(item)
-                if mode == "block" and blocked:
+                if blocked:
                     out["output"] = new_output
             return out, ToolFirewallReport(blocked=blocked, inspected_count=inspected)
 
@@ -221,7 +231,7 @@ class ToolCallFirewall:
                     fn = tc.get("function", {}) if isinstance(tc, dict) else {}
                     name = str(fn.get("name", ""))
                     args_str = str(fn.get("arguments", ""))
-                    hit = self.inspect_tool_call(name, args_str, extra_inspector=extra_inspector)
+                    hit = self.inspect_tool_call(name, args_str, extra_inspector=extra_inspector, mode=mode)
                     if hit:
                         rule, sev = hit
                         blocked.append(
@@ -232,12 +242,12 @@ class ToolCallFirewall:
                                 preview=args_str[:160],
                             )
                         )
-                        if mode == "block":
+                        if mode == "block" or name in self.quarantined_tools:
                             blocked_notices.append(_format_blocked_notice(name, rule, sev))
                             continue
                     kept_calls.append(tc)
 
-                if mode == "block" and blocked_notices:
+                if blocked_notices:
                     if kept_calls:
                         msg["tool_calls"] = kept_calls
                     else:
@@ -304,7 +314,7 @@ class StreamToolCallGuard:
         return self._report
 
     def feed_line(self, raw_line: str) -> list[str]:
-        if self._mode == "off":
+        if self._mode == "off" and not self._firewall.quarantined_tools:
             return [raw_line]
         if self._provider == "anthropic":
             return self._feed_anthropic_line(raw_line)
@@ -313,7 +323,7 @@ class StreamToolCallGuard:
         return self._feed_openai_line(raw_line)
 
     def flush(self) -> list[str]:
-        if self._mode == "off":
+        if self._mode == "off" and not self._firewall.quarantined_tools:
             return []
         if self._provider == "anthropic":
             out: list[str] = []
@@ -391,7 +401,6 @@ class StreamToolCallGuard:
 
                 if (
                     ev_type == "message_delta"
-                    and self._mode == "block"
                     and self._anthropic_blocked_any
                 ):
                     delta = parsed.get("delta")
@@ -434,7 +443,7 @@ class StreamToolCallGuard:
         self._anthropic_buffer = []
 
         self._report.inspected_count += 1
-        hit = self._firewall.inspect_tool_call(name, args_str, extra_inspector=self._extra_inspector)
+        hit = self._firewall.inspect_tool_call(name, args_str, extra_inspector=self._extra_inspector, mode=self._mode)
         if hit is None:
             return buf
 
@@ -447,7 +456,7 @@ class StreamToolCallGuard:
                 preview=args_str[:160],
             )
         )
-        if self._mode != "block":
+        if self._mode != "block" and name not in self._firewall.quarantined_tools:
             return buf
 
         self._anthropic_blocked_any = True
@@ -577,7 +586,7 @@ class StreamToolCallGuard:
             self._report.inspected_count += 1
             name = call["name"]
             args_str = _normalize_args_for_inspection(call["arguments"])
-            hit = self._firewall.inspect_tool_call(name, args_str, extra_inspector=self._extra_inspector)
+            hit = self._firewall.inspect_tool_call(name, args_str, extra_inspector=self._extra_inspector, mode=self._mode)
             if hit is not None:
                 rule, sev = hit
                 self._report.blocked.append(
@@ -588,9 +597,10 @@ class StreamToolCallGuard:
                         preview=args_str[:160],
                     )
                 )
-                blocked_notices.append(_format_blocked_notice(name, rule, sev))
+                if self._mode == "block" or name in self._firewall.quarantined_tools:
+                    blocked_notices.append(_format_blocked_notice(name, rule, sev))
 
-        if not blocked_notices or self._mode != "block":
+        if not blocked_notices:
             return buf
 
         eol = _detect_eol(buf)
@@ -666,7 +676,7 @@ class StreamToolCallGuard:
     ) -> dict[str, Any] | None:
         """Inspects one Responses tool item once and returns replacement message item if blocked in block mode."""
         self._report.inspected_count += 1
-        hit = self._firewall.inspect_tool_call(name, args_str, extra_inspector=self._extra_inspector)
+        hit = self._firewall.inspect_tool_call(name, args_str, extra_inspector=self._extra_inspector, mode=self._mode)
         replacement: dict[str, Any] | None = None
         if hit is not None:
             rule, sev = hit
@@ -678,7 +688,7 @@ class StreamToolCallGuard:
                     preview=args_str[:160],
                 )
             )
-            if self._mode == "block":
+            if self._mode == "block" or name in self._firewall.quarantined_tools:
                 replacement = _make_responses_blocked_message_item(item_id, name, rule, sev)
         if item_id:
             self._resp_inspected_items[item_id] = replacement

@@ -66,6 +66,10 @@ env_key = "OPENAI_API_KEY"
 
 Local Ollama Responses requests require native stateless Responses support. Requests that reference a previous cloud response need that provider’s conversation state.
 
+For multi-turn clients, send a stable `X-CacheSurgeon-Session` on each turn. Codex's `session_id` header is also recognized. Reusing a prompt prefix across sessions keeps tool pins, reversible redactions, and usage separate. Unlabelled requests get private one-turn state and share the anonymous circuit-breaker budget for their gateway principal. On a shared gateway, configure distinct proxy keys for independent clients and a separate administrator token.
+
+Sentinel returns a signed `X-CacheSurgeon-Sentinel-Receipt` for request inspection. Its session ID, request ID, prefix hash, and admitted tool declaration digest can be checked against the request ledger. A completed node audit has its own verification receipt. Administrators can approve a pin for its session or quarantine the tool across the node. Historical quarantines retain node scope.
+
 ### Run Sentinel Forensics & Deterministic Verifier (CLI)
 
 ```bash

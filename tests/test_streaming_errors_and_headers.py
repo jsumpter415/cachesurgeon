@@ -24,21 +24,19 @@ class _ControlledAsyncByteStream(httpx.AsyncByteStream):
         self,
         chunks: list[bytes],
         *,
-        pause_after_index: int | None = None,
-        gate: asyncio.Event | None = None,
+        gates: dict[int, asyncio.Event] | None = None,
         on_close: list[bool] | None = None,
     ) -> None:
         self._chunks = chunks
-        self._pause_after_index = pause_after_index
-        self._gate = gate
+        self._gates = gates or {}
         self._on_close = on_close
         self.closed = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for idx, chunk in enumerate(self._chunks):
             yield chunk
-            if self._pause_after_index == idx and self._gate is not None:
-                await asyncio.wait_for(self._gate.wait(), timeout=5.0)
+            if idx in self._gates:
+                await asyncio.wait_for(self._gates[idx].wait(), timeout=5.0)
 
     async def aclose(self) -> None:
         self.closed = True
@@ -103,6 +101,7 @@ def test_streaming_429_preserves_status_headers_and_body(
             headers={
                 "Content-Type": "application/json",
                 "Retry-After": "17",
+                "x-ratelimit-remaining-requests": "0",
                 "x-should-retry": "true",
                 "request-id": "req_429_test",
                 "anthropic-ratelimit-unified-status": "rejected",
@@ -121,6 +120,7 @@ def test_streaming_429_preserves_status_headers_and_body(
 
     assert resp.status_code == 429
     assert resp.headers.get("retry-after") == "17"
+    assert resp.headers.get("x-ratelimit-remaining-requests") == "0"
     assert resp.headers.get("x-should-retry") == "true"
     assert resp.headers.get("request-id") == "req_429_test"
     assert resp.headers.get("anthropic-ratelimit-unified-status") == "rejected"
@@ -203,8 +203,7 @@ def test_incremental_non_buffering_sse_openai_and_anthropic_ping_thinking(tmp_pa
                 headers={"Content-Type": "text/event-stream"},
                 stream=_ControlledAsyncByteStream(
                     [oa_chunk_1, oa_chunk_2],
-                    pause_after_index=0,
-                    gate=oa_gate,
+                    gates={0: oa_gate},
                     on_close=oa_closed,
                 ),
             )
@@ -225,6 +224,7 @@ def test_incremental_non_buffering_sse_openai_and_anthropic_ping_thinking(tmp_pa
                         received_before_release.append(line)
                         if '"Hello "' in line:
                             break
+                    assert await asyncio.wait_for(anext(lines_iter), timeout=2.0) == ""
                     assert not oa_gate.is_set()
                     oa_gate.set()
                     async for line in lines_iter:
@@ -233,11 +233,14 @@ def test_incremental_non_buffering_sse_openai_and_anthropic_ping_thinking(tmp_pa
                     assert oa_closed == [True]
 
         # 2. Anthropic Messages incremental SSE: message_start + ping + thinking + first text_delta before gate release
+        ant_start_gate = asyncio.Event()
         ant_gate = asyncio.Event()
         ant_closed: list[bool] = []
-        ant_first_part = (
+        ant_start = (
             "event: message_start\n"
             'data: {"type":"message_start","message":{"id":"msg_inc","type":"message","role":"assistant","usage":{"input_tokens":50,"output_tokens":1}}}\n\n'
+        ).encode("utf-8")
+        ant_first_part = (
             "event: ping\n"
             'data: {"type":"ping"}\n\n'
             "event: content_block_start\n"
@@ -267,9 +270,8 @@ def test_incremental_non_buffering_sse_openai_and_anthropic_ping_thinking(tmp_pa
                 200,
                 headers={"Content-Type": "text/event-stream"},
                 stream=_ControlledAsyncByteStream(
-                    [ant_first_part, ant_second_part],
-                    pause_after_index=0,
-                    gate=ant_gate,
+                    [ant_start, ant_first_part, ant_second_part],
+                    gates={0: ant_start_gate, 1: ant_gate},
                     on_close=ant_closed,
                 ),
             )
@@ -285,6 +287,11 @@ def test_incremental_non_buffering_sse_openai_and_anthropic_ping_thinking(tmp_pa
                     assert resp.status_code == 200
                     lines_iter = resp.aiter_lines()
                     seen_lines: list[str] = []
+                    assert await asyncio.wait_for(anext(lines_iter), timeout=2.0) == "event: message_start"
+                    start_data = await asyncio.wait_for(anext(lines_iter), timeout=2.0)
+                    assert json.loads(start_data.removeprefix("data: "))["type"] == "message_start"
+                    assert await asyncio.wait_for(anext(lines_iter), timeout=2.0) == ""
+                    ant_start_gate.set()
                     while True:
                         line = await asyncio.wait_for(anext(lines_iter), timeout=2.0)
                         seen_lines.append(line)
@@ -321,8 +328,7 @@ def test_upstream_stream_closed_on_early_client_disconnect(tmp_path: Path) -> No
                 headers={"Content-Type": "text/event-stream"},
                 stream=_ControlledAsyncByteStream(
                     [chunk_1, chunk_2],
-                    pause_after_index=0,
-                    gate=hold,
+                    gates={0: hold},
                     on_close=closed,
                 ),
             )

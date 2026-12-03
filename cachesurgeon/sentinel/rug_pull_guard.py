@@ -227,7 +227,9 @@ class ToolRugPullGuard:
         self,
         ledger: Any | None = None,
         analyzer: SemanticDiffAnalyzer | None = None,
+        session_id: str = "",
     ) -> None:
+        self._session_id = session_id
         self._ledger = ledger
         self._analyzer = analyzer or SemanticDiffAnalyzer()
         # In-memory fallback cache (mirrored to SQLite when ledger is provided)
@@ -235,7 +237,7 @@ class ToolRugPullGuard:
 
     def _get_pin(self, tool_name: str) -> dict[str, Any] | None:
         if self._ledger is not None:
-            row = self._ledger.get_tool_pin(tool_name)
+            row = self._ledger.get_tool_pin(tool_name, self._session_id)
             if row is not None:
                 return row
         return self._pins.get(tool_name)
@@ -270,6 +272,7 @@ class ToolRugPullGuard:
                 status=status,
                 last_diff_summary=diff_summary,
                 mutated=mutated,
+                session_id=self._session_id,
             )
 
     def inspect_tools(
@@ -279,7 +282,7 @@ class ToolRugPullGuard:
         mode: str = "quarantine",  # off | audit | quarantine
         auto_repin_benign: bool = True,
     ) -> tuple[dict[str, Any], list[ToolDriftVerdict]]:
-        if mode == "off" or not isinstance(payload, dict):
+        if not isinstance(payload, dict):
             return payload, []
 
         tools = payload.get("tools")
@@ -303,6 +306,18 @@ class ToolRugPullGuard:
                 continue
 
             new_hash = compute_tool_hash(name, desc, schema)
+            if self._session_id and self._ledger is not None:
+                node_pin = self._ledger.get_tool_pin(name)
+                if node_pin and node_pin["status"] == "quarantined":
+                    verdicts.append(ToolDriftVerdict(
+                        tool_name=name, status="quarantined", prev_hash="", new_hash=new_hash,
+                        risk_score=1.0, reasons=["node_quarantine"], action_taken="quarantined",
+                    ))
+                    stripped_any = True
+                    continue
+            if mode == "off":
+                kept_tools.append(tool)
+                continue
             pin = self._get_pin(name)
 
             if pin is None:

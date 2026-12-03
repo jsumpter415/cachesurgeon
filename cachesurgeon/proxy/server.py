@@ -305,7 +305,9 @@ class CacheSurgeonRuntime:
         self.provenance_guard = SecretProvenanceGuard(self.vault)
         self.schema_tax = SchemaTaxAdvisor(ledger=self.ledger)
         self.sentinel_verifier = SentinelVerifier(data_dir=self.settings.data_dir, ledger=self.ledger)
-        self.breaker.hydrate_spend(self.ledger.session_spend_totals())
+        # Authenticated budgets read their own ledger balance at admission, including live assignments.
+        if not settings.proxy_api_keys:
+            self.breaker.hydrate_spend(self.ledger.session_spend_totals())
         self.public_key_b64 = (
             os.environ.get("CACHESURGEON_PUBLIC_KEY_B64", "").strip() or DEFAULT_PUBLIC_KEY_B64
         )
@@ -430,6 +432,21 @@ class CacheSurgeonRuntime:
         else:
             payload["reasoning_effort"] = effort
 
+    def _request_session(self, request: Request, payload: dict[str, Any]) -> tuple[str, bool]:
+        label = (
+            request.headers.get("x-cachesurgeon-session")
+            or request.headers.get("x-session-id")
+            or request.headers.get("x-claude-code-session-id")
+            or request.headers.get("session_id")
+            or (payload.get("user") if isinstance(payload.get("user"), str) else "")
+        ).strip()
+        principal = getattr(request.state, "proxy_principal", "")
+        if label and label.lower() != "default":
+            if len(label) > 256 or label.startswith("anonymous-"):
+                raise HTTPException(status_code=400, detail="Choose a shorter, non-reserved session ID.")
+            return (f"{principal}:{label}" if principal else label), True
+        return f"anonymous-{principal}-{uuid4().hex}", False
+
     def _auth_scope_fingerprint(self, request: Request) -> str:
         """One-way ephemeral HMAC over auth/beta headers for prefix isolation (retains zero raw keys)."""
         material = "|".join(
@@ -453,19 +470,25 @@ class CacheSurgeonRuntime:
             "messages" if incoming_provider == "anthropic" else "chat_completions"
         )
         raw_payload = await request.json()
-        raw_session = (
-            request.headers.get("x-cachesurgeon-session")
-            or request.headers.get("x-session-id")
-            or request.headers.get("x-claude-code-session-id")
-            or (raw_payload.get("user") if isinstance(raw_payload.get("user"), str) else "")
-        )
-        explicit_session = raw_session.strip() if isinstance(raw_session, str) else ""
-        has_explicit_session = bool(explicit_session) and explicit_session.lower() != "default"
-        session_id = explicit_session or "default"
+        session_id, has_explicit_session = self._request_session(request, raw_payload)
         seat_id = (request.headers.get("x-cachesurgeon-seat") or "default").strip() or "default"
         repo = (request.headers.get("x-cachesurgeon-repo") or "").strip()
         route_header = request.headers.get("x-cachesurgeon-route")
         t0 = time.perf_counter()
+
+        # Unlabelled turns have private request state but retain the cumulative safety budget.
+        principal = getattr(request.state, "proxy_principal", "")
+        anonymous_budget = f"{principal}:default" if principal else "default"
+        budget_session = session_id if has_explicit_session else anonymous_budget
+        persisted_spend = 0.0
+        if principal:
+            label = budget_session.removeprefix(f"{principal}:")
+            pending, persisted_spend = self.ledger.authenticated_budget(label, budget_session)
+            if pending:
+                return JSONResponse(status_code=409, content={"error": {
+                    "type": "legacy_spend_unassigned",
+                    "message": "Ask your gateway administrator to reconcile historical spend for this session.",
+                }})
 
         # 1. Secret & PII Egress Firewall
         scrubbed_payload, secret_report = self.vault.scrub_payload(
@@ -491,11 +514,12 @@ class CacheSurgeonRuntime:
         # 2. Agent-Loop & Spend Circuit Breaker
         checked_payload, verdict = self.breaker.evaluate(
             scrubbed_payload,
-            session_id=session_id,
+            session_id=budget_session,
             enabled=self.policy.circuit_breaker_enabled,
             action=self.policy.breaker_action,
             repeat_threshold=self.policy.loop_repeat_threshold,
             max_session_usd=self.policy.max_session_usd,
+            persisted_spend=persisted_spend,
         )
         if verdict.triggered:
             inc_kind = "breaker_tripped" if verdict.action == "trip" else (
@@ -539,13 +563,14 @@ class CacheSurgeonRuntime:
                 )
 
         # 2.5 Sentinel In-Flight Guards (Per-Tool Rug-Pull Guard, Schema-Tax Meter, Provenance Observer)
+        session_guard = ToolRugPullGuard(ledger=self.ledger, session_id=session_id)
+        checked_payload, drift_verdicts = session_guard.inspect_tools(
+            checked_payload,
+            provider=incoming_provider,
+            mode=self.policy.rug_pull_mode if self.policy.sentinel_enabled else "off",
+            auto_repin_benign=self.policy.sentinel_auto_repin_benign,
+        )
         if self.policy.sentinel_enabled:
-            checked_payload, drift_verdicts = self.rug_pull_guard.inspect_tools(
-                checked_payload,
-                provider=incoming_provider,
-                mode=self.policy.rug_pull_mode,
-                auto_repin_benign=self.policy.sentinel_auto_repin_benign,
-            )
             for dv in drift_verdicts:
                 if dv.action_taken == "quarantined":
                     self.ledger.record_sentinel_finding(
@@ -594,7 +619,7 @@ class CacheSurgeonRuntime:
                             "evidence": dv.to_dict(),
                         }
                     )
-            self.schema_tax.observe_request_tools(checked_payload, provider=incoming_provider)
+            self.schema_tax.observe_request_tools(checked_payload, provider=incoming_provider, session_id=session_id)
             self.provenance_guard.observe_request(
                 checked_payload, provider=incoming_provider, session_id=session_id
             )
@@ -653,6 +678,11 @@ class CacheSurgeonRuntime:
             "X-CacheSurgeon-Overhead-Ms": str(overhead_ms),
         }
 
+        if self.policy.sentinel_enabled:
+            resp_headers["X-CacheSurgeon-Sentinel-Receipt"] = self.sentinel_verifier.request_receipt(
+                session_id, heal_report.healed_prefix_hash, checked_payload.get("tools", [])
+            )
+
         if outbound.get("stream"):
             return await self._stream_upstream(
                 request=request,
@@ -670,6 +700,7 @@ class CacheSurgeonRuntime:
                 verdict_action=verdict.action,
                 overhead_ms=overhead_ms,
                 t0=t0,
+                budget_session=budget_session,
                 auth_scope=auth_scope,
                 prefix_iso_hash=prefix_iso_hash,
                 requested_ttl=requested_ttl,
@@ -799,7 +830,8 @@ class CacheSurgeonRuntime:
         ):
             effective_fw_mode = self.policy.provenance_guard_mode
 
-        resp_json, fw_report = self.firewall.inspect_response(
+        firewall = ToolCallFirewall(self.ledger.quarantined_tool_names(session_id))
+        resp_json, fw_report = firewall.inspect_response(
             resp_json,
             provider=incoming_provider,
             mode=effective_fw_mode,
@@ -811,7 +843,8 @@ class CacheSurgeonRuntime:
                 observed_tool_calls_nonstream
                 or _extract_response_tool_names(
                     resp_json, incoming_provider, api_style=effective_api_style
-                )
+                ),
+                session_id=session_id,
             )
             for alert in prov_alerts_nonstream:
                 self.ledger.record_sentinel_finding(
@@ -897,7 +930,7 @@ class CacheSurgeonRuntime:
             cache_creation_5m_tokens=um.cache_creation_5m_tokens,
             cache_creation_1h_tokens=um.cache_creation_1h_tokens,
         )
-        self.breaker.record_spend(session_id, actual_usd)
+        self.breaker.record_spend(budget_session, actual_usd)
 
         self.ledger.record_request(
             {
@@ -923,6 +956,8 @@ class CacheSurgeonRuntime:
                 "ttft_ms": total_ms,
                 "total_ms": total_ms,
                 "proxy_overhead_ms": overhead_ms,
+                "budget_session": budget_session,
+                "sentinel_receipt": resp_headers.get("X-CacheSurgeon-Sentinel-Receipt", ""),
                 "raw_prefix_hash": heal_report.raw_prefix_hash,
                 "healed_prefix_hash": heal_report.healed_prefix_hash,
                 "fixes_applied": heal_report.fixes_applied,
@@ -962,6 +997,7 @@ class CacheSurgeonRuntime:
         verdict_action: str,
         overhead_ms: float,
         t0: float,
+        budget_session: str,
         auth_scope: str = "",
         prefix_iso_hash: str = "",
         requested_ttl: str = "5m",
@@ -1091,6 +1127,8 @@ class CacheSurgeonRuntime:
                         "ttft_ms": total_ms,
                         "total_ms": total_ms,
                         "proxy_overhead_ms": overhead_ms,
+                        "budget_session": budget_session,
+                        "sentinel_receipt": resp_headers.get("X-CacheSurgeon-Sentinel-Receipt", ""),
                         "raw_prefix_hash": heal_report.raw_prefix_hash,
                         "healed_prefix_hash": heal_report.healed_prefix_hash,
                         "fixes_applied": heal_report.fixes_applied,
@@ -1133,6 +1171,8 @@ class CacheSurgeonRuntime:
                     "ttft_ms": total_ms,
                     "total_ms": total_ms,
                     "proxy_overhead_ms": overhead_ms,
+                    "budget_session": budget_session,
+                    "sentinel_receipt": resp_headers.get("X-CacheSurgeon-Sentinel-Receipt", ""),
                     "raw_prefix_hash": heal_report.raw_prefix_hash,
                     "healed_prefix_hash": heal_report.healed_prefix_hash,
                     "fixes_applied": heal_report.fixes_applied,
@@ -1186,7 +1226,7 @@ class CacheSurgeonRuntime:
                 effective_stream_fw_mode = self.policy.provenance_guard_mode
 
             stream_guard = StreamToolCallGuard(
-                firewall=self.firewall,
+                firewall=ToolCallFirewall(self.ledger.quarantined_tool_names(session_id)),
                 provider=incoming_provider,
                 mode=effective_stream_fw_mode,
                 extra_inspector=_stream_extra_inspector,
@@ -1272,7 +1312,7 @@ class CacheSurgeonRuntime:
 
             if self.policy.sentinel_enabled:
                 if observed_tool_calls_stream:
-                    self.schema_tax.observe_tool_calls(observed_tool_calls_stream)
+                    self.schema_tax.observe_tool_calls(observed_tool_calls_stream, session_id=session_id)
                 for alert in prov_alerts_stream:
                     self.ledger.record_sentinel_finding(
                         {
@@ -1359,7 +1399,7 @@ class CacheSurgeonRuntime:
                 cache_creation_5m_tokens=um.cache_creation_5m_tokens,
                 cache_creation_1h_tokens=um.cache_creation_1h_tokens,
             )
-            self.breaker.record_spend(session_id, actual_usd)
+            self.breaker.record_spend(budget_session, actual_usd)
             self.ledger.record_request(
                 {
                     "session_id": session_id,
@@ -1384,6 +1424,8 @@ class CacheSurgeonRuntime:
                     "ttft_ms": ttft_ms,
                     "total_ms": total_ms,
                     "proxy_overhead_ms": overhead_ms,
+                    "budget_session": budget_session,
+                    "sentinel_receipt": resp_headers.get("X-CacheSurgeon-Sentinel-Receipt", ""),
                     "raw_prefix_hash": heal_report.raw_prefix_hash,
                     "healed_prefix_hash": heal_report.healed_prefix_hash,
                     "fixes_applied": heal_report.fixes_applied,
@@ -1408,13 +1450,7 @@ class CacheSurgeonRuntime:
         """Side-effect-free Anthropic /v1/messages/count_tokens preview & passthrough."""
         assert self._client is not None
         raw_payload = await request.json()
-        raw_session = (
-            request.headers.get("x-cachesurgeon-session")
-            or request.headers.get("x-session-id")
-            or request.headers.get("x-claude-code-session-id")
-            or (raw_payload.get("user") if isinstance(raw_payload.get("user"), str) else "")
-        )
-        session_id = raw_session.strip() if isinstance(raw_session, str) and raw_session.strip() else "default"
+        session_id, _ = self._request_session(request, raw_payload)
 
         scrubbed_payload, _ = self.vault.scrub_payload(
             raw_payload,
@@ -1675,6 +1711,8 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
 
     def _require_admin(request: Request) -> None:
         if not cfg.admin_token:
+            if cfg.proxy_api_keys:
+                raise HTTPException(status_code=403, detail="Configure an administrator token for team access.")
             return
         auth = request.headers.get("authorization", "")
         bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
@@ -1693,6 +1731,7 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         candidate = cs_key or bearer
         if not any(hmac.compare_digest(candidate, valid) for valid in cfg.proxy_api_keys):
             raise HTTPException(status_code=401, detail="Invalid or missing CacheSurgeon proxy key.")
+        request.state.proxy_principal = runtime.sentinel_verifier.principal_scope(candidate)
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -1849,12 +1888,12 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         return {"pins": runtime.ledger.list_tool_pins()}
 
     @app.post("/api/sentinel/pins/{tool_name}/approve")
-    async def sentinel_approve_pin(tool_name: str, request: Request) -> dict[str, Any]:
+    async def sentinel_approve_pin(tool_name: str, request: Request, session_id: str = "") -> dict[str, Any]:
         _require_admin(request)
-        ok = runtime.ledger.set_tool_pin_status(tool_name, "approved")
+        ok = runtime.ledger.set_tool_pin_status(tool_name, "approved", session_id)
         if not ok:
             raise HTTPException(status_code=404, detail=f"Tool pin '{tool_name}' not found.")
-        pin = runtime.ledger.get_tool_pin(tool_name)
+        pin = runtime.ledger.get_tool_pin(tool_name, session_id)
         runtime.broadcast({"type": "update", "snapshot": runtime.snapshot()})
         return {"tool_name": tool_name, "status": "approved", "pin": pin}
 

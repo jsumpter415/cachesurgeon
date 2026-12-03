@@ -20,10 +20,10 @@ def test_proxy_end_to_end_healing_redaction_failover_and_receipt(tmp_path: Path)
         seen_upstream_requests.append((str(request.url), body))
 
         # Trigger 429 on explicit rate-limit test model to verify seamless local failover
-        if "api.openai.com" in str(request.url) and body.get("model") == "gpt-4.1-rate-limited":
+        if request.url.port == 19001 and body.get("model") == "gpt-4.1-rate-limited":
             return httpx.Response(429, json={"error": {"message": "Rate limit exceeded"}})
 
-        if "11434" in str(request.url):
+        if request.url.port == 19003:
             return httpx.Response(
                 200,
                 json={
@@ -54,6 +54,8 @@ def test_proxy_end_to_end_healing_redaction_failover_and_receipt(tmp_path: Path)
 
     settings = CacheSurgeonSettings(
         data_dir=tmp_path / "data",
+        openai_upstream="http://127.0.0.1:19001/v1",
+        ollama_upstream="http://127.0.0.1:19003/v1",
         policy=GuardrailPolicy(
             prefix_surgeon_enabled=True,
             secret_vault_mode="reversible",
@@ -93,7 +95,7 @@ def test_proxy_end_to_end_healing_redaction_failover_and_receipt(tmp_path: Path)
 
         # Upstream NEVER saw raw AWS key; caller got transparently re-hydrated response
         upstream_url, upstream_body = seen_upstream_requests[0]
-        assert "api.openai.com" in upstream_url
+        assert upstream_url == "http://127.0.0.1:19001/v1/chat/completions"
         assert aws_key not in json.dumps(upstream_body)
         assert aws_key in resp.json()["choices"][0]["message"]["content"]
 

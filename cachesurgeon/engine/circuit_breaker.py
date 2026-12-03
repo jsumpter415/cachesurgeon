@@ -142,11 +142,16 @@ class CircuitBreaker:
         action: str = "pivot",
         repeat_threshold: int = 3,
         max_session_usd: float = 5.0,
+        persisted_spend: float = 0.0,
     ) -> tuple[dict[str, Any], BreakerVerdict]:
         with self._lock:
             spend = self._session_spend.get(session_id, 0.0)
+            if persisted_spend > spend:
+                spend = persisted_spend
+                self._session_spend[session_id] = spend
             if session_id in self._session_spend:
                 self._session_spend.move_to_end(session_id)
+                self._evict_lru(self._session_spend)
             if not enabled:
                 return payload, BreakerVerdict(session_spend_usd=spend)
 

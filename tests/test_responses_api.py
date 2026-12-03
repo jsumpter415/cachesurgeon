@@ -780,13 +780,22 @@ def test_sdk_reconstructs_interleaved_filtered_stream(tmp_path: Path, allowed: s
         sdk = OpenAI(http_client=client, api_key="test", base_url="http://testserver/v1")
         with sdk.responses.stream(model="gpt-5.4", input="check") as stream:
             added_calls = []
+            argument_deltas = []
             for event in stream:
                 if event.type == "response.output_item.added" and event.item.type in ("function_call", "custom_tool_call"):
                     added_calls.append(event.item.name)
+                if event.type in ("response.function_call_arguments.delta", "response.custom_tool_call_input.delta"):
+                    argument_deltas.append((event.item_id, event.delta))
             final = stream.get_final_response()
     expected = ["read_file" if allowed == "function_call" else "apply_patch"]
     assert added_calls == expected
-    assert [item.name for item in final.output if item.type in ("function_call", "custom_tool_call")] == expected
+    final_calls = [item for item in final.output if item.type in ("function_call", "custom_tool_call")]
+    assert [item.name for item in final_calls] == expected
+    final_call = final_calls[0]
+    expected_input = '{"path": "README.md"}' if allowed == "function_call" else "*** Begin Patch\n*** End Patch"
+    assert {item_id for item_id, _ in argument_deltas} == {final_call.id}
+    assert "".join(delta for _, delta in argument_deltas) == expected_input
+    assert (final_call.arguments if allowed == "function_call" else final_call.input) == expected_input
     assert "Inspecting workspace..." in final.output_text
     assert "TOOL FIREWALL BLOCKED" in final.output_text
 
@@ -951,7 +960,7 @@ def test_responses_sentinel_breaker_cascade_and_ollama_credential_boundaries(tmp
 
     settings = CacheSurgeonSettings(
         data_dir=tmp_path / "e2e-resp",
-        openai_upstream="https://api.openai.com/v1",
+        openai_upstream="http://127.0.0.1:19001/v1",
         ollama_upstream="http://127.0.0.1:11434/v1",
         policy=GuardrailPolicy(cascade_mode="local_fallback", local_fallback_model="gemma4:e4b"),
     )
@@ -973,19 +982,25 @@ def test_responses_sentinel_breaker_cascade_and_ollama_credential_boundaries(tmp
         assert "reasoning_effort" not in ol_body
         assert ol_body["reasoning"]["effort"] == "none"
 
-        # 5b. Cloud-to-local stateless 429 fallback (streaming) -> strips cloud creds on fallback
-        seen_ollama.clear()
-        r_fb = client.post(
-            "/v1/responses",
-            headers=cloud_hdrs,
-            json={"model": "gpt-rate-limit", "stream": True, "input": "hello"},
-        )
-        assert r_fb.status_code == 200
-        assert r_fb.headers.get("X-CacheSurgeon-Failover") == "429_to_local"
-        assert len(seen_ollama) == 1
-        assert "authorization" not in seen_ollama[0][1]
-        assert "x-api-key" not in seen_ollama[0][1]
-        assert "stream_options" not in seen_ollama[0][2]
+        # Stateless 429 fallback builds a fresh outbound request for each transport.
+        for streaming in (False, True):
+            seen_openai.clear()
+            seen_ollama.clear()
+            r_fb = client.post(
+                "/v1/responses",
+                headers=cloud_hdrs,
+                json={"model": "gpt-rate-limit", "stream": streaming, "input": "hello"},
+            )
+            assert r_fb.status_code == 200
+            assert len(seen_openai) == len(seen_ollama) == 1
+            _, cloud_headers, _ = seen_openai[0]
+            _, local_headers, local_body = seen_ollama[0]
+            for header, value in cloud_hdrs.items():
+                assert cloud_headers[header.lower()] == value
+                assert header.lower() not in local_headers
+                assert value not in local_headers.values()
+            assert "stream_options" not in local_body
+            assert r_fb.headers["X-CacheSurgeon-Failover"] == "429_to_local"
 
         # 5c. Stateful previous_response_id 429 must NOT fallback to Ollama; preserves 429 + headers
         seen_ollama.clear()
@@ -1012,7 +1027,7 @@ def test_responses_sentinel_breaker_cascade_and_ollama_credential_boundaries(tmp
         )
         assert r_oa.status_code == 200
         assert app.state.runtime.breaker.get_spend("resp-cost") == pytest.approx(0.40, abs=1e-6)
-        pin = app.state.runtime.ledger.get_tool_pin("read_file")
+        pin = app.state.runtime.ledger.get_tool_pin("read_file", "resp-cost")
         assert pin is not None and pin["seen_declarations"] == 1 and pin["seen_calls"] == 1
 
 
@@ -1042,7 +1057,7 @@ def test_anthropic_count_tokens_parity_and_zero_side_effects(tmp_path: Path) -> 
 
     settings = CacheSurgeonSettings(
         data_dir=tmp_path / "ct-data",
-        anthropic_upstream="https://api.anthropic.com",
+        anthropic_upstream="http://127.0.0.1:19002",
         policy=GuardrailPolicy(
             prefix_surgeon_enabled=True,
             relocate_timestamps=True,
@@ -1098,8 +1113,8 @@ def test_anthropic_count_tokens_parity_and_zero_side_effects(tmp_path: Path) -> 
     assert len(captured) == 2
     ct_url, ct_hdrs, ct_body = captured[0]
     msg_url, msg_hdrs, msg_body = captured[1]
-    assert ct_url == "https://api.anthropic.com/v1/messages/count_tokens?beta=true"
-    assert msg_url == "https://api.anthropic.com/v1/messages?beta=true"
+    assert ct_url == "http://127.0.0.1:19002/v1/messages/count_tokens?beta=true"
+    assert msg_url == "http://127.0.0.1:19002/v1/messages?beta=true"
     assert ct_hdrs.get("anthropic-workspace-id") == "ws_12345"
     assert msg_hdrs.get("anthropic-workspace-id") == "ws_12345"
     for field in ("model", "system", "messages", "tools"):

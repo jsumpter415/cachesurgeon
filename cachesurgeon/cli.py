@@ -22,6 +22,8 @@ from cachesurgeon.config import CacheSurgeonSettings, detect_legacy_data_dir
 from cachesurgeon.licensing import generate_keypair, issue_license_key, verify_license_key
 from cachesurgeon.proxy.server import CacheSurgeonRuntime, create_app
 from cachesurgeon.receipts import render_executive_receipt_html
+from cachesurgeon.sentinel.verifier import SentinelVerifier
+from cachesurgeon.storage import TelemetryLedger
 
 console = Console()
 err_console = Console(stderr=True, soft_wrap=True)
@@ -142,6 +144,14 @@ def build_parser() -> argparse.ArgumentParser:
     ver_p.add_argument("--key", required=True)
     ver_p.add_argument("--public-key", default="")
 
+    spend_p = sub.add_parser("spend", help="Reconcile legacy gateway spend locally.")
+    spend_sub = spend_p.add_subparsers(dest="spend_cmd", required=True)
+    spend_sub.add_parser("pending", help="List unresolved charged request IDs as JSON.")
+    assign_p = spend_sub.add_parser("assign", help="Assign verified request IDs to a configured proxy key.")
+    assign_p.add_argument("--session", required=True, help="Legacy session label from spend pending.")
+    assign_p.add_argument("--owner-key-env", required=True, help="Environment variable holding the owner's proxy key.")
+    assign_p.add_argument("--request-id", type=int, required=True, nargs="+", help="One or more charged request IDs.")
+
     sent_p = sub.add_parser("sentinel", help="CacheSurgeon Sentinel forensics audit and deterministic verifier.")
     sent_sub = sent_p.add_subparsers(dest="sentinel_cmd")
 
@@ -164,6 +174,32 @@ def main(argv: list[str] | None = None) -> int:
     explicit_override = bool(effective_data_dir or os.environ.get("CACHESURGEON_DATA_DIR", "").strip())
     settings_kwargs = {"data_dir": effective_data_dir.resolve()} if effective_data_dir else {}
     settings = CacheSurgeonSettings(**settings_kwargs)
+
+    if args.command == "spend":
+        if not settings.db_path.is_file():
+            err_console.print("Select an existing data directory with --data-dir.")
+            return 1
+        try:
+            ledger = TelemetryLedger(settings.db_path)
+            if args.spend_cmd == "pending":
+                print(json.dumps(ledger.pending_spend(), indent=2))
+                return 0
+            key = os.environ.get(args.owner_key_env, "").strip()
+            if not key or key not in settings.proxy_api_keys:
+                err_console.print("The owner variable must contain a configured gateway proxy key.")
+                return 1
+            if not (settings.data_dir / "sentinel_node.key").is_file():
+                err_console.print("The existing Sentinel node key is required to attribute spend.")
+                return 1
+            verifier = SentinelVerifier(data_dir=settings.data_dir)
+            label = "default" if args.session.lower() == "default" else args.session
+            budget = f"{verifier.principal_scope(key)}:{label}"
+            ledger.assign_legacy_spend(label, budget, args.request_id)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            err_console.print(str(exc), markup=False)
+            return 1
+        console.print("Spend attribution confirmed.")
+        return 0
 
     if args.command == "sentinel":
         try:
