@@ -99,6 +99,19 @@ See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.3
 docker compose up -d
 ```
 
+### Benchmark the cost of a completed task
+
+With `ANTHROPIC_API_KEY` set, run a paired Anthropic Messages benchmark on your machine.
+
+```bash
+cachesurgeon bench
+cachesurgeon bench --workload stable --pairs 4 --max-cost-increase-pct 5 --json
+```
+
+Each command makes eight billable requests by default. Both routes answer the same four synthetic inventory questions using native five-minute prompt caching on the same model. One route calls Anthropic directly. The other streams through a temporary local CacheSurgeon gateway with routing and fallback disabled. The default workload changes a timestamp near the start of the catalog each turn. Use `--workload stable` to measure overhead when the prefix already caches well.
+
+The copy-ready report includes cold start, estimated USD per correct answer, median time to first visible text, and provider-reported cache reads and writes. Each route gets its own cache namespace. A wrong answer, missing usage, or interrupted stream makes the run incomplete (exit 1). The optional CI threshold compares the two routes within that run and returns exit 2 if the gateway exceeds the allowed percentage. JSON includes each paired measurement. Costs use the bundled model prices. Account discounts and invoice adjustments can differ.
+
 ### Export Expense-Ready Executive ROI Receipt
 
 ```bash
