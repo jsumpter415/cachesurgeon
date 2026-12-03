@@ -354,6 +354,43 @@
               </div>
             </div>
 
+            <!-- BlackBox Time Machine & Zero-Human Autopilot -->
+            <div class="panel" id="blackbox-panel">
+              <div class="panel-head">
+                <div>
+                  <h3 class="panel-title">BlackBox Time Machine &amp; Autopilot</h3>
+                  <p class="panel-sub">Deterministic counterfactual policy replay, zero-FP Autopilot hardening, and Ed25519 Autopsy Capsules.</p>
+                </div>
+                <span class="status-tag" id="bb-status-tag">READY</span>
+              </div>
+              <div class="verifier-grid">
+                <div class="verifier-stat">
+                  <span class="meter-label">TURNS REPLAYED</span>
+                  <strong class="mono-num" id="bb-turns">—</strong>
+                </div>
+                <div class="verifier-stat">
+                  <span class="meter-label">BENIGN INTERRUPTED</span>
+                  <strong class="mono-num" id="bb-benign-fp">—</strong>
+                </div>
+                <div class="verifier-stat">
+                  <span class="meter-label">THREATS BLOCKED</span>
+                  <strong class="mono-num" id="bb-threats">—</strong>
+                </div>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.75rem;">
+                <button type="button" id="bb-simulate-btn" class="btn btn-primary btn-table">Time Machine Replay</button>
+                <button type="button" id="bb-autopilot-btn" class="btn btn-ghost btn-table">Run Autopilot</button>
+                <button type="button" id="bb-rollback-btn" class="btn btn-ghost btn-table">Rollback Policy</button>
+                <button type="button" id="bb-verify-chain-btn" class="btn btn-ghost btn-table">Verify Merkle Chain</button>
+              </div>
+              <div class="receipt-box" style="margin-top:0.75rem;">
+                <div class="receipt-box-head">
+                  <span class="xray-label">BLACKBOX TELEMETRY &amp; RECEIPT</span>
+                </div>
+                <pre class="xray-code receipt-code" id="bb-output">Run Time Machine Replay or Autopilot to simulate policy blast radius at $0 LLM cost.</pre>
+              </div>
+            </div>
+
             <!-- Recent Sentinel Findings Feed -->
             <div class="panel">
               <div class="panel-head">
@@ -383,11 +420,11 @@
       <p class="dialog-copy">Point any OpenAI Chat Completions, Anthropic Messages, or local Ollama (via OpenAI client) integration at CacheSurgeon—zero code changes.</p>
       <div class="snippet-stack">
         <div class="snippet-block">
-          <span class="snippet-label">OpenAI Chat Completions (POST /v1/chat/completions)</span>
+          <span class="snippet-label">OpenAI Chat Completions and Responses (/v1/chat/completions, /v1/responses)</span>
           <pre class="xray-code">export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"</pre>
         </div>
         <div class="snippet-block">
-          <span class="snippet-label">Anthropic Messages (POST /v1/messages)</span>
+          <span class="snippet-label">Anthropic Messages and token counts (/v1/messages, /v1/messages/count_tokens)</span>
           <pre class="xray-code">export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"</pre>
         </div>
         <div class="snippet-block">

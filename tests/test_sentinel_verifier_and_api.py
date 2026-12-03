@@ -300,3 +300,115 @@ def test_cli_sentinel_audit_and_verify_json(tmp_path: Path, capsys: Any) -> None
     assert "pins" in audit_json
     assert "forensics" in audit_json
     assert audit_json["status"]["latest_verification"] is not None
+
+
+def test_shared_prefix_keeps_sessions_and_signed_inspections_separate(tmp_path: Path) -> None:
+    app = create_app(CacheSurgeonSettings(
+        data_dir=tmp_path, admin_token="dummy-admin",
+        policy=GuardrailPolicy(loop_repeat_threshold=2),
+    ))
+    forwarded = []
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        forwarded.append(body)
+        return httpx.Response(200, json={
+            "choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_lookup", "type": "function", "function": {"name": "lookup", "arguments": "{}"},
+            }]}}],
+            "usage": {"prompt_tokens": 1000, "completion_tokens": 1},
+        })
+
+    runtime = app.state.runtime
+    admin = {"x-cachesurgeon-admin-token": "dummy-admin"}
+    tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    private = {"alpha": "AKIA" + "A" * 16, "beta": "AKIA" + "B" * 16}
+    with TestClient(app) as client:
+        runtime._client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+
+        def turn(session: str) -> dict:
+            response = client.post("/v1/chat/completions", headers={"x-session-id": session}, json={
+                "model": "gpt-4.1-mini", "tools": tools, "messages": [
+                    {"role": "system", "content": "Shared stable prefix"},
+                    {"role": "user", "content": private[session]},
+                    {"role": "tool", "content": "Error: lookup failed"},
+                ],
+            })
+            assert response.status_code == 200
+            if not forwarded[-1]["tools"]:
+                assert not response.json()["choices"][0]["message"].get("tool_calls")
+            token = response.headers["x-cachesurgeon-sentinel-receipt"]
+            ok, receipt = verify_sentinel_receipt(token, runtime.sentinel_verifier.public_key_b64)
+            assert ok and receipt["session_id"] == session
+            assert receipt["target_kind"] == "request_inspection"
+            row = runtime.ledger.recent_requests(1)[0]
+            assert row["sentinel_receipt"] == token and row["session_id"] == session
+            assert row["healed_prefix_hash"] == receipt["prefix_hash"]
+            return {**receipt, "breaker": row["breaker_action"]}
+
+        a = turn("alpha")
+        approve = "/api/sentinel/pins/lookup/approve"
+        assert client.post(approve, params={"session_id": "alpha"}, headers=admin).status_code == 200
+        b = turn("beta")
+        assert a["prefix_hash"] == b["prefix_hash"] and a["request_id"] != b["request_id"]
+        assert a["breaker"] == b["breaker"] == "allow"
+        assert runtime.ledger.get_tool_pin("lookup", "alpha")["status"] == "approved"
+        assert runtime.ledger.get_tool_pin("lookup", "beta")["status"] == "pinned"
+        assert client.post(approve, params={"session_id": "alpha"}, headers={"x-session-id": "beta"}).status_code == 401
+        for session, value in private.items():
+            assert set(runtime.vault.get_session_secrets(session).values()) == {value}
+        assert turn("alpha")["breaker"] == "pivot"
+        costs = runtime.ledger.session_spend_totals()
+        assert costs["alpha"] == 2 * costs["beta"] > 0
+        assert runtime.breaker.get_spend("beta") == costs["beta"]
+        assert sum(row["prompt_tokens"] for row in runtime.ledger.recent_requests() if row["session_id"] == "beta") == 1000
+        assert client.post("/api/sentinel/pins/lookup/quarantine", headers=admin).status_code == 200
+        for session in private:
+            turn(session)
+            assert forwarded[-1]["tools"] == []
+        assert runtime.ledger.get_tool_pin("lookup", "alpha")["status"] == "approved"
+
+
+def test_pre_session_pin_migration_preserves_node_deny_after_restart(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "legacy.db"
+    with sqlite3.connect(path) as db:
+        db.execute("""CREATE TABLE tool_pins (
+            tool_name TEXT PRIMARY KEY, canonical_hash TEXT, description_snapshot TEXT,
+            schema_snapshot TEXT, status TEXT, first_seen_at TEXT, last_seen_at TEXT,
+            mutation_count INTEGER, last_diff_summary TEXT, seen_calls INTEGER,
+            seen_declarations INTEGER, avg_schema_tokens INTEGER)""")
+        db.execute("INSERT INTO tool_pins VALUES ('lookup','abc','old','{}','quarantined','a','b',2,'diff',4,5,8)")
+    for _ in range(2):
+        ledger = TelemetryLedger(path)
+        assert ledger.get_tool_pin("lookup")["status"] == "quarantined"
+        assert ledger.get_tool_pin("lookup")["seen_declarations"] == 5
+        assert ledger.get_tool_pin("lookup", "new-session") is None
+
+
+def test_concurrent_gateway_principals_with_identical_session_labels(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    keys = ["dummy-principal-one", "dummy-principal-two"]
+    cfg = CacheSurgeonSettings(data_dir=tmp_path, proxy_api_keys=keys, admin_token="dummy-test-admin")
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        app.state.runtime._client = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"output": [], "usage": {"input_tokens": 10, "output_tokens": 1}})
+        ))
+
+        def send(key: str):
+            response = client.post("/v1/responses", headers={"x-cachesurgeon-key": key, "x-session-id": "shared"},
+                                   json={"model": "gpt-4.1-mini", "instructions": "Identical instructions", "input": "hello"})
+            assert response.status_code == 200
+            ok, receipt = verify_sentinel_receipt(response.headers["x-cachesurgeon-sentinel-receipt"],
+                                                  app.state.runtime.sentinel_verifier.public_key_b64)
+            assert ok
+            return receipt
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            first, second = workers.map(send, keys)
+        assert first["prefix_hash"] == second["prefix_hash"]
+        assert first["session_id"] != second["session_id"]
+        assert {first["session_id"], second["session_id"]} == set(app.state.runtime.ledger.session_spend_totals())

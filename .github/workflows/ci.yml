@@ -103,3 +103,104 @@ jobs:
           docker run --rm --network none --entrypoint python3 -w /github/workspace -v "${GITHUB_WORKSPACE}:/github/workspace:ro" -e INPUT_PACKAGES_DIR=dist "$PUBLISHER_IMAGE" -c 'import hashlib, json, os, pathlib; cwd = pathlib.Path.cwd(); assert cwd == pathlib.Path("/github/workspace"), cwd; pkg_dir = (cwd / os.environ["INPUT_PACKAGES_DIR"]).resolve(); assert pkg_dir == pathlib.Path("/github/workspace/dist"), pkg_dir; out = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(pkg_dir.iterdir()) if p.is_file()}; print(json.dumps(out, indent=2))' > /tmp/container-digests.json
           cat /tmp/container-digests.json
           python -c 'import json, pathlib; h = json.loads(pathlib.Path("/tmp/host-digests.json").read_text()); c = json.loads(pathlib.Path("/tmp/container-digests.json").read_text()); assert len(h) == 2 and h == c, f"Digest mismatch: host={h} container={c}"; print("CONTAINER_DIGEST_PARITY_OK")'
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start Docker Compose gateway
+        run: |
+          EXPECTED_VERSION="$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")"
+          echo "EXPECTED_VERSION=$EXPECTED_VERSION" >> "$GITHUB_ENV"
+          docker build -t cachesurgeon-ci:smoke .
+          docker compose up -d --build
+      - name: Verify /api/health, non-root user, and /data persistence across restart
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import time
+          import urllib.request
+
+          expected_ver = os.environ["EXPECTED_VERSION"]
+          base_url = "http://127.0.0.1:8787"
+
+          def wait_health() -> dict:
+              deadline = time.monotonic() + 35.0
+              last_err = None
+              while time.monotonic() < deadline:
+                  try:
+                      with urllib.request.urlopen(f"{base_url}/api/health", timeout=2.0) as resp:
+                          if resp.status == 200:
+                              data = json.loads(resp.read().decode("utf-8"))
+                              assert data.get("status") == "ok", data
+                              assert data.get("version") == expected_ver, data
+                              return data
+                  except Exception as exc:
+                      last_err = exc
+                  time.sleep(0.5)
+              raise RuntimeError(f"Docker gateway did not become healthy: {last_err}")
+
+          def post_json(path: str) -> dict:
+              req = urllib.request.Request(f"{base_url}{path}", method="POST", data=b"{}", headers={"Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=10.0) as resp:
+                  assert resp.status == 200, resp.status
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def get_json(path: str) -> dict:
+              with urllib.request.urlopen(f"{base_url}{path}", timeout=5.0) as resp:
+                  assert resp.status == 200, resp.status
+                  return json.loads(resp.read().decode("utf-8"))
+
+          health = wait_health()
+          print("Initial health:", health)
+
+          # Verify non-root container startup (UID 10001 / cachesurgeon) and container HEALTHCHECK command
+          uid = subprocess.check_output(["docker", "compose", "exec", "-T", "cachesurgeon", "id", "-u"], text=True).strip()
+          uname = subprocess.check_output(["docker", "compose", "exec", "-T", "cachesurgeon", "id", "-un"], text=True).strip()
+          assert uid == "10001", f"Expected non-root UID 10001, got {uid!r}"
+          assert uname == "cachesurgeon", f"Expected user cachesurgeon, got {uname!r}"
+          subprocess.check_call(
+              ["docker", "compose", "exec", "-T", "cachesurgeon", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=3)"]
+          )
+
+          # Populate /data state before container recreation
+          sim = post_json("/api/demo/simulate")
+          ver = post_json("/api/sentinel/verify")
+          assert ver.get("passed") is True
+          pre_status = get_json("/api/sentinel/status")
+          expected_pub = pre_status["node_public_key"]
+          expected_reqs = sim["summary"]["total_requests"]
+          assert expected_pub and expected_reqs >= 5
+
+          subprocess.check_call(["docker", "compose", "exec", "-T", "cachesurgeon", "test", "-f", "/data/cachesurgeon.db"])
+          subprocess.check_call(["docker", "compose", "exec", "-T", "cachesurgeon", "test", "-f", "/data/sentinel_node.key"])
+
+          # Recreate container without deleting named /data volume
+          subprocess.check_call(["docker", "compose", "down"])
+          subprocess.check_call(["docker", "compose", "up", "-d"])
+          wait_health()
+
+          post_metrics = get_json("/api/metrics")
+          post_status = get_json("/api/sentinel/status")
+          assert post_status["node_public_key"] == expected_pub, (
+              f"Sentinel key rotated across restart: {post_status['node_public_key']} != {expected_pub}"
+          )
+          assert post_metrics["summary"]["total_requests"] == expected_reqs, (
+              f"Ledger count lost across restart: {post_metrics['summary']['total_requests']} != {expected_reqs}"
+          )
+          print(f"DOCKER_SMOKE_OK version={expected_ver} uid={uid} persisted_requests={expected_reqs}")
+          PY
+      - name: Print container logs on failure
+        if: failure()
+        run: |
+          docker compose ps || true
+          docker compose logs --no-color || true
+      - name: Tear down Docker Compose resources
+        if: always()
+        run: |
+          docker compose down -v --remove-orphans || true
+          docker image rm cachesurgeon-ci:smoke || true

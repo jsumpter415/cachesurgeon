@@ -1,5 +1,21 @@
 """CacheSurgeon Sentinel: runtime MCP security, secret provenance, schema-tax forensics, and deterministic verification."""
 
+from cachesurgeon.sentinel.blackbox import (
+    BlackBoxAutopilot,
+    BlastRadiusDiff,
+    FlightRecorder,
+    PolicyTimeMachine,
+    export_autopsy_capsule,
+    verify_autopsy_capsule,
+    verify_signed_blackbox_token,
+)
+from cachesurgeon.sentinel.governance import (
+    build_governance_attestation,
+    compute_policy_hash,
+    is_upstream_safeguard_refusal,
+    verify_governance_attestation,
+)
+from cachesurgeon.sentinel.scanner import AgentExposureScanner, ScanFinding, ScanReport
 from cachesurgeon.sentinel.models import (
     ForensicFixCard,
     ProvenanceAlert,

@@ -45,14 +45,34 @@ def _sha256_short(obj: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()[:16]
 
 
-def _extract_prefix_slice(payload: dict[str, Any], provider: str) -> dict[str, Any]:
-    """Extracts the static cacheable prefix (tools + system + early messages)."""
+def _is_responses_payload(
+    payload: dict[str, Any], provider: str, api_style: str | None = None
+) -> bool:
+    if api_style == "responses":
+        return True
+    if api_style in ("chat_completions", "messages") or provider == "anthropic":
+        return False
+    return "messages" not in payload and ("input" in payload or "instructions" in payload)
+
+
+def _extract_prefix_slice(
+    payload: dict[str, Any], provider: str, api_style: str | None = None
+) -> dict[str, Any]:
+    """Extracts the static cacheable prefix (tools + system/instructions + early system messages)."""
     prefix: dict[str, Any] = {}
     if "tools" in payload:
         prefix["tools"] = payload["tools"]
     if provider == "anthropic":
         if "system" in payload:
             prefix["system"] = payload["system"]
+    elif _is_responses_payload(payload, provider, api_style=api_style):
+        if "instructions" in payload:
+            prefix["instructions"] = payload["instructions"]
+        inp = payload.get("input")
+        if isinstance(inp, list):
+            prefix["system_messages"] = [
+                m for m in inp if isinstance(m, dict) and m.get("role") in ("system", "developer")
+            ]
     else:
         msgs = payload.get("messages")
         if isinstance(msgs, list):
@@ -153,13 +173,17 @@ def _classify_anthropic_requested_ttl(controls: list[Any]) -> tuple[str, bool]:
     return ttl, True
 
 
-def extract_cache_isolation_hash(payload: dict[str, Any], provider: str) -> tuple[str, str, bool]:
+def extract_cache_isolation_hash(
+    payload: dict[str, Any], provider: str, api_style: str | None = None
+) -> tuple[str, str, bool]:
     """Returns (canonical_prefix_hash, requested_ttl, projection_supported).
 
-    Covers tools, system, and the exact Anthropic message/part prefix up to the last
-    cache_control breakpoint. Produces a one-way SHA-256 digest without retaining raw prompts.
+    Covers tools, system/instructions, prompt_cache_key, and the exact Anthropic message/part prefix
+    up to the last cache_control breakpoint. Produces a one-way SHA-256 digest without retaining raw prompts.
     """
-    scope: dict[str, Any] = _extract_prefix_slice(payload, provider)
+    scope: dict[str, Any] = _extract_prefix_slice(payload, provider, api_style=api_style)
+    if isinstance(payload.get("prompt_cache_key"), str) and payload["prompt_cache_key"].strip():
+        scope["prompt_cache_key"] = payload["prompt_cache_key"].strip()
     if provider == "anthropic":
         controls, unsupported, last_msg_bp = _collect_anthropic_cache_controls(payload)
         requested_ttl, ttl_clean = _classify_anthropic_requested_ttl(controls)
@@ -204,7 +228,9 @@ def _strip_volatile(text: str) -> tuple[str, list[str]]:
     return cleaned, relocated
 
 
-def _append_relocated_to_last_user(messages: list[Any], relocated: list[str]) -> bool:
+def _append_relocated_to_last_user(
+    messages: list[Any], relocated: list[str], *, content_part_type: str = "text"
+) -> bool:
     if not relocated or not messages:
         return False
     note = "\n[CacheSurgeon relocated dynamic metadata: " + "; ".join(relocated[:6]) + "]"
@@ -216,8 +242,24 @@ def _append_relocated_to_last_user(messages: list[Any], relocated: list[str]) ->
                 msg["content"] = content + note
                 return True
             if isinstance(content, list):
-                content.append({"type": "text", "text": note.strip()})
+                content.append({"type": content_part_type, "text": note.strip()})
                 return True
+    return False
+
+
+def _relocate_responses_input_tail(out: dict[str, Any], relocated: list[str]) -> bool:
+    """Relocates dynamic metadata only at the tail of Responses `input` to avoid mid-prefix cache busts."""
+    if not relocated or "input" not in out:
+        return False
+    note = "\n[CacheSurgeon relocated dynamic metadata: " + "; ".join(relocated[:6]) + "]"
+    inp = out.get("input")
+    if isinstance(inp, str):
+        out["input"] = inp + note
+        return True
+    if isinstance(inp, list) and inp:
+        tail = inp[-1]
+        if isinstance(tail, dict) and tail.get("role") == "user":
+            return _append_relocated_to_last_user([tail], relocated, content_part_type="input_text")
     return False
 
 
@@ -290,14 +332,18 @@ class PrefixSurgeon:
         enabled: bool = True,
         relocate_timestamps: bool = True,
         inject_anthropic_cache_control: bool = True,
+        api_style: str | None = None,
+        record_history: bool = True,
     ) -> tuple[dict[str, Any], PrefixHealReport]:
-        raw_prefix = _extract_prefix_slice(payload, provider)
+        is_responses = _is_responses_payload(payload, provider, api_style=api_style)
+        raw_prefix = _extract_prefix_slice(payload, provider, api_style=api_style)
         raw_hash = _sha256_short(raw_prefix)
         raw_json = json.dumps(raw_prefix, ensure_ascii=False)
 
         if not enabled:
             prev_raw, prev_healed = self._get_last_hashes(session_id)
-            self._set_last_hashes(session_id, raw_hash, raw_hash)
+            if record_history:
+                self._set_last_hashes(session_id, raw_hash, raw_hash)
             return payload, PrefixHealReport(
                 raw_prefix_hash=raw_hash,
                 healed_prefix_hash=raw_hash,
@@ -336,6 +382,40 @@ class PrefixSurgeon:
                             if rel:
                                 part["text"] = cleaned
                                 relocated_all.extend(rel)
+            elif is_responses:
+                instr = out.get("instructions")
+                if isinstance(instr, str):
+                    cleaned, rel = _strip_volatile(instr)
+                    if rel:
+                        out["instructions"] = cleaned
+                        relocated_all.extend(rel)
+                inp = out.get("input")
+                if isinstance(inp, list):
+                    last_idx = len(inp) - 1
+                    for idx, item in enumerate(inp):
+                        if not isinstance(item, dict):
+                            continue
+                        role = item.get("role")
+                        if role in ("system", "developer") or (role == "user" and idx < last_idx):
+                            content = item.get("content")
+                            if isinstance(content, str):
+                                cleaned, rel = _strip_volatile(content)
+                                if rel:
+                                    item["content"] = cleaned
+                                    if role in ("system", "developer"):
+                                        relocated_all.extend(rel)
+                                    elif "stabilized_history_metadata" not in fixes:
+                                        fixes.append("stabilized_history_metadata")
+                            elif isinstance(content, list):
+                                for part in content:
+                                    if isinstance(part, dict) and isinstance(part.get("text"), str):
+                                        cleaned, rel = _strip_volatile(part["text"])
+                                        if rel:
+                                            part["text"] = cleaned
+                                            if role in ("system", "developer"):
+                                                relocated_all.extend(rel)
+                                            elif "stabilized_history_metadata" not in fixes:
+                                                fixes.append("stabilized_history_metadata")
             else:
                 messages = out.get("messages")
                 if isinstance(messages, list):
@@ -368,10 +448,16 @@ class PrefixSurgeon:
                                                 fixes.append("stabilized_history_metadata")
 
             if relocated_all:
-                fixes.append("relocated_volatile_system_metadata")
-                msgs = out.get("messages")
-                if isinstance(msgs, list):
-                    _append_relocated_to_last_user(msgs, relocated_all)
+                if is_responses:
+                    if _relocate_responses_input_tail(out, relocated_all):
+                        fixes.append("relocated_volatile_system_metadata")
+                    else:
+                        fixes.append("stabilized_volatile_system_metadata")
+                else:
+                    fixes.append("relocated_volatile_system_metadata")
+                    msgs = out.get("messages")
+                    if isinstance(msgs, list):
+                        _append_relocated_to_last_user(msgs, relocated_all)
 
         # 3. Auto-inject Anthropic ephemeral cache_control breakpoints if missing (capped at 4 total)
         if provider == "anthropic" and inject_anthropic_cache_control:
@@ -408,12 +494,13 @@ class PrefixSurgeon:
             if injected:
                 fixes.append("injected_anthropic_cache_control")
 
-        healed_prefix = _extract_prefix_slice(out, provider)
+        healed_prefix = _extract_prefix_slice(out, provider, api_style=api_style)
         healed_hash = _sha256_short(healed_prefix)
         healed_json = json.dumps(healed_prefix, ensure_ascii=False)
 
         prev_raw, prev_healed = self._get_last_hashes(session_id)
-        self._set_last_hashes(session_id, raw_hash, healed_hash)
+        if record_history:
+            self._set_last_hashes(session_id, raw_hash, healed_hash)
 
         prev_raw_matched = bool(prev_raw and prev_raw == raw_hash)
         prev_healed_matched = bool(prev_healed and prev_healed == healed_hash)

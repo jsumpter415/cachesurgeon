@@ -155,19 +155,42 @@ class CascadeRouter:
 
         # Automatic structural complexity cascade for routine tasks
         if cascade_mode == "auto" and incoming_provider == "openai" and model != cheap_cascade_model:
-            messages = payload.get("messages") or []
             tools = payload.get("tools") or []
+            messages = payload.get("messages")
+            msg_count = 0
             last_user = ""
-            for msg in reversed(messages):
-                if isinstance(msg, dict) and msg.get("role") == "user":
-                    content = msg.get("content", "")
-                    last_user = content if isinstance(content, str) else str(content)
-                    break
+            if isinstance(messages, list):
+                msg_count = len(messages)
+                for msg in reversed(messages):
+                    if isinstance(msg, dict) and msg.get("role") == "user":
+                        content = msg.get("content", "")
+                        last_user = content if isinstance(content, str) else str(content)
+                        break
+            else:
+                inp = payload.get("input")
+                instr = payload.get("instructions")
+                instr_len = len(instr) if isinstance(instr, str) else 0
+                if isinstance(inp, str):
+                    msg_count = 1
+                    last_user = inp if instr_len < 500 else ""
+                elif isinstance(inp, list):
+                    msg_count = len(inp)
+                    if instr_len < 500:
+                        for item in reversed(inp):
+                            if isinstance(item, dict) and item.get("role") == "user":
+                                content = item.get("content", "")
+                                if isinstance(content, str):
+                                    last_user = content
+                                elif isinstance(content, list):
+                                    last_user = " ".join(
+                                        str(p.get("text", "")) for p in content if isinstance(p, dict)
+                                    )
+                                break
 
             is_short_routine = (
-                len(messages) <= 4
+                msg_count <= 4
                 and len(tools) == 0
-                and len(last_user) < 500
+                and 0 < len(last_user) < 500
                 and any(hint in last_user.lower() for hint in _ROUTINE_HINTS)
             )
             if is_short_routine:

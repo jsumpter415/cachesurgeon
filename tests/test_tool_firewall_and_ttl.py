@@ -525,34 +525,7 @@ def test_legacy_ledger_rows_not_upgraded_to_known_usage_observed(tmp_path: Path)
     db_path = tmp_path / "legacy.db"
     with sqlite3.connect(db_path) as conn:
         conn.execute(
-            """
-            CREATE TABLE requests (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT NOT NULL,
-                session_id TEXT NOT NULL,
-                provider TEXT NOT NULL,
-                original_model TEXT NOT NULL,
-                target_model TEXT NOT NULL,
-                route_reason TEXT NOT NULL,
-                prompt_tokens INTEGER NOT NULL DEFAULT 0,
-                cached_tokens INTEGER NOT NULL DEFAULT 0,
-                completion_tokens INTEGER NOT NULL DEFAULT 0,
-                raw_cost_usd REAL NOT NULL DEFAULT 0.0,
-                actual_cost_usd REAL NOT NULL DEFAULT 0.0,
-                saved_usd REAL NOT NULL DEFAULT 0.0,
-                ttft_ms INTEGER NOT NULL DEFAULT 0,
-                total_ms INTEGER NOT NULL DEFAULT 0,
-                raw_prefix_hash TEXT NOT NULL DEFAULT '',
-                healed_prefix_hash TEXT NOT NULL DEFAULT '',
-                fixes_json TEXT NOT NULL DEFAULT '[]',
-                cache_miss_prevented INTEGER NOT NULL DEFAULT 0,
-                secrets_redacted INTEGER NOT NULL DEFAULT 0,
-                breaker_action TEXT NOT NULL DEFAULT 'allow',
-                raw_preview TEXT NOT NULL DEFAULT '',
-                healed_preview TEXT NOT NULL DEFAULT '',
-                is_demo INTEGER NOT NULL DEFAULT 0
-            )
-            """
+            (Path(__file__).parent / "fixtures" / "legacy_requests.sql").read_text()
         )
         conn.execute(
             """

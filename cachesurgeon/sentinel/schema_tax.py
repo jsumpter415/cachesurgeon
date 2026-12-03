@@ -28,6 +28,7 @@ class SchemaTaxAdvisor:
         self,
         payload: dict[str, Any],
         provider: str = "openai",
+        session_id: str = "",
     ) -> dict[str, int]:
         """Counts approximate schema tokens per declared tool and records declarations."""
         if not isinstance(payload, dict):
@@ -60,10 +61,11 @@ class SchemaTaxAdvisor:
                     tool_name=name,
                     schema_tokens=est_tokens,
                     was_called=False,
+                    session_id=session_id,
                 )
         return observed
 
-    def observe_tool_calls(self, tool_names: Iterable[str]) -> None:
+    def observe_tool_calls(self, tool_names: Iterable[str], session_id: str = "") -> None:
         """Records actual model tool invocations to compute true schema usage rates."""
         for raw_name in tool_names:
             name = (raw_name or "").strip()
@@ -79,6 +81,7 @@ class SchemaTaxAdvisor:
                     tool_name=name,
                     schema_tokens=0,
                     was_called=True,
+                    session_id=session_id,
                 )
 
     def build_forensics_report(

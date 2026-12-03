@@ -405,6 +405,7 @@ function renderSentinelPins(payload) {
   els.sentinelPinsBody.innerHTML = pins
     .map((pin) => {
       const name = String(pin.tool_name || "");
+      const session = String(pin.session_id || "");
       const hash = String(pin.canonical_hash || "");
       const shortHash = hash ? `${hash.slice(0, 10)}…` : "pending";
       const tokens = Number(pin.avg_schema_tokens || 0);
@@ -413,8 +414,8 @@ function renderSentinelPins(payload) {
       const muts = Number(pin.mutation_count || 0);
       const diff = String(pin.last_diff_summary || "");
       const st = String(pin.status || "pinned").toLowerCase();
-      const approveDisabled = st === "approved" ? "disabled" : "";
-      const quarantineDisabled = st === "quarantined" ? "disabled" : "";
+      const approveDisabled = st === "approved" || (!session && st !== "quarantined") ? "disabled" : "";
+      const quarantineDisabled = !session && st === "quarantined" ? "disabled" : "";
 
       return `
         <tr>
@@ -424,6 +425,7 @@ function renderSentinelPins(payload) {
               <code class="hash-chip" title="${esc(hash)}">${esc(shortHash)}</code>
               ${muts > 0 ? `<span class="badge badge-breaker">${muts}x DRIFT</span>` : ""}
             </div>
+            <small>${session ? "Session " + esc(session) : "Node policy"}</small>
             ${diff ? `<p class="tool-diff-note">${esc(diff)}</p>` : ""}
           </td>
           <td>${pinStatusBadge(pin)}</td>
@@ -435,8 +437,8 @@ function renderSentinelPins(payload) {
           </td>
           <td>
             <div class="action-cell">
-              <button type="button" class="btn btn-emerald btn-table" data-pin-action="approve" data-tool-name="${esc(name)}" ${approveDisabled}>Approve</button>
-              <button type="button" class="btn btn-coral btn-table" data-pin-action="quarantine" data-tool-name="${esc(name)}" ${quarantineDisabled}>Quarantine</button>
+              <button type="button" class="btn btn-emerald btn-table" data-pin-action="approve" data-session="${esc(session)}" data-tool-name="${esc(name)}" ${approveDisabled}>${session ? "Approve for session" : "Clear node quarantine"}</button>
+              <button type="button" class="btn btn-coral btn-table" data-pin-action="quarantine" data-tool-name="${esc(name)}" ${quarantineDisabled}>Quarantine node-wide</button>
             </div>
           </td>
         </tr>`;
@@ -778,8 +780,9 @@ function bindEvents() {
       btn.disabled = true;
       btn.textContent = action === "approve" ? "Approving..." : "Quarantining...";
       try {
+        const scope = btn.dataset.session ? "?session_id=" + encodeURIComponent(btn.dataset.session) : "";
         const res = await fetch(
-          `/api/sentinel/pins/${encodeURIComponent(toolName)}/${encodeURIComponent(action)}`,
+          `/api/sentinel/pins/${encodeURIComponent(toolName)}/${encodeURIComponent(action)}${scope}`,
           { method: "POST", headers: authHeaders() }
         );
         if (!res.ok) {
@@ -797,6 +800,105 @@ function bindEvents() {
         showSentinelBanner(`Network error updating tool "${toolName}".`, "error");
         btn.disabled = false;
         btn.textContent = origText;
+      }
+    });
+  }
+
+  // --- BlackBox Time Machine, Autopilot, Rollback & Merkle Chain Controls ---
+  const bbStatusTag = document.getElementById("bb-status-tag");
+  const bbTurns = document.getElementById("bb-turns");
+  const bbBenignFp = document.getElementById("bb-benign-fp");
+  const bbThreats = document.getElementById("bb-threats");
+  const bbOutput = document.getElementById("bb-output");
+  const bbSimBtn = document.getElementById("bb-simulate-btn");
+  const bbAutoBtn = document.getElementById("bb-autopilot-btn");
+  const bbRollbackBtn = document.getElementById("bb-rollback-btn");
+  const bbVerifyBtn = document.getElementById("bb-verify-chain-btn");
+
+  function renderBlackBoxDiff(diff, label, payloadObj) {
+    if (diff) {
+      if (bbTurns) bbTurns.textContent = String(diff.total_turns_replayed ?? 0);
+      if (bbBenignFp) bbBenignFp.textContent = String(diff.benign_turns_interrupted ?? 0);
+      if (bbThreats) bbThreats.textContent = String(diff.threats_would_block ?? 0);
+    }
+    if (bbStatusTag && label) bbStatusTag.textContent = label;
+    if (bbOutput) bbOutput.textContent = JSON.stringify(payloadObj, null, 2);
+  }
+
+  if (bbSimBtn) {
+    bbSimBtn.addEventListener("click", async () => {
+      bbSimBtn.disabled = true;
+      try {
+        const res = await fetch("/api/blackbox/simulate", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({
+            rug_pull_mode: "quarantine",
+            provenance_guard_mode: "block",
+            failover_on_refusal: true,
+          }),
+        });
+        const data = await res.json();
+        renderBlackBoxDiff(data, data.safe_to_auto_apply ? "SAFE (0 FP)" : "REVIEW", data);
+      } catch (err) {
+        if (bbOutput) bbOutput.textContent = `Time Machine error: ${err}`;
+      } finally {
+        bbSimBtn.disabled = false;
+      }
+    });
+  }
+
+  if (bbAutoBtn) {
+    bbAutoBtn.addEventListener("click", async () => {
+      bbAutoBtn.disabled = true;
+      try {
+        const res = await fetch("/api/blackbox/autopilot", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({}),
+        });
+        const data = await res.json();
+        renderBlackBoxDiff(data.blast_radius, data.applied ? "APPLIED" : "NO-OP / GATED", data);
+      } catch (err) {
+        if (bbOutput) bbOutput.textContent = `Autopilot error: ${err}`;
+      } finally {
+        bbAutoBtn.disabled = false;
+      }
+    });
+  }
+
+  if (bbRollbackBtn) {
+    bbRollbackBtn.addEventListener("click", async () => {
+      bbRollbackBtn.disabled = true;
+      try {
+        const res = await fetch("/api/blackbox/rollback", {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        const data = await res.json();
+        renderBlackBoxDiff(null, data.rolled_back ? "ROLLED BACK" : "NO HISTORY", data);
+      } catch (err) {
+        if (bbOutput) bbOutput.textContent = `Rollback error: ${err}`;
+      } finally {
+        bbRollbackBtn.disabled = false;
+      }
+    });
+  }
+
+  if (bbVerifyBtn) {
+    bbVerifyBtn.addEventListener("click", async () => {
+      bbVerifyBtn.disabled = true;
+      try {
+        const sid = encodeURIComponent(state.selectedSession || "default");
+        const res = await fetch(`/api/blackbox/verify-chain/${sid}`, {
+          headers: authHeaders(),
+        });
+        const data = await res.json();
+        renderBlackBoxDiff(null, data.valid ? "MERKLE VALID" : "TAMPERED", data);
+      } catch (err) {
+        if (bbOutput) bbOutput.textContent = `Merkle verify error: ${err}`;
+      } finally {
+        bbVerifyBtn.disabled = false;
       }
     });
   }

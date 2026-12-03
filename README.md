@@ -38,19 +38,37 @@ Open the live Power-Grid Telemetry Cockpit at `http://127.0.0.1:8787` (click **S
 
 ### Connect Supported Clients (Tested API Surfaces)
 
-CacheSurgeon exposes two proxy endpoints: **`POST /v1/chat/completions`** (OpenAI Chat Completions & OpenAI-compatible Ollama, JSON and SSE) and **`POST /v1/messages`** (Anthropic Messages, JSON and SSE).
+The gateway accepts OpenAI Chat Completions and Responses, Anthropic Messages, and Anthropic token counts. Streaming generation preserves upstream errors and retry headers. Token counting uses the scrubbed and healed prompt without recording a billable turn.
 
 ```bash
-# OpenAI Chat Completions (POST /v1/chat/completions; OpenAI Responses /v1/responses used by Codex CLI is not exposed)
+# OpenAI Chat Completions (POST /v1/chat/completions and POST /v1/responses)
 export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
 
-# Anthropic Messages (POST /v1/messages; preserves query params such as ?beta=true and anthropic-beta/anthropic-version headers; optional count_tokens is not exposed)
+# Anthropic Messages (POST /v1/messages; preserves query params such as ?beta=true and anthropic-beta/anthropic-version headers; token counts use POST /v1/messages/count_tokens)
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
 
 # Local Ollama via OpenAI-compatible client (requires local Ollama running on http://127.0.0.1:11434 or CACHESURGEON_OLLAMA_UPSTREAM; native /api/chat is not exposed)
 export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
 # Set model="ollama:<tag>" (e.g. model="ollama:gpt-oss:20b"); CacheSurgeon strips the "ollama:" prefix before forwarding to Ollama.
 ```
+
+For Codex CLI, select this provider in your Codex configuration. The gateway forwards your provider credentials to the OpenAI upstream.
+
+```toml
+model_provider = "cachesurgeon"
+
+[model_providers.cachesurgeon]
+name = "CacheSurgeon"
+base_url = "http://127.0.0.1:8787/v1"
+wire_api = "responses"
+env_key = "OPENAI_API_KEY"
+```
+
+Local Ollama Responses requests require native stateless Responses support. Requests that reference a previous cloud response need that provider’s conversation state.
+
+For multi-turn clients, send a stable `X-CacheSurgeon-Session` on each turn. Codex's `session_id` header is also recognized. Reusing a prompt prefix across sessions keeps tool pins, reversible redactions, and usage separate. Unlabelled requests get private one-turn state and share the anonymous circuit-breaker budget for their gateway principal. On a shared gateway, configure distinct proxy keys for independent clients and a separate administrator token.
+
+Sentinel returns a signed `X-CacheSurgeon-Sentinel-Receipt` for request inspection. Its session ID, request ID, prefix hash, and admitted tool declaration digest can be checked against the request ledger. A completed node audit has its own verification receipt. Administrators can approve a pin for its session or quarantine the tool across the node. Historical quarantines retain node scope.
 
 ### Run Sentinel Forensics & Deterministic Verifier (CLI)
 
@@ -59,15 +77,40 @@ cachesurgeon sentinel audit
 cachesurgeon sentinel verify
 ```
 
+### Collect evidence for an Anthropic support report
+
+With Sentinel enabled, an Anthropic Messages request routed through CacheSurgeon can produce a signed local observation when the API returns an HTTP error, sends an SSE error event, or explicitly ends a message with `stop_reason="refusal"`. The observer uses the response received by the gateway. An ordinary validation error is recorded as an HTTP error. The provider's internal policy decision remains unknown.
+
+To export one observation, use the provider request ID from the client error. Omitting the ID selects the most recent matching event in the local ledger.
+
+```bash
+cachesurgeon sentinel provider-event --request-id req_EXAMPLE
+```
+
+The JSON export includes the UTC observation time, HTTP status, outcome, recognized model and provider IDs when available, whether an upstream stream had emitted a content delta, and whether the outbound JSON differed from the client's JSON. It excludes prompt and response text, tool arguments, credentials, and local session labels. Review the identifiers before sharing. Use `verify_sentinel_receipt` with the node public key obtained separately to authenticate the signed claims. The signature identifies the observing gateway. This command only reads evidence captured while the request passed through that gateway.
+
 ### Deploy for a 20-Person Team in 5 Minutes
 
-See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.2.1/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
+See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.3.0/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
 
 ### Deploy On-Premise via Docker
 
 ```bash
 docker compose up -d
 ```
+
+### Benchmark the cost of a completed task
+
+With `ANTHROPIC_API_KEY` set, run a paired Anthropic Messages benchmark on your machine.
+
+```bash
+cachesurgeon bench
+cachesurgeon bench --workload stable --pairs 4 --max-cost-increase-pct 5 --json
+```
+
+Each command makes eight billable requests by default. Both routes answer the same four synthetic inventory questions using native five-minute prompt caching on the same model. One route calls Anthropic directly. The other streams through a temporary local CacheSurgeon gateway with routing and fallback disabled. The default workload changes a timestamp near the start of the catalog each turn. Use `--workload stable` to measure overhead when the prefix already caches well.
+
+The copy-ready report includes cold start, estimated USD per correct answer, median time to first visible text, and provider-reported cache reads and writes. Each route gets its own cache namespace. A wrong answer, missing usage, or interrupted stream makes the run incomplete (exit 1). The optional CI threshold compares the two routes within that run and returns exit 2 if the gateway exceeds the allowed percentage. JSON includes each paired measurement. Costs use the bundled model prices. Account discounts and invoice adjustments can differ.
 
 ### Export Expense-Ready Executive ROI Receipt
 
