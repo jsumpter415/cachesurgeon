@@ -47,6 +47,16 @@ def _is_posix_root() -> bool:
     return bool(callable(geteuid) and geteuid() == 0)
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """sqlite3.Connection whose context manager commits/rolls back and closes the handle."""
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Any:
+        try:
+            return super().__exit__(exc_type, exc_val, exc_tb)
+        finally:
+            self.close()
+
+
 class TelemetryLedger:
     """Thread-safe SQLite store for CacheSurgeon savings, prefix diffs, and security incidents."""
 
@@ -74,7 +84,12 @@ class TelemetryLedger:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
+        conn = sqlite3.connect(
+            self.db_path,
+            timeout=15.0,
+            check_same_thread=False,
+            factory=_ClosingConnection,
+        )
         conn.execute("PRAGMA busy_timeout = 15000")
         conn.row_factory = sqlite3.Row
         return conn

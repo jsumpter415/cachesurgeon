@@ -70,7 +70,9 @@ def test_bench_cli_paired_streams(tmp_path, workload, direct, status):
                 [sys.executable, "-m", "cachesurgeon.cli", "bench", "--pairs", "2", "--workload", workload,
                  "--max-cost-increase-pct", "0", "--json"],
                 env={**os.environ, "ANTHROPIC_API_KEY": "dummy-bench", "HOME": str(tmp_path),
-                     "TMPDIR": str(tmp_path), "CACHESURGEON_DATA_DIR": str(tmp_path / "durable"),
+                     "USERPROFILE": str(tmp_path), "TMPDIR": str(tmp_path),
+                     "TEMP": str(tmp_path), "TMP": str(tmp_path),
+                     "CACHESURGEON_DATA_DIR": str(tmp_path / "durable"),
                      "CACHESURGEON_ANTHROPIC_UPSTREAM": f"http://127.0.0.1:{provider.server_port}"},
                 capture_output=True, text=True, timeout=30,
             )
