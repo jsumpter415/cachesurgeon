@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
+import sqlite3
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 import uvicorn
 from rich.console import Console
@@ -14,12 +18,93 @@ from rich.panel import Panel
 from rich.table import Table
 
 from cachesurgeon import __version__
-from cachesurgeon.config import CacheSurgeonSettings
+from cachesurgeon.config import CacheSurgeonSettings, detect_legacy_data_dir
 from cachesurgeon.licensing import generate_keypair, issue_license_key, verify_license_key
 from cachesurgeon.proxy.server import CacheSurgeonRuntime, create_app
 from cachesurgeon.receipts import render_executive_receipt_html
 
 console = Console()
+err_console = Console(stderr=True, soft_wrap=True)
+
+
+def _has_existing_state(data_dir: Path) -> bool:
+    try:
+        if not data_dir.is_dir():
+            return False
+        return (data_dir / "cachesurgeon.db").exists() or (data_dir / "sentinel_node.key").exists()
+    except OSError:
+        return True
+
+
+def _print_storage_error(data_dir: Path, exc: Exception, *, explicit_override: bool = False) -> int:
+    legacy_dir = detect_legacy_data_dir()
+    is_legacy = (not explicit_override and legacy_dir is not None and legacy_dir == data_dir) or _has_existing_state(data_dir)
+    if is_legacy:
+        err_console.print(
+            f"[bold red]Error:[/bold red] Existing CacheSurgeon ledger or Sentinel key at "
+            f"[cyan]{data_dir}[/cyan] cannot be opened safely ({exc}).\n"
+            f"Refusing to start an empty replacement ledger or mint a new Sentinel signing key.\n"
+            f"Copy [cyan]{data_dir / 'cachesurgeon.db'}[/cyan] (plus any -wal/-shm files) and "
+            f"[cyan]{data_dir / 'sentinel_node.key'}[/cyan] together into a writable directory, "
+            f"then set [bold]CACHESURGEON_DATA_DIR=<writable-dir>[/bold] or pass "
+            f"[bold]--data-dir <writable-dir>[/bold]."
+        )
+        return 1
+
+    err_console.print(
+        f"[bold red]Error:[/bold red] Cannot initialize CacheSurgeon storage at "
+        f"[cyan]{data_dir}[/cyan] (database [cyan]{data_dir / 'cachesurgeon.db'}[/cyan]): {exc}.\n"
+        f"Set [bold]CACHESURGEON_DATA_DIR=<writable-dir>[/bold] or pass "
+        f"[bold]--data-dir <writable-dir>[/bold]."
+    )
+    return 1
+
+
+def _init_runtime(settings: CacheSurgeonSettings) -> CacheSurgeonRuntime:
+    return CacheSurgeonRuntime(settings)
+
+
+class _GatewayServer(uvicorn.Server):
+    """Uvicorn server that prints the listening banner only after socket bind & startup succeed."""
+
+    def __init__(
+        self,
+        config: uvicorn.Config,
+        *,
+        host: str,
+        port: int,
+        data_dir: Path,
+    ) -> None:
+        super().__init__(config)
+        self._display_host = host
+        self._display_port = port
+        self._data_dir = data_dir
+
+    async def startup(self, sockets: Sequence[Any] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        if not self.started:
+            return
+        bound_port = self._display_port
+        servers = getattr(self, "servers", None) or []
+        if servers:
+            bound_sockets = getattr(servers[0], "sockets", None) or []
+            if bound_sockets:
+                try:
+                    bound_port = int(bound_sockets[0].getsockname()[1])
+                except (OSError, IndexError, TypeError, ValueError):
+                    pass
+        console.print(
+            Panel(
+                f"[bold cyan]CacheSurgeon v{__version__}[/bold cyan] listening on "
+                f"[bold white]http://{self._display_host}:{bound_port}[/bold white]\n"
+                f"OpenAI Chat Completions (/v1/chat/completions): [green]http://{self._display_host}:{bound_port}/v1[/green]\n"
+                f"Anthropic Messages (/v1/messages): [green]http://{self._display_host}:{bound_port}[/green]\n"
+                f'Local Ollama (OpenAI client, model="ollama:<tag>"): [green]http://{self._display_host}:{bound_port}/v1[/green]\n'
+                f"Ledger directory: [dim]{self._data_dir}[/dim]",
+                title="CACHESURGEON GATEWAY",
+                border_style="yellow",
+            )
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -31,13 +116,16 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     start_p = sub.add_parser("start", help="Launch the proxy gateway and Power-Grid Cockpit UI.")
+    start_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
     start_p.add_argument("--host", default="127.0.0.1")
     start_p.add_argument("--port", type=int, default=8787)
 
     receipt_p = sub.add_parser("receipt", help="Export the printable Executive ROI & Security Receipt.")
+    receipt_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
     receipt_p.add_argument("--out", type=Path, default=Path("cachesurgeon-receipt.html"))
 
-    sub.add_parser("demo", help="Run a 5-turn runaway-agent + secret-leak simulation into the ledger.")
+    demo_p = sub.add_parser("demo", help="Run a 5-turn runaway-agent + secret-leak simulation into the ledger.")
+    demo_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
 
     lic_p = sub.add_parser("license", help="Generate or verify offline Ed25519 customer license keys.")
     lic_sub = lic_p.add_subparsers(dest="lic_cmd")
@@ -73,11 +161,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     effective_data_dir = getattr(args, "sub_data_dir", None) or args.data_dir
+    explicit_override = bool(effective_data_dir or os.environ.get("CACHESURGEON_DATA_DIR", "").strip())
     settings_kwargs = {"data_dir": effective_data_dir.resolve()} if effective_data_dir else {}
     settings = CacheSurgeonSettings(**settings_kwargs)
 
     if args.command == "sentinel":
-        runtime = CacheSurgeonRuntime(settings)
+        try:
+            runtime = _init_runtime(settings)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
         if args.sentinel_cmd == "audit":
             status = runtime.sentinel_status()
             pins = runtime.ledger.list_tool_pins()
@@ -178,7 +270,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "receipt":
-        runtime = CacheSurgeonRuntime(settings)
+        try:
+            runtime = _init_runtime(settings)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
         html = render_executive_receipt_html(
             org_name=settings.org_name,
             tier=runtime.license.tier,
@@ -190,7 +285,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "demo":
-        runtime = CacheSurgeonRuntime(settings)
+        try:
+            runtime = _init_runtime(settings)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
         snap = asyncio.run(runtime.run_demo_simulation())
         s = snap["summary"]
         table = Table(title="CacheSurgeon Live Simulation Results")
@@ -206,19 +304,18 @@ def main(argv: list[str] | None = None) -> int:
 
     host = getattr(args, "host", "127.0.0.1")
     port = getattr(args, "port", 8787)
-    console.print(
-        Panel(
-            f"[bold cyan]CacheSurgeon v{__version__}[/bold cyan] listening on "
-            f"[bold white]http://{host}:{port}[/bold white]\n"
-            f"OpenAI / Codex / Ollama base URL: [green]http://{host}:{port}/v1[/green]\n"
-            f"Anthropic / Claude Code base URL: [green]http://{host}:{port}[/green]",
-            title="CACHESURGEON GATEWAY",
-            border_style="yellow",
-        )
+    try:
+        app = create_app(settings=settings)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
+    server = _GatewayServer(
+        uvicorn.Config(app, host=host, port=port, log_level="info"),
+        host=host,
+        port=port,
+        data_dir=settings.data_dir,
     )
-    app = create_app(settings=settings)
-    uvicorn.run(app, host=host, port=port, log_level="info")
-    return 0
+    server.run()
+    return 0 if server.started else 1
 
 
 if __name__ == "__main__":

@@ -91,7 +91,7 @@
                 <tbody id="requests-body">
                   <tr>
                     <td colspan="5" class="empty-cell">
-                      No proxied agent traffic yet. Click <strong>Simulate Agent Attack &amp; Leak</strong> or point Codex, Claude Code, or Horizon Zero at <code>http://127.0.0.1:8787</code>.
+                      No proxied agent traffic yet. Click <strong>Simulate Agent Attack &amp; Leak</strong> or connect an OpenAI Chat Completions, Anthropic Messages, or <code>ollama:&lt;model&gt;</code> client to <code>http://127.0.0.1:8787</code>.
                     </td>
                   </tr>
                 </tbody>
@@ -380,19 +380,19 @@
         <h2 id="connect-title">Connect Any Agent in 10 Seconds</h2>
         <button type="button" class="btn btn-secondary" data-close-dialog="connect-dialog">Close</button>
       </div>
-      <p class="dialog-copy">Point any autonomous coding agent at CacheSurgeon with a single environment variable—zero code changes.</p>
+      <p class="dialog-copy">Point any OpenAI Chat Completions, Anthropic Messages, or local Ollama (via OpenAI client) integration at CacheSurgeon—zero code changes.</p>
       <div class="snippet-stack">
         <div class="snippet-block">
-          <span class="snippet-label">Codex / OpenAI / Cursor / Product Behavior Investigator</span>
+          <span class="snippet-label">OpenAI Chat Completions (POST /v1/chat/completions)</span>
           <pre class="xray-code">export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"</pre>
         </div>
         <div class="snippet-block">
-          <span class="snippet-label">Claude Code / Anthropic SDK</span>
+          <span class="snippet-label">Anthropic Messages (POST /v1/messages)</span>
           <pre class="xray-code">export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"</pre>
         </div>
         <div class="snippet-block">
-          <span class="snippet-label">Horizon Zero (Local Ollama + 429 Failover)</span>
-          <pre class="xray-code">export OLLAMA_BASE_URL="http://127.0.0.1:8787/v1"</pre>
+          <span class="snippet-label">Local Ollama (OpenAI Client + ollama: Prefix, Ollama on :11434)</span>
+          <pre class="xray-code">export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"  # model="ollama:gpt-oss:20b"</pre>
         </div>
       </div>
     </div>

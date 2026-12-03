@@ -4,13 +4,13 @@
 
 > Stop paying 10× for broken prompt caches, runaway coding-agent loops, and accidental `.env` secret leaks.
 
-![CacheSurgeon Sentinel v0.2.0 Live Demo — Per-Tool MCP Rug-Pull Guard, Encoded Exfil Block & Ed25519 Verifier](docs/assets/sentinel_demo.gif)
+![CacheSurgeon Sentinel v0.2.0 Live Demo — Per-Tool MCP Rug-Pull Guard, Encoded Exfil Block & Ed25519 Verifier](https://raw.githubusercontent.com/jsumpter415/cachesurgeon/main/docs/assets/sentinel_demo.gif)
 
 ---
 
 ## Why CacheSurgeon Exists
 
-Passive LLM gateways (LiteLLM, Portkey, Bifrost) forward broken prompts untouched. Autonomous coding agents (**Codex**, **Claude Code**, **Cursor**, **Horizon Zero**, **OpenHands**) resend 50K–200K tokens on every turn—meaning a single reordered tool JSON key or per-second timestamp in line 1 of the system prompt destroys **100% of prompt caching**.
+Passive LLM gateways (LiteLLM, Portkey, Bifrost) forward broken prompts untouched. Multi-turn autonomous agents and SDKs calling OpenAI Chat Completions (`/v1/chat/completions`) or Anthropic Messages (`/v1/messages`) resend 50K–200K tokens on every turn—meaning a single reordered tool JSON key or per-second timestamp in line 1 of the system prompt destroys **100% of prompt caching**.
 
 CacheSurgeon operates **in flight** in `< 2 ms`:
 
@@ -29,22 +29,27 @@ CacheSurgeon operates **in flight** in `< 2 ms`:
 
 ```bash
 pip install cachesurgeon
+# Optional: override ledger/key storage (defaults to ~/.cachesurgeon/data, or preserves an existing writable package ledger)
+export CACHESURGEON_DATA_DIR="$HOME/.cachesurgeon/data"
 cachesurgeon start --port 8787
 ```
 
 Open the live Power-Grid Telemetry Cockpit at `http://127.0.0.1:8787` (click **Simulate Agent Attack & Leak** to see all 5 stages fire immediately without needing an API key).
 
-### Connect Any Coding Agent (1 Env Var)
+### Connect Supported Clients (Tested API Surfaces)
+
+CacheSurgeon exposes two proxy endpoints: **`POST /v1/chat/completions`** (OpenAI Chat Completions & OpenAI-compatible Ollama, JSON and SSE) and **`POST /v1/messages`** (Anthropic Messages, JSON and SSE).
 
 ```bash
-# OpenAI / Codex / Cursor / Product Behavior Investigator
+# OpenAI Chat Completions (POST /v1/chat/completions; OpenAI Responses /v1/responses used by Codex CLI is not exposed)
 export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
 
-# Anthropic / Claude Code
+# Anthropic Messages (POST /v1/messages; preserves query params such as ?beta=true and anthropic-beta/anthropic-version headers; optional count_tokens is not exposed)
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
 
-# Local Ollama (accelerated through CacheSurgeon)
-export OLLAMA_BASE_URL="http://127.0.0.1:8787/v1"
+# Local Ollama via OpenAI-compatible client (requires local Ollama running on http://127.0.0.1:11434 or CACHESURGEON_OLLAMA_UPSTREAM; native /api/chat is not exposed)
+export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
+# Set model="ollama:<tag>" (e.g. model="ollama:gpt-oss:20b"); CacheSurgeon strips the "ollama:" prefix before forwarding to Ollama.
 ```
 
 ### Run Sentinel Forensics & Deterministic Verifier (CLI)
@@ -56,7 +61,7 @@ cachesurgeon sentinel verify
 
 ### Deploy for a 20-Person Team in 5 Minutes
 
-See [docs/team-rollout.md](docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
+See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.2.1/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
 
 ### Deploy On-Premise via Docker
 
@@ -88,7 +93,7 @@ cachesurgeon license issue --private-key "<PRIV_B64>" --tier team --org "Acme Co
 
 ## Recommended Companion: Product Behavior Investigator
 
-Pair **CacheSurgeon** with our open-source Antigravity & Codex forensic debugging plugin, **[Product Behavior Investigator](https://github.com/jsumpter415/product-behavior-investigator)** (`v1.1.0`):
+Pair **CacheSurgeon** with our open-source Antigravity forensic debugging plugin, **[Product Behavior Investigator](https://github.com/jsumpter415/product-behavior-investigator)** (`v1.1.0`):
 - **Product Behavior Investigator** traces user-visible failures across client, edge, API, and rollout cohorts to the first broken contract with a 6-heading Evidence Report.
 - **CacheSurgeon** runs underneath it to cut multi-turn investigation token bills 40–87%, scrub `.env`/log secrets before cloud egress, and block destructive tool calls.
 

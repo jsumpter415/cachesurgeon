@@ -106,14 +106,55 @@ def resolve_model_key(model: str) -> str | None:
     return None
 
 
+def classify_local_ollama_model(model: str) -> tuple[bool, str]:
+    """Classifies whether a model targets local Ollama and returns (is_local, normalized_target_model)."""
+    raw = (model or "").strip()
+    lower = raw.lower()
+    if lower.startswith("ollama:"):
+        return True, raw[len("ollama:") :].strip()
+    if lower.startswith("local:"):
+        return True, raw[len("local:") :].strip()
+
+    # Provider-namespaced hosted IDs (e.g. 'openai/gpt-oss-20b') stay on the configured
+    # cloud upstream unless explicitly prefixed with 'ollama:' or 'local:'.
+    if "/" in lower:
+        return False, raw
+
+    # Recognize open-weight gpt-oss variants before the general 'gpt' cloud prefix exclusion.
+    if lower == "gpt-oss" or lower.startswith(("gpt-oss:", "gpt-oss-", "gpt-oss_")):
+        return True, raw
+
+    local_tags = (
+        "gemma4",
+        "gemma:",
+        "gemma-",
+        "gemma2",
+        "gemma3",
+        "llama",
+        "qwen",
+        "deepseek",
+        "mistral",
+        "mixtral",
+        "phi3",
+        "phi4",
+        "phi-",
+        "codellama",
+        "starcoder",
+        "devstral",
+    )
+    cloud_tags = ("gpt", "claude", "gemini", "o1", "o3", "o4")
+    if any(tag in lower for tag in local_tags) and not any(cloud in lower for cloud in cloud_tags):
+        return True, raw
+
+    return False, raw
+
+
 def lookup_model_price(model: str) -> ModelPrice:
     """Finds the best-matching pricing entry for a model identifier."""
-    normalized = (model or "").strip().lower()
-    if normalized.startswith(("ollama:", "local:")) or (
-        any(tag in normalized for tag in ("gemma4", "llama", "qwen", "deepseek", "mistral"))
-        and not any(cloud in normalized for cloud in ("gpt", "claude", "gemini"))
-    ):
+    is_local, _ = classify_local_ollama_model(model)
+    if is_local:
         return LOCAL_FREE_PRICE
+    normalized = (model or "").strip().lower()
     key = resolve_model_key(normalized)
     if key is not None:
         return MODEL_PRICING[key]
@@ -180,17 +221,40 @@ class GuardrailPolicy(BaseModel):
     provenance_guard_mode: ProvenanceMode = "block"
 
 
+def detect_legacy_data_dir(package_root: Path | None = None) -> Path | None:
+    """Returns the package-relative legacy data directory if prior ledger/key state exists."""
+    legacy_dir = (package_root or Path(__file__).resolve().parent.parent) / "data"
+    try:
+        if not legacy_dir.is_dir():
+            return None
+        for marker in ("cachesurgeon.db", "sentinel_node.key"):
+            if (legacy_dir / marker).exists():
+                return legacy_dir.resolve()
+    except OSError:
+        return legacy_dir.resolve()
+    return None
+
+
+def resolve_default_data_dir(package_root: Path | None = None) -> Path:
+    """Resolves the SQLite/key storage directory, respecting overrides and preserving legacy state."""
+    env_dir = os.environ.get("CACHESURGEON_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+
+    legacy_dir = detect_legacy_data_dir(package_root=package_root)
+    if legacy_dir is not None:
+        return legacy_dir
+
+    xdg_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg_data_home:
+        return (Path(xdg_data_home).expanduser() / "cachesurgeon").resolve()
+    return (Path.home().expanduser() / ".cachesurgeon" / "data").resolve()
+
+
 class CacheSurgeonSettings(BaseModel):
     """Top-level server settings resolved from environment variables or overrides."""
 
-    data_dir: Path = Field(
-        default_factory=lambda: Path(
-            os.environ.get(
-                "CACHESURGEON_DATA_DIR",
-                str(Path(__file__).resolve().parent.parent / "data"),
-            )
-        ).resolve()
-    )
+    data_dir: Path = Field(default_factory=resolve_default_data_dir)
     openai_upstream: str = Field(
         default_factory=lambda: os.environ.get(
             "CACHESURGEON_OPENAI_UPSTREAM", "https://api.openai.com/v1"

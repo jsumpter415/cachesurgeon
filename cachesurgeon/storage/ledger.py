@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -16,12 +17,34 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _is_posix_root() -> bool:
+    geteuid = getattr(os, "geteuid", None)
+    return bool(callable(geteuid) and geteuid() == 0)
+
+
 class TelemetryLedger:
     """Thread-safe SQLite store for CacheSurgeon savings, prefix diffs, and security incidents."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        parent = self.db_path.parent
+        if parent.exists() and not parent.is_dir():
+            raise OSError(f"Storage path '{parent}' exists and is not a directory.")
+        parent.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt" and not _is_posix_root() and not os.access(parent, os.R_OK | os.W_OK | os.X_OK):
+            raise PermissionError(f"Storage directory '{parent}' is not readable and writable.")
+        if self.db_path.exists():
+            if not self.db_path.is_file():
+                raise OSError(f"Database path '{self.db_path}' is not a regular file.")
+            if not _is_posix_root() and not os.access(self.db_path, os.R_OK | os.W_OK):
+                raise PermissionError(f"Database file '{self.db_path}' is read-only or inaccessible.")
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(f"{self.db_path}{suffix}")
+            if sidecar.exists() and (
+                not sidecar.is_file()
+                or (not _is_posix_root() and not os.access(sidecar, os.R_OK | os.W_OK))
+            ):
+                raise PermissionError(f"Database sidecar '{sidecar}' is read-only or invalid.")
         self._lock = threading.Lock()
         self._init_schema()
 

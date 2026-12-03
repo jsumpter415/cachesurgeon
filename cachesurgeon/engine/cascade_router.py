@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from cachesurgeon.config import resolve_model_key
+from cachesurgeon.config import classify_local_ollama_model, resolve_model_key
 
 _ROUTINE_HINTS = (
     "format",
@@ -118,17 +118,15 @@ class CascadeRouter:
     ) -> RouteDecision:
         model = str(payload.get("model") or "").strip()
         lower = model.lower()
+        is_local, clean_model = classify_local_ollama_model(model)
 
-        # Explicit local Ollama model request
-        if lower.startswith("ollama:") or (
-            incoming_provider == "openai"
-            and any(k in lower for k in ("gemma4", "llama", "qwen", "mistral", "deepseek"))
-            and not any(c in lower for c in ("gpt", "claude", "gemini", "o1", "o3", "o4"))
+        # Explicit local Ollama model request (or local open-weight model on OpenAI-compatible path)
+        if lower.startswith(("ollama:", "local:")) or (
+            incoming_provider == "openai" and is_local
         ):
-            clean = model.removeprefix("ollama:")
             return RouteDecision(
                 original_model=model,
-                target_model=clean,
+                target_model=clean_model,
                 target_provider="ollama",
                 reason="explicit_local_model",
                 cascaded=False,
@@ -138,9 +136,10 @@ class CascadeRouter:
         if route_header:
             rh = route_header.strip().lower()
             if rh == "local":
+                _, fallback_clean = classify_local_ollama_model(local_fallback_model)
                 return RouteDecision(
                     original_model=model,
-                    target_model=local_fallback_model.removeprefix("ollama:"),
+                    target_model=fallback_clean,
                     target_provider="ollama",
                     reason="header_forced_local",
                     cascaded=True,

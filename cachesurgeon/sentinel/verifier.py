@@ -83,29 +83,28 @@ class SentinelVerifier:
 
         key_path = self._data_dir / "sentinel_node.key"
         if key_path.exists():
-            try:
-                raw = json.loads(key_path.read_text(encoding="utf-8"))
-                priv = str(raw.get("private_key_b64") or "").strip()
-                pub = str(raw.get("public_key_b64") or "").strip()
-                if priv and pub:
-                    # Validate key material parses cleanly
-                    Ed25519PrivateKey.from_private_bytes(_b64d(priv))
-                    Ed25519PublicKey.from_public_bytes(_b64d(pub))
-                    return priv, pub
-            except (OSError, ValueError, json.JSONDecodeError):
-                pass
+            if not key_path.is_file():
+                raise OSError(f"Sentinel key path '{key_path}' is not a regular file.")
+            raw_text = key_path.read_text(encoding="utf-8")
+            raw = json.loads(raw_text)
+            if not isinstance(raw, dict):
+                raise ValueError(f"Sentinel key file '{key_path}' does not contain a JSON object.")
+            priv = str(raw.get("private_key_b64") or "").strip()
+            pub = str(raw.get("public_key_b64") or "").strip()
+            if not priv or not pub:
+                raise ValueError(f"Sentinel key file '{key_path}' is missing private_key_b64 or public_key_b64.")
+            Ed25519PrivateKey.from_private_bytes(_b64d(priv))
+            Ed25519PublicKey.from_public_bytes(_b64d(pub))
+            return priv, pub
 
         priv, pub = generate_keypair()
+        self._data_dir.mkdir(parents=True, exist_ok=True)
+        key_path.write_text(
+            json.dumps({"private_key_b64": priv, "public_key_b64": pub}, indent=2) + "\n",
+            encoding="utf-8",
+        )
         try:
-            self._data_dir.mkdir(parents=True, exist_ok=True)
-            key_path.write_text(
-                json.dumps({"private_key_b64": priv, "public_key_b64": pub}, indent=2) + "\n",
-                encoding="utf-8",
-            )
-            try:
-                os.chmod(key_path, 0o600)
-            except OSError:
-                pass
+            os.chmod(key_path, 0o600)
         except OSError:
             pass
         return priv, pub

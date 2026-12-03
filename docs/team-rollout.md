@@ -1,6 +1,6 @@
 # 5-Minute Rollout Guide for a 20-Person Engineering Team
 
-Deploy **CacheSurgeon `v0.2.0`** once in your VPC, Render, Fly.io, or internal Docker host—zero Postgres, zero Redis, zero external cloud phone-home—and protect all 20 developers' coding agents (**Claude Code**, **Codex**, **OpenHands**, and CI agents).
+Deploy **CacheSurgeon `v0.2.1`** once in your VPC, Render, Fly.io, or internal Docker host—zero Postgres, zero Redis, zero external cloud phone-home—and protect your engineering team's OpenAI Chat Completions (`/v1/chat/completions`), Anthropic Messages (`/v1/messages`), and `ollama:<model>` agent clients.
 
 ---
 
@@ -43,10 +43,10 @@ Put your internal reverse proxy (Caddy, Nginx, ALB, or Tailscale/Cloudflare Acce
 Each engineer adds 2 lines to `~/.zshrc` (or `~/.bashrc`):
 
 ```bash
-# Claude Code
+# Anthropic Messages SDK / clients (POST /v1/messages)
 export ANTHROPIC_BASE_URL="https://cachesurgeon.internal"
 
-# OpenAI / Codex / OpenHands
+# OpenAI Chat Completions & OpenAI-compatible Ollama (POST /v1/chat/completions; use model="ollama:<tag>" for local Ollama)
 export OPENAI_BASE_URL="https://cachesurgeon.internal/v1"
 ```
 

@@ -321,12 +321,19 @@ class CacheSurgeonRuntime:
         self.broadcast({"type": "license_updated", "snapshot": self.snapshot()})
         return self.license
 
-    def _resolve_upstream(self, target_provider: str, incoming_provider: str) -> str:
+    def _resolve_upstream(
+        self, target_provider: str, incoming_provider: str, query: str = ""
+    ) -> str:
         if target_provider == "ollama":
             return f"{self.settings.ollama_upstream}/chat/completions"
         if incoming_provider == "anthropic":
-            return f"{self.settings.anthropic_upstream}/v1/messages"
-        return f"{self.settings.openai_upstream}/chat/completions"
+            base = f"{self.settings.anthropic_upstream}/v1/messages"
+        else:
+            base = f"{self.settings.openai_upstream}/chat/completions"
+        if query:
+            sep = "&" if "?" in base else "?"
+            return f"{base}{sep}{query}"
+        return base
 
     def _forward_headers(self, request: Request, target_provider: str) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -536,7 +543,9 @@ class CacheSurgeonRuntime:
             stream_opts["include_usage"] = True
             outbound["stream_options"] = stream_opts
 
-        upstream_url = self._resolve_upstream(route.target_provider, incoming_provider)
+        upstream_url = self._resolve_upstream(
+            route.target_provider, incoming_provider, query=request.url.query
+        )
         headers = self._forward_headers(request, route.target_provider)
         auth_scope = self._auth_scope_fingerprint(request)
         prefix_iso_hash, requested_ttl, projection_supported = extract_cache_isolation_hash(

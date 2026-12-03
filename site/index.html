@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>CacheSurgeon — Stop Paying 10× for Broken AI Agent Prompt Caches</title>
-  <meta name="description" content="The active prefix-cache surgeon, cache TTL metadata tracker, reversible secret vault, and tool-call firewall for Codex, Claude Code, Cursor, and enterprise AI agents.">
+  <meta name="description" content="The active prefix-cache surgeon, cache TTL metadata tracker, reversible secret vault, and tool-call firewall for OpenAI Chat Completions, Anthropic Messages, and local Ollama AI clients.">
   <link rel="icon" type="image/png" href="./logo.png">
   <link rel="canonical" href="https://cachesurgeon.com/">
   <meta property="og:type" content="website">
@@ -25,7 +25,7 @@
     "name": "CacheSurgeon",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "macOS, Linux, Docker",
-    "softwareVersion": "0.2.0",
+    "softwareVersion": "0.2.1",
     "url": "https://cachesurgeon.com/",
     "downloadUrl": "https://github.com/jsumpter415/cachesurgeon",
     "license": "https://opensource.org/licenses/MIT",
@@ -66,7 +66,7 @@
     <section class="hero-band" id="theater">
       <div class="container hero-grid">
         <div class="hero-editorial">
-          <p class="clinical-kicker">OPEN-CORE ACTIVE AGENT GATEWAY • v0.2.0</p>
+          <p class="clinical-kicker">OPEN-CORE ACTIVE AGENT GATEWAY • v0.2.1</p>
           <h1 class="hero-title">
             Your coding agents are bleeding <em>90% of their prompt cache</em> on every turn.
           </h1>
@@ -404,7 +404,7 @@
           <p class="clinical-kicker kicker-light">DROP-IN COMPATIBILITY • ONE ENV VAR</p>
           <h2 class="section-heading heading-light">Prove the savings on your own agents in 30 seconds.</h2>
           <p class="lead-light">
-            Works out-of-the-box with <strong>Codex</strong>, <strong>Claude Code</strong>, <strong>Cursor</strong>, <strong>Horizon Zero</strong>, <strong>OpenHands</strong>, and any OpenAI or Anthropic SDK. Zero vendor lock-in. Zero telemetry leaves your machine.
+            Works out-of-the-box with <strong>OpenAI Chat Completions</strong> (<code>/v1/chat/completions</code>), <strong>Anthropic Messages</strong> (<code>/v1/messages</code>), and local <strong>Ollama</strong> via an OpenAI-compatible client with <code>model="ollama:&lt;tag&gt;"</code>. Zero vendor lock-in. Zero telemetry leaves your machine.
           </p>
         </div>
 
@@ -413,7 +413,7 @@
 pip install cachesurgeon
 cachesurgeon start --port 8787
 
-# 2. Point your coding agent at CacheSurgeon
+# 2. Point your OpenAI / Anthropic / Ollama (model="ollama:gpt-oss:20b") client at CacheSurgeon
 export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
 
