@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -760,6 +761,19 @@ class TelemetryLedger:
                 ),
             )
             return int(cur.lastrowid or 0)
+
+    @staticmethod
+    def latest_provider_event(db_path: Path, request_id: str | None = None) -> dict[str, Any] | None:
+        if not db_path.is_file():
+            return None
+        with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+            row = conn.execute(
+                """SELECT evidence_json FROM sentinel_findings
+                   WHERE kind = 'anthropic_provider_event'
+                     AND (? IS NULL OR json_extract(evidence_json, '$.claims.provider_request_id') = ?)
+                   ORDER BY id DESC LIMIT 1""", (request_id, request_id),
+            ).fetchone()
+            return json.loads(row[0]) if row else None
 
     def list_sentinel_findings(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:

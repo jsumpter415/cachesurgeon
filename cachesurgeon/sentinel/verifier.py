@@ -123,6 +123,13 @@ class SentinelVerifier:
             _b64d(self._private_key_b64), b"proxy-principal\0" + proxy_key.encode(), hashlib.sha256
         ).hexdigest()[:32]
 
+    def record_provider_event(self, session_id: str, claims: dict[str, Any]) -> None:
+        self._ledger.record_sentinel_finding({
+            "session_id": session_id, "kind": "anthropic_provider_event", "severity": "info",
+            "summary": "Observed an upstream Anthropic error or refusal.",
+            "evidence": {"claims": claims, "receipt": self._mint_receipt(claims), "node_public_key": self.public_key_b64},
+        })
+
     def request_receipt(self, session_id: str, prefix_hash: str, tools: Any) -> str:
         """Attest to the declarations admitted at ingress, before upstream delivery."""
         declarations = json.dumps(tools, sort_keys=True, separators=(",", ":")).encode()

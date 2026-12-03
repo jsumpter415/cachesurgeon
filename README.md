@@ -77,6 +77,18 @@ cachesurgeon sentinel audit
 cachesurgeon sentinel verify
 ```
 
+### Collect evidence for an Anthropic support report
+
+With Sentinel enabled, an Anthropic Messages request routed through CacheSurgeon can produce a signed local observation when the API returns an HTTP error, sends an SSE error event, or explicitly ends a message with `stop_reason="refusal"`. The observer uses the response received by the gateway. An ordinary validation error is recorded as an HTTP error. The provider's internal policy decision remains unknown.
+
+To export one observation, use the provider request ID from the client error. Omitting the ID selects the most recent matching event in the local ledger.
+
+```bash
+cachesurgeon sentinel provider-event --request-id req_EXAMPLE
+```
+
+The JSON export includes the UTC observation time, HTTP status, outcome, recognized model and provider IDs when available, whether an upstream stream had emitted a content delta, and whether the outbound JSON differed from the client's JSON. It excludes prompt and response text, tool arguments, credentials, and local session labels. Review the identifiers before sharing. Use `verify_sentinel_receipt` with the node public key obtained separately to authenticate the signed claims. The signature identifies the observing gateway. This command only reads evidence captured while the request passed through that gateway.
+
 ### Deploy for a 20-Person Team in 5 Minutes
 
 See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.3.0/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
