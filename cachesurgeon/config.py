@@ -15,6 +15,7 @@ ToolFirewallMode = Literal["off", "audit", "block"]
 CascadeMode = Literal["off", "same_family", "auto", "local_fallback"]
 RugPullMode = Literal["off", "audit", "quarantine"]
 ProvenanceMode = Literal["off", "audit", "block"]
+GovernanceProfile = Literal["standard", "regulated_enterprise", "authorized_security_research"]
 
 
 @dataclass(frozen=True)
@@ -219,6 +220,9 @@ class GuardrailPolicy(BaseModel):
     rug_pull_mode: RugPullMode = "quarantine"
     sentinel_auto_repin_benign: bool = True
     provenance_guard_mode: ProvenanceMode = "block"
+    governance_profile: GovernanceProfile = "standard"
+    failover_on_refusal: bool = True
+    refusal_fallback_model: str = ""
 
 
 def detect_legacy_data_dir(package_root: Path | None = None) -> Path | None:

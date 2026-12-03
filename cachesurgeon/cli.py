@@ -155,6 +155,9 @@ def build_parser() -> argparse.ArgumentParser:
     sent_p = sub.add_parser("sentinel", help="CacheSurgeon Sentinel forensics audit and deterministic verifier.")
     sent_sub = sent_p.add_subparsers(dest="sentinel_cmd")
 
+    event_p = sent_sub.add_parser("provider-event", help="Export one signed Anthropic error or refusal observation.")
+    event_p.add_argument("--request-id", help="Provider request ID. Defaults to the most recent observation.")
+
     audit_p = sent_sub.add_parser("audit", help="Print MCP Schema-Tax, Tool Pins, Attribution, and Fix Cards.")
     audit_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
     audit_p.add_argument("--json", dest="as_json", action="store_true", help="Emit machine-readable JSON.")
@@ -162,6 +165,10 @@ def build_parser() -> argparse.ArgumentParser:
     sver_p = sent_sub.add_parser("verify", help="Run the Deterministic Verifier loop and mint an Ed25519 receipt.")
     sver_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
     sver_p.add_argument("--json", dest="as_json", action="store_true", help="Emit machine-readable JSON.")
+
+    att_p = sent_sub.add_parser("attest", help="Export an offline-verifiable Ed25519 Governance Attestation bundle.")
+    att_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
+    att_p.add_argument("--json", dest="as_json", action="store_true", help="Emit machine-readable JSON.")
 
     return parser
 
@@ -202,6 +209,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "sentinel":
+        if args.sentinel_cmd == "provider-event":
+            try:
+                evidence = TelemetryLedger.latest_provider_event(settings.data_dir / "cachesurgeon.db", args.request_id)
+            except (OSError, sqlite3.Error, ValueError):
+                err_console.print("Unable to read provider events from the selected ledger.")
+                return 1
+            if evidence is None:
+                err_console.print("No matching provider event.")
+                return 1
+            print(json.dumps(evidence, indent=2))
+            return 0
         try:
             runtime = _init_runtime(settings)
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -273,6 +291,36 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             return 0 if res.passed else 1
+
+        if args.sentinel_cmd == "attest":
+            from cachesurgeon.sentinel.governance import build_governance_attestation
+
+            bundle = build_governance_attestation(
+                policy=runtime.policy,
+                ledger=runtime.ledger,
+                verifier=runtime.sentinel_verifier,
+                org_name=runtime.settings.org_name,
+            )
+            if getattr(args, "as_json", False):
+                print(json.dumps(bundle, indent=2))
+                return 0
+            att = bundle["attestation"]
+            console.print(
+                Panel(
+                    f"Org: [bold]{att['org_name']}[/bold]  Profile: [cyan]{att['governance_profile']}[/cyan]\n"
+                    f"Policy Hash: {att['policy_hash']}  Zero-Plaintext Secrets: {att['zero_plaintext_secrets']}\n"
+                    f"MCP Pins: {att['mcp_supply_chain']['pinned_count']} pinned, "
+                    f"{att['mcp_supply_chain']['quarantined_count']} quarantined\n"
+                    f"Verifier: passed={att['verifier_proof']['passed']} "
+                    f"(benign FP={att['verifier_proof']['benign_false_positives']}, "
+                    f"exploits={att['verifier_proof']['exploit_blocked']}/{att['verifier_proof']['exploit_suite_total']})\n"
+                    f"Ed25519 Attestation: [green]{bundle['attestation_token'][:56]}...[/green]\n"
+                    f"Node Public Key: [dim]{bundle['node_public_key']}[/dim]",
+                    title="CacheSurgeon Governance Attestation (Offline Ed25519)",
+                    border_style="cyan",
+                )
+            )
+            return 0
 
         parser.parse_args(["sentinel", "--help"])
         return 0

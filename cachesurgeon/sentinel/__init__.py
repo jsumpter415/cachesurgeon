@@ -1,5 +1,11 @@
 """CacheSurgeon Sentinel: runtime MCP security, secret provenance, schema-tax forensics, and deterministic verification."""
 
+from cachesurgeon.sentinel.governance import (
+    build_governance_attestation,
+    compute_policy_hash,
+    is_upstream_safeguard_refusal,
+    verify_governance_attestation,
+)
 from cachesurgeon.sentinel.models import (
     ForensicFixCard,
     ProvenanceAlert,
