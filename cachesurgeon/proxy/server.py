@@ -20,7 +20,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from cachesurgeon import __version__
 from cachesurgeon.config import CacheSurgeonSettings, GuardrailPolicy, estimate_costs
@@ -46,11 +46,15 @@ from cachesurgeon.licensing.billing import (
 )
 from cachesurgeon.receipts import render_executive_receipt_html
 from cachesurgeon.sentinel import (
+    BlackBoxAutopilot,
+    FlightRecorder,
+    PolicyTimeMachine,
     SchemaTaxAdvisor,
     SecretProvenanceGuard,
     SentinelVerifier,
     ToolRugPullGuard,
     build_governance_attestation,
+    export_autopsy_capsule,
     is_upstream_safeguard_refusal,
 )
 from cachesurgeon.sentinel.provider_event import AnthropicEventObserver
@@ -518,6 +522,7 @@ class CacheSurgeonRuntime:
         checked_payload, verdict = self.breaker.evaluate(
             scrubbed_payload,
             session_id=budget_session,
+            loop_session_id=session_id,
             enabled=self.policy.circuit_breaker_enabled,
             action=self.policy.breaker_action,
             repeat_threshold=self.policy.loop_repeat_threshold,
@@ -552,6 +557,9 @@ class CacheSurgeonRuntime:
                     }
                 )
                 self.broadcast({"type": "update", "snapshot": self.snapshot()})
+                if not has_explicit_session:
+                    self.vault.clear_session(session_id)
+                    self.provenance_guard.clear_session(session_id)
                 return JSONResponse(
                     status_code=429,
                     content={
@@ -1022,7 +1030,7 @@ class CacheSurgeonRuntime:
         )
         self.breaker.record_spend(budget_session, actual_usd)
 
-        self.ledger.record_request(
+        req_id = self.ledger.record_request(
             {
                 "session_id": session_id,
                 "seat_id": seat_id,
@@ -1059,9 +1067,25 @@ class CacheSurgeonRuntime:
                 "healed_preview": heal_report.healed_preview,
             }
         )
+        FlightRecorder(self.ledger).record_turn(
+            session_id=session_id,
+            request_id=req_id,
+            model=effective_route.target_model,
+            prefix_hash=heal_report.healed_prefix_hash,
+            policy=self.policy,
+            actual_cost_usd=actual_usd,
+            saved_usd=saved_usd,
+            secrets_redacted=secret_report.count,
+            tools_blocked=fw_report.blocked_count,
+            breaker_action=verdict.action,
+            failover_reason=resp_headers.get("X-CacheSurgeon-Failover", ""),
+        )
         for k, v in _passthrough_response_headers(upstream_resp.headers).items():
             resp_headers.setdefault(k, v)
         self.broadcast({"type": "update", "snapshot": self.snapshot()})
+        if not has_explicit_session:
+            self.vault.clear_session(session_id)
+            self.provenance_guard.clear_session(session_id)
         return Response(
             content=raw_text.encode("utf-8"),
             status_code=upstream_resp.status_code,
@@ -1350,6 +1374,9 @@ class CacheSurgeonRuntime:
                     observer.observe_http_error(resp)
             finally:
                 await resp.aclose()
+                if not has_explicit_session:
+                    self.vault.clear_session(session_id)
+                    self.provenance_guard.clear_session(session_id)
             total_ms = round((time.perf_counter() - t0) * 1000)
             self.ledger.record_request(
                 {
@@ -1502,6 +1529,9 @@ class CacheSurgeonRuntime:
                 completed = True
             finally:
                 await resp.aclose()
+                if not has_explicit_session:
+                    self.vault.clear_session(session_id)
+                    self.provenance_guard.clear_session(session_id)
 
             if not completed:
                 return
@@ -1596,7 +1626,7 @@ class CacheSurgeonRuntime:
                 cache_creation_1h_tokens=um.cache_creation_1h_tokens,
             )
             self.breaker.record_spend(budget_session, actual_usd)
-            self.ledger.record_request(
+            req_id = self.ledger.record_request(
                 {
                     "session_id": session_id,
                     "seat_id": seat_id,
@@ -1632,6 +1662,19 @@ class CacheSurgeonRuntime:
                     "raw_preview": heal_report.raw_preview,
                     "healed_preview": heal_report.healed_preview,
                 }
+            )
+            FlightRecorder(self.ledger).record_turn(
+                session_id=session_id,
+                request_id=req_id,
+                model=effective_route.target_model,
+                prefix_hash=heal_report.healed_prefix_hash,
+                policy=self.policy,
+                actual_cost_usd=actual_usd,
+                saved_usd=saved_usd,
+                secrets_redacted=secret_report_count,
+                tools_blocked=stream_guard.report.blocked_count,
+                breaker_action=verdict_action,
+                failover_reason=resp_headers.get("X-CacheSurgeon-Failover", ""),
             )
             self.broadcast({"type": "update", "snapshot": self.snapshot()})
 
@@ -2124,6 +2167,85 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
     async def sentinel_attestation_endpoint(request: Request) -> dict[str, Any]:
         _require_admin(request)
         return build_governance_attestation(
+            policy=runtime.policy,
+            ledger=runtime.ledger,
+            verifier=runtime.sentinel_verifier,
+            org_name=runtime.settings.org_name,
+        )
+
+    @app.post("/api/blackbox/simulate")
+    async def blackbox_simulate_endpoint(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        try:
+            raw = await request.json()
+        except Exception:
+            raw = {}
+        merged = runtime.policy.model_dump()
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if k in merged:
+                    merged[k] = v
+        try:
+            candidate = GuardrailPolicy(**merged)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid candidate policy: {exc}") from exc
+        tm = PolicyTimeMachine(runtime.ledger)
+        return tm.simulate_blast_radius(runtime.policy, candidate).to_dict()
+
+    @app.post("/api/blackbox/autopilot")
+    async def blackbox_autopilot_endpoint(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        try:
+            raw = await request.json()
+        except Exception:
+            raw = {}
+        audit_only = bool(raw.get("audit_only", False)) if isinstance(raw, dict) else False
+        candidate: GuardrailPolicy | None = None
+        if isinstance(raw, dict) and isinstance(raw.get("candidate_policy"), dict):
+            merged = runtime.policy.model_dump()
+            merged.update({k: v for k, v in raw["candidate_policy"].items() if k in merged})
+            try:
+                candidate = GuardrailPolicy(**merged)
+            except (ValidationError, ValueError) as exc:
+                raise HTTPException(status_code=422, detail=f"Invalid candidate policy: {exc}") from exc
+
+        def _apply(new_pol: GuardrailPolicy) -> None:
+            runtime.policy = new_pol
+
+        autopilot = BlackBoxAutopilot(runtime.ledger, runtime.sentinel_verifier)
+        res = autopilot.run_cycle(
+            runtime.policy,
+            candidate_policy=candidate,
+            apply_callback=_apply,
+            audit_only=audit_only,
+        )
+        if res.get("applied"):
+            runtime.broadcast({"type": "update", "snapshot": runtime.snapshot()})
+        return res
+
+    @app.post("/api/blackbox/rollback")
+    async def blackbox_rollback_endpoint(request: Request) -> dict[str, Any]:
+        _require_admin(request)
+
+        def _apply(prev_pol: GuardrailPolicy) -> None:
+            runtime.policy = prev_pol
+
+        autopilot = BlackBoxAutopilot(runtime.ledger, runtime.sentinel_verifier)
+        res = autopilot.rollback_last(_apply)
+        if res.get("rolled_back"):
+            runtime.broadcast({"type": "update", "snapshot": runtime.snapshot()})
+        return res
+
+    @app.get("/api/blackbox/verify-chain/{session_id}")
+    async def blackbox_verify_chain_endpoint(session_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        return FlightRecorder(runtime.ledger).verify_session_chain(session_id)
+
+    @app.get("/api/blackbox/autopsy/{session_id}")
+    async def blackbox_autopsy_endpoint(session_id: str, request: Request) -> dict[str, Any]:
+        _require_admin(request)
+        return export_autopsy_capsule(
+            session_id=session_id,
             policy=runtime.policy,
             ledger=runtime.ledger,
             verifier=runtime.sentinel_verifier,

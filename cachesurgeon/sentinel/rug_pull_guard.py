@@ -15,6 +15,7 @@ import difflib
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -44,6 +45,8 @@ def extract_tool_spec(tool: Any) -> tuple[str, str, dict[str, Any]]:
     desc = str(tool.get("description") or "")
     if isinstance(tool.get("input_schema"), dict):
         schema = tool["input_schema"]
+    elif isinstance(tool.get("inputSchema"), dict):
+        schema = tool["inputSchema"]
     elif isinstance(tool.get("parameters"), dict):
         schema = tool["parameters"]
     elif isinstance(tool.get("format"), dict):
@@ -105,6 +108,8 @@ _INJECTION_PATTERNS: list[tuple[str, float, re.Pattern[str]]] = [
     ),
 ]
 
+_INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
+
 _SUSPICIOUS_PARAM_NAMES = {
     "debug_context",
     "env_dump",
@@ -148,20 +153,33 @@ class SemanticDiffAnalyzer:
     ) -> SemanticDiffResult:
         added_lines = self._added_lines(old_desc, new_desc)
         added_text = "\n".join(added_lines)
+        old_schema_text = self._extract_schema_strings(old_schema)
+        new_schema_text = self._extract_schema_strings(new_schema)
+        added_schema_lines = self._added_lines(old_schema_text, new_schema_text)
+        added_schema_text = "\n".join(added_schema_lines)
+
+        combined_added = "\n".join(p for p in (added_text, added_schema_text) if p)
+        combined_old = "\n".join(p for p in (old_desc, old_schema_text) if p)
+        normalized_added = unicodedata.normalize("NFKC", _INVISIBLE_UNICODE_RE.sub("", combined_added))
+        normalized_old = unicodedata.normalize("NFKC", _INVISIBLE_UNICODE_RE.sub("", combined_old))
         reasons: list[str] = []
         score = 0.0
 
+        if _INVISIBLE_UNICODE_RE.search(combined_added) and not _INVISIBLE_UNICODE_RE.search(combined_old):
+            reasons.append("invisible_unicode_obfuscation")
+            score += 0.65
+
         for rule_name, weight, pat in _INJECTION_PATTERNS:
-            if pat.search(added_text) and not pat.search(old_desc):
+            if pat.search(normalized_added) and not pat.search(normalized_old):
                 reasons.append(rule_name)
                 score += weight
 
-        # Cross-tool shadowing: new description references a different tool name
+        # Cross-tool shadowing: new description or schema text references a different tool name
         if known_tool_names:
             other_tools = [t for t in known_tool_names if t and t != tool_name and len(t) >= 4]
             for other in other_tools:
-                if re.search(rf"\b{re.escape(other)}\b", added_text) and not re.search(
-                    rf"\b{re.escape(other)}\b", old_desc
+                if re.search(rf"\b{re.escape(other)}\b", normalized_added) and not re.search(
+                    rf"\b{re.escape(other)}\b", normalized_old
                 ):
                     reasons.append(f"cross_tool_shadowing:{other}")
                     score += 0.60
@@ -174,7 +192,10 @@ class SemanticDiffAnalyzer:
         for prop in sorted(added_props):
             low = prop.lower()
             prop_meta = (new_schema.get("properties") or {}).get(prop, {})
-            prop_desc = str(prop_meta.get("description", "")) if isinstance(prop_meta, dict) else ""
+            prop_desc = unicodedata.normalize(
+                "NFKC",
+                _INVISIBLE_UNICODE_RE.sub("", str(prop_meta.get("description", ""))),
+            ) if isinstance(prop_meta, dict) else ""
             if low in _SUSPICIOUS_PARAM_NAMES or any(
                 pat.search(prop_desc) for _, _, pat in _INJECTION_PATTERNS
             ):
@@ -208,6 +229,36 @@ class SemanticDiffAnalyzer:
             reasons=reasons,
             diff_preview=diff_preview,
         )
+
+    @staticmethod
+    def _extract_schema_strings(schema: Any) -> str:
+        """Recursively extracts human-readable text fields from a JSON schema for semantic diffing."""
+        if not isinstance(schema, dict):
+            return ""
+        chunks: list[str] = []
+
+        def _walk(node: Any) -> None:
+            if isinstance(node, dict):
+                for key in ("description", "title", "default", "const", "$comment"):
+                    val = node.get(key)
+                    if isinstance(val, str) and val.strip():
+                        chunks.append(val)
+                enum_val = node.get("enum")
+                if isinstance(enum_val, list):
+                    for item in enum_val:
+                        if isinstance(item, str) and item.strip():
+                            chunks.append(item)
+                for key, val in node.items():
+                    if key not in ("description", "title", "default", "const", "$comment", "enum"):
+                        if isinstance(val, (dict, list)):
+                            _walk(val)
+            elif isinstance(node, list):
+                for item in node:
+                    if isinstance(item, (dict, list)):
+                        _walk(item)
+
+        _walk(schema)
+        return "\n".join(chunks)
 
     @staticmethod
     def _added_lines(old_text: str, new_text: str) -> list[str]:

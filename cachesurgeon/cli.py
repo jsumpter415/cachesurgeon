@@ -117,6 +117,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--data-dir", type=Path, default=None, help="SQLite ledger directory.")
     sub = parser.add_subparsers(dest="command")
 
+    bench_p = sub.add_parser("bench", help="Compare direct and gateway Anthropic cache usage, cost and streaming latency.",
+                                  description="Run paired synthetic catalog lookups. Live Anthropic calls incur API charges.")
+    bench_p.add_argument("--model", default="claude-sonnet-4-6")
+    bench_p.add_argument("--pairs", type=int, default=4, help="Matched pairs including cold start (2–30).")
+    bench_p.add_argument("--workload", choices=("stable", "timestamp"), default="timestamp")
+    bench_p.add_argument("--max-cost-increase-pct", type=float, help="Exit 2 if gateway cost per task exceeds direct by this percentage.")
+    bench_p.add_argument("--json", action="store_true", help="Include every measured sample as JSON.")
+
     start_p = sub.add_parser("start", help="Launch the proxy gateway and Power-Grid Cockpit UI.")
     start_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
     start_p.add_argument("--host", default="127.0.0.1")
@@ -170,12 +178,149 @@ def build_parser() -> argparse.ArgumentParser:
     att_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
     att_p.add_argument("--json", dest="as_json", action="store_true", help="Emit machine-readable JSON.")
 
+    scan_p = sub.add_parser("scan", help="2-second offline AI Agent & MCP Exposure + Token-Tax X-Ray.")
+    scan_p.add_argument("--path", type=Path, default=Path("."), help="Repository path to scan.")
+    scan_p.add_argument("--no-home", action="store_true", help="Skip scanning user home AI/MCP configs.")
+    scan_p.add_argument("--seats", type=int, default=20, help="Team seat count for monthly context-tax projection.")
+    scan_p.add_argument("--json", dest="as_json", action="store_true", help="Emit machine-readable JSON.")
+    scan_p.add_argument("--sarif", type=Path, default=None, help="Write SARIF 2.1.0 report to file.")
+    scan_p.add_argument("--html", type=Path, default=None, help="Write standalone HTML report to file.")
+    scan_p.add_argument("--fail-on", choices=["low", "medium", "high", "critical"], default=None, help="Exit 2 if any finding meets or exceeds severity.")
+
+    bb_p = sub.add_parser("blackbox", help="Merkle Flight Recorder, Policy Time Machine, Autopilot, and Autopsy Capsules.")
+    bb_sub = bb_p.add_subparsers(dest="blackbox_cmd")
+    bb_sim = bb_sub.add_parser("simulate", help="Run deterministic counterfactual Policy Time Machine (<50ms, $0).")
+    bb_sim.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None)
+    bb_sim.add_argument("--max-session-usd", type=float, default=None)
+    bb_sim.add_argument("--json", dest="as_json", action="store_true")
+
+    bb_auto = bb_sub.add_parser("autopilot", help="Run Zero-Human Autopilot self-hardening cycle (0-FP gated).")
+    bb_auto.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None)
+    bb_auto.add_argument("--audit-only", action="store_true", help="Evaluate without mutating live policy.")
+    bb_auto.add_argument("--json", dest="as_json", action="store_true")
+
+    bb_aut = bb_sub.add_parser("autopsy", help="Export an Ed25519-signed Flight Recorder Autopsy Capsule for a session.")
+    bb_aut.add_argument("session_id", help="Session ID to autopsy.")
+    bb_aut.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None)
+    bb_aut.add_argument("--html", type=Path, default=None, help="Write standalone HTML capsule to file.")
+    bb_aut.add_argument("--json", dest="as_json", action="store_true")
+
+    bb_ver = bb_sub.add_parser("verify-chain", help="Verify Merkle SHA-256 chain integrity for a recorded session.")
+    bb_ver.add_argument("session_id", help="Session ID to verify.")
+    bb_ver.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None)
+    bb_ver.add_argument("--json", dest="as_json", action="store_true")
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "bench":
+        from cachesurgeon.bench import main as run_benchmark
+
+        return run_benchmark(args)
+
+    if args.command == "scan":
+        from cachesurgeon.sentinel.scanner import AgentExposureScanner
+
+        report = AgentExposureScanner().scan(
+            args.path,
+            include_home=not args.no_home,
+            seats=max(1, int(args.seats)),
+        )
+        if args.sarif is not None:
+            args.sarif.parent.mkdir(parents=True, exist_ok=True)
+            args.sarif.write_text(json.dumps(report.to_sarif(), indent=2), encoding="utf-8")
+        if args.html is not None:
+            args.html.parent.mkdir(parents=True, exist_ok=True)
+            args.html.write_text(report.to_html(), encoding="utf-8")
+        if getattr(args, "as_json", False):
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            grade_style = "bold green" if report.grade in ("A", "B") else ("bold yellow" if report.grade == "C" else "bold red")
+            console.print(
+                Panel(
+                    f"Exposure Grade: [{grade_style}]{report.grade}[/{grade_style}]  |  "
+                    f"Files Scanned: {len(report.files_scanned)}  |  MCP Servers: {report.mcp_servers_found}\n"
+                    f"Static Context Overhead: ~{report.static_context_tokens:,} tokens/turn  |  "
+                    f"Est. {report.seats}-Seat Tax: [yellow]${report.est_monthly_context_tax_usd:,.2f}/mo[/yellow]\n"
+                    f"Findings: {len(report.findings)}  |  Protect live sessions: [cyan]cachesurgeon start --port 8787[/cyan]",
+                    title="CacheSurgeon Scan — Offline AI Agent & MCP X-Ray",
+                    border_style="cyan",
+                )
+            )
+            if report.findings:
+                ft = Table(title="Detected Exposures (Zero Raw Secrets Printed)")
+                ft.add_column("Severity", style="bold")
+                ft.add_column("Rule", style="cyan")
+                ft.add_column("File")
+                ft.add_column("Summary")
+                for f in report.findings:
+                    ft.add_row(f.severity.upper(), f.rule_id, f.file_path, f.summary)
+                console.print(ft)
+        return 2 if report.exceeds_threshold(args.fail_on) else 0
+
+    if args.command == "blackbox":
+        from cachesurgeon.config import GuardrailPolicy
+        from cachesurgeon.sentinel.blackbox import (
+            BlackBoxAutopilot,
+            FlightRecorder,
+            PolicyTimeMachine,
+            export_autopsy_capsule,
+        )
+
+        effective_data_dir = getattr(args, "sub_data_dir", None) or args.data_dir
+        explicit_override = bool(effective_data_dir or os.environ.get("CACHESURGEON_DATA_DIR", "").strip())
+        settings_kwargs = {"data_dir": effective_data_dir.resolve()} if effective_data_dir else {}
+        settings = CacheSurgeonSettings(**settings_kwargs)
+        try:
+            runtime = _init_runtime(settings)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
+
+        if args.blackbox_cmd == "simulate":
+            cand_data = runtime.policy.model_dump()
+            if args.max_session_usd is not None:
+                cand_data["max_session_usd"] = float(args.max_session_usd)
+            cand_data["rug_pull_mode"] = "quarantine"
+            cand_data["provenance_guard_mode"] = "block"
+            cand_data["failover_on_refusal"] = True
+            res = PolicyTimeMachine(runtime.ledger).simulate_blast_radius(
+                runtime.policy, GuardrailPolicy(**cand_data)
+            )
+            print(json.dumps(res.to_dict(), indent=2))
+            return 0
+
+        if args.blackbox_cmd == "autopilot":
+            ap = BlackBoxAutopilot(runtime.ledger, runtime.sentinel_verifier)
+            res = ap.run_cycle(runtime.policy, audit_only=bool(args.audit_only))
+            print(json.dumps(res, indent=2))
+            return 0
+
+        if args.blackbox_cmd == "autopsy":
+            cap = export_autopsy_capsule(
+                session_id=args.session_id,
+                policy=runtime.policy,
+                ledger=runtime.ledger,
+                verifier=runtime.sentinel_verifier,
+                org_name=runtime.settings.org_name,
+            )
+            if args.html is not None:
+                args.html.parent.mkdir(parents=True, exist_ok=True)
+                args.html.write_text(cap["html"], encoding="utf-8")
+            out = {k: v for k, v in cap.items() if k != "html"}
+            print(json.dumps(out, indent=2))
+            return 0
+
+        if args.blackbox_cmd == "verify-chain":
+            res = FlightRecorder(runtime.ledger).verify_session_chain(args.session_id)
+            print(json.dumps(res, indent=2))
+            return 0 if res["valid"] else 1
+
+        parser.parse_args(["blackbox", "--help"])
+        return 0
 
     effective_data_dir = getattr(args, "sub_data_dir", None) or args.data_dir
     explicit_override = bool(effective_data_dir or os.environ.get("CACHESURGEON_DATA_DIR", "").strip())

@@ -804,6 +804,105 @@ function bindEvents() {
     });
   }
 
+  // --- BlackBox Time Machine, Autopilot, Rollback & Merkle Chain Controls ---
+  const bbStatusTag = document.getElementById("bb-status-tag");
+  const bbTurns = document.getElementById("bb-turns");
+  const bbBenignFp = document.getElementById("bb-benign-fp");
+  const bbThreats = document.getElementById("bb-threats");
+  const bbOutput = document.getElementById("bb-output");
+  const bbSimBtn = document.getElementById("bb-simulate-btn");
+  const bbAutoBtn = document.getElementById("bb-autopilot-btn");
+  const bbRollbackBtn = document.getElementById("bb-rollback-btn");
+  const bbVerifyBtn = document.getElementById("bb-verify-chain-btn");
+
+  function renderBlackBoxDiff(diff, label, payloadObj) {
+    if (diff) {
+      if (bbTurns) bbTurns.textContent = String(diff.total_turns_replayed ?? 0);
+      if (bbBenignFp) bbBenignFp.textContent = String(diff.benign_turns_interrupted ?? 0);
+      if (bbThreats) bbThreats.textContent = String(diff.threats_would_block ?? 0);
+    }
+    if (bbStatusTag && label) bbStatusTag.textContent = label;
+    if (bbOutput) bbOutput.textContent = JSON.stringify(payloadObj, null, 2);
+  }
+
+  if (bbSimBtn) {
+    bbSimBtn.addEventListener("click", async () => {
+      bbSimBtn.disabled = true;
+      try {
+        const res = await fetch("/api/blackbox/simulate", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({
+            rug_pull_mode: "quarantine",
+            provenance_guard_mode: "block",
+            failover_on_refusal: true,
+          }),
+        });
+        const data = await res.json();
+        renderBlackBoxDiff(data, data.safe_to_auto_apply ? "SAFE (0 FP)" : "REVIEW", data);
+      } catch (err) {
+        if (bbOutput) bbOutput.textContent = `Time Machine error: ${err}`;
+      } finally {
+        bbSimBtn.disabled = false;
+      }
+    });
+  }
+
+  if (bbAutoBtn) {
+    bbAutoBtn.addEventListener("click", async () => {
+      bbAutoBtn.disabled = true;
+      try {
+        const res = await fetch("/api/blackbox/autopilot", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({}),
+        });
+        const data = await res.json();
+        renderBlackBoxDiff(data.blast_radius, data.applied ? "APPLIED" : "NO-OP / GATED", data);
+      } catch (err) {
+        if (bbOutput) bbOutput.textContent = `Autopilot error: ${err}`;
+      } finally {
+        bbAutoBtn.disabled = false;
+      }
+    });
+  }
+
+  if (bbRollbackBtn) {
+    bbRollbackBtn.addEventListener("click", async () => {
+      bbRollbackBtn.disabled = true;
+      try {
+        const res = await fetch("/api/blackbox/rollback", {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        const data = await res.json();
+        renderBlackBoxDiff(null, data.rolled_back ? "ROLLED BACK" : "NO HISTORY", data);
+      } catch (err) {
+        if (bbOutput) bbOutput.textContent = `Rollback error: ${err}`;
+      } finally {
+        bbRollbackBtn.disabled = false;
+      }
+    });
+  }
+
+  if (bbVerifyBtn) {
+    bbVerifyBtn.addEventListener("click", async () => {
+      bbVerifyBtn.disabled = true;
+      try {
+        const sid = encodeURIComponent(state.selectedSession || "default");
+        const res = await fetch(`/api/blackbox/verify-chain/${sid}`, {
+          headers: authHeaders(),
+        });
+        const data = await res.json();
+        renderBlackBoxDiff(null, data.valid ? "MERKLE VALID" : "TAMPERED", data);
+      } catch (err) {
+        if (bbOutput) bbOutput.textContent = `Merkle verify error: ${err}`;
+      } finally {
+        bbVerifyBtn.disabled = false;
+      }
+    });
+  }
+
   els.policyForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const policy = {

@@ -223,6 +223,7 @@ class GuardrailPolicy(BaseModel):
     governance_profile: GovernanceProfile = "standard"
     failover_on_refusal: bool = True
     refusal_fallback_model: str = ""
+    autopilot_enabled: bool = False
 
 
 def detect_legacy_data_dir(package_root: Path | None = None) -> Path | None:

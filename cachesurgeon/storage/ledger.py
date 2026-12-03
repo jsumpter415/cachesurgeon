@@ -74,12 +74,15 @@ class TelemetryLedger:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, timeout=15.0, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout = 15000")
         conn.row_factory = sqlite3.Row
         return conn
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS requests (
@@ -161,6 +164,36 @@ class TelemetryLedger:
                     passed INTEGER NOT NULL DEFAULT 0,
                     receipt_token TEXT NOT NULL DEFAULT '',
                     details_json TEXT NOT NULL DEFAULT '{}'
+                );
+
+                CREATE TABLE IF NOT EXISTS flight_recorder_turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    seq INTEGER NOT NULL,
+                    request_id INTEGER NOT NULL DEFAULT 0,
+                    model TEXT NOT NULL DEFAULT '',
+                    prefix_hash TEXT NOT NULL DEFAULT '',
+                    policy_hash TEXT NOT NULL DEFAULT '',
+                    actual_cost_usd REAL NOT NULL DEFAULT 0.0,
+                    saved_usd REAL NOT NULL DEFAULT 0.0,
+                    secrets_redacted INTEGER NOT NULL DEFAULT 0,
+                    tools_blocked INTEGER NOT NULL DEFAULT 0,
+                    breaker_action TEXT NOT NULL DEFAULT 'allow',
+                    failover_reason TEXT NOT NULL DEFAULT '',
+                    prev_hash TEXT NOT NULL,
+                    turn_hash TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS autopilot_history (
+                    event_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    prev_policy_json TEXT NOT NULL,
+                    new_policy_json TEXT NOT NULL,
+                    blast_radius_json TEXT NOT NULL DEFAULT '{}',
+                    receipt_token TEXT NOT NULL DEFAULT '',
+                    rolled_back INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS issued_licenses (
@@ -952,6 +985,141 @@ class TelemetryLedger:
             "by_repo": by_repo,
         }
 
+    def append_flight_turn_atomic(
+        self,
+        session_id: str,
+        build_record: Any,
+    ) -> dict[str, Any]:
+        """Atomically reads previous turn hash, builds the next Merkle link, and inserts under BEGIN IMMEDIATE."""
+        with self._lock:
+            conn = self._connect()
+            conn.isolation_level = None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT seq, turn_hash FROM flight_recorder_turns WHERE session_id = ? ORDER BY seq DESC, id DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                prev_hash = str(row["turn_hash"]) if row is not None else ("0" * 64)
+                next_seq = (int(row["seq"]) + 1) if row is not None else 1
+                rec = build_record(prev_hash, next_seq)
+                conn.execute(
+                    """
+                    INSERT INTO flight_recorder_turns (
+                        created_at, session_id, seq, request_id, model, prefix_hash,
+                        policy_hash, actual_cost_usd, saved_usd, secrets_redacted,
+                        tools_blocked, breaker_action, failover_reason, prev_hash, turn_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rec.get("created_at") or _utc_now(),
+                        str(rec.get("session_id") or "default"),
+                        int(rec.get("seq") or next_seq),
+                        int(rec.get("request_id") or 0),
+                        str(rec.get("model") or ""),
+                        str(rec.get("prefix_hash") or ""),
+                        str(rec.get("policy_hash") or ""),
+                        float(rec.get("actual_cost_usd") or 0.0),
+                        float(rec.get("saved_usd") or 0.0),
+                        int(rec.get("secrets_redacted") or 0),
+                        int(rec.get("tools_blocked") or 0),
+                        str(rec.get("breaker_action") or "allow"),
+                        str(rec.get("failover_reason") or ""),
+                        str(rec.get("prev_hash") or prev_hash),
+                        str(rec.get("turn_hash") or ""),
+                    ),
+                )
+                conn.execute("COMMIT")
+                return rec
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+
+    def record_flight_turn(self, rec: dict[str, Any]) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO flight_recorder_turns (
+                    created_at, session_id, seq, request_id, model, prefix_hash,
+                    policy_hash, actual_cost_usd, saved_usd, secrets_redacted,
+                    tools_blocked, breaker_action, failover_reason, prev_hash, turn_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec.get("created_at") or _utc_now(),
+                    str(rec.get("session_id") or "default"),
+                    int(rec.get("seq") or 1),
+                    int(rec.get("request_id") or 0),
+                    str(rec.get("model") or ""),
+                    str(rec.get("prefix_hash") or ""),
+                    str(rec.get("policy_hash") or ""),
+                    float(rec.get("actual_cost_usd") or 0.0),
+                    float(rec.get("saved_usd") or 0.0),
+                    int(rec.get("secrets_redacted") or 0),
+                    int(rec.get("tools_blocked") or 0),
+                    str(rec.get("breaker_action") or "allow"),
+                    str(rec.get("failover_reason") or ""),
+                    str(rec.get("prev_hash") or ""),
+                    str(rec.get("turn_hash") or ""),
+                ),
+            )
+
+    def latest_flight_turn(self, session_id: str) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM flight_recorder_turns WHERE session_id = ? ORDER BY seq DESC, id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_flight_turns(self, session_id: str) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM flight_recorder_turns WHERE session_id = ? ORDER BY seq ASC, id ASC",
+                (session_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_autopilot_event(self, rec: dict[str, Any]) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO autopilot_history (
+                    event_id, created_at, action, prev_policy_json,
+                    new_policy_json, blast_radius_json, receipt_token, rolled_back
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(rec["event_id"]),
+                    rec.get("created_at") or _utc_now(),
+                    str(rec.get("action") or "auto_hardened"),
+                    str(rec.get("prev_policy_json") or "{}"),
+                    str(rec.get("new_policy_json") or "{}"),
+                    str(rec.get("blast_radius_json") or "{}"),
+                    str(rec.get("receipt_token") or ""),
+                    int(rec.get("rolled_back") or 0),
+                ),
+            )
+
+    def latest_active_autopilot_event(self) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM autopilot_history WHERE rolled_back = 0 ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def mark_autopilot_rolled_back(self, event_id: str) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE autopilot_history SET rolled_back = 1 WHERE event_id = ?",
+                (event_id,),
+            )
+
     def clear_all(self) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM requests")
@@ -959,3 +1127,5 @@ class TelemetryLedger:
             conn.execute("DELETE FROM tool_pins")
             conn.execute("DELETE FROM sentinel_findings")
             conn.execute("DELETE FROM sentinel_verifications")
+            conn.execute("DELETE FROM flight_recorder_turns")
+            conn.execute("DELETE FROM autopilot_history")
