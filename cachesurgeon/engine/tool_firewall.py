@@ -72,6 +72,34 @@ def _format_blocked_notice(name: str, rule: str, severity: str) -> str:
     )
 
 
+def _make_responses_blocked_message_item(
+    item_id: str, name: str, rule: str, severity: str
+) -> dict[str, Any]:
+    return {
+        "id": f"msg_cs_blocked_{item_id}",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [
+            {
+                "type": "output_text",
+                "text": _format_blocked_notice(name, rule, severity),
+                "annotations": [],
+            }
+        ],
+    }
+
+
+def _extract_responses_item_args(item: dict[str, Any]) -> str:
+    itype = str(item.get("type") or "")
+    raw = item.get("arguments") if itype == "function_call" else item.get("input")
+    if isinstance(raw, str):
+        return _normalize_args_for_inspection(raw)
+    if raw is None:
+        return "{}" if itype == "function_call" else ""
+    return json.dumps(raw, ensure_ascii=False)
+
+
 def _detect_eol(lines: list[str]) -> str:
     for line in lines:
         if line.endswith("\r\n"):
@@ -101,6 +129,7 @@ class ToolCallFirewall:
         provider: str = "openai",
         mode: str = "block",  # off | audit | block
         extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
+        api_style: str | None = None,
     ) -> tuple[dict[str, Any], ToolFirewallReport]:
         if mode == "off" or not isinstance(response_json, dict):
             return response_json, ToolFirewallReport()
@@ -142,6 +171,37 @@ class ToolCallFirewall:
                     out["content"] = new_content
                     if out.get("stop_reason") == "tool_use":
                         out["stop_reason"] = "end_turn"
+            return out, ToolFirewallReport(blocked=blocked, inspected_count=inspected)
+
+        if api_style == "responses" or ("output" in out and "choices" not in out):
+            output_items = out.get("output")
+            if isinstance(output_items, list):
+                new_output: list[Any] = []
+                for item in output_items:
+                    if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+                        inspected += 1
+                        name = str(item.get("name", ""))
+                        args_str = _extract_responses_item_args(item)
+                        hit = self.inspect_tool_call(name, args_str, extra_inspector=extra_inspector)
+                        if hit:
+                            rule, sev = hit
+                            blocked.append(
+                                BlockedToolCall(
+                                    tool_name=name,
+                                    rule=rule,
+                                    severity=sev,
+                                    preview=args_str[:160],
+                                )
+                            )
+                            if mode == "block":
+                                item_id = str(item.get("id") or item.get("call_id") or inspected)
+                                new_output.append(
+                                    _make_responses_blocked_message_item(item_id, name, rule, sev)
+                                )
+                                continue
+                    new_output.append(item)
+                if mode == "block" and blocked:
+                    out["output"] = new_output
             return out, ToolFirewallReport(blocked=blocked, inspected_count=inspected)
 
         # OpenAI / Ollama / compatible schema
@@ -190,13 +250,13 @@ class ToolCallFirewall:
 
 
 class StreamToolCallGuard:
-    """Inspects Anthropic & OpenAI SSE streams without delaying text deltas.
+    """Inspects Anthropic, OpenAI Chat, & OpenAI Responses SSE streams without delaying text deltas.
 
     - Plain text deltas pass through immediately (0ms added TTFT).
-    - Tool blocks (Anthropic content_block_start type=tool_use / OpenAI delta.tool_calls)
-      are buffered until block stop / finish_reason, inspected via ToolCallFirewall AND
-      an optional extra_inspector callback, and either released intact or replaced
-      with a safe blocked-execution text notice.
+    - Tool blocks (Anthropic content_block_start type=tool_use, OpenAI delta.tool_calls,
+      and Responses output_item.added function_call/custom_tool_call) are buffered until
+      completion, inspected via ToolCallFirewall AND extra_inspector, and either released
+      intact or replaced with a safe blocked-execution text notice.
     """
 
     def __init__(
@@ -205,11 +265,13 @@ class StreamToolCallGuard:
         provider: str,
         mode: str = "block",
         extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
+        api_style: str | None = None,
     ) -> None:
         self._firewall = firewall
         self._provider = provider
         self._mode = mode
         self._extra_inspector = extra_inspector
+        self._api_style = api_style or ("messages" if provider == "anthropic" else "chat_completions")
         self._report = ToolFirewallReport()
 
         # Anthropic SSE state
@@ -222,11 +284,20 @@ class StreamToolCallGuard:
         self._anthropic_buffer: list[str] = []
         self._anthropic_blocked_any: bool = False
 
-        # OpenAI SSE state
+        # OpenAI Chat Completions SSE state
         self._openai_buffering: bool = False
         self._openai_buffer: list[str] = []
         self._openai_calls: dict[int, dict[str, str]] = {}
         self._openai_meta: dict[str, Any] = {}
+
+        # OpenAI Responses SSE state
+        self._resp_pending_event_line: str | None = None
+        self._resp_suppress_next_blank: bool = False
+        self._resp_pending_tool_buf_key: str | None = None
+        self._resp_active_tools: dict[str, dict[str, Any]] = {}
+        self._resp_index_to_id: dict[int, str] = {}
+        self._resp_inspected_items: dict[str, dict[str, Any] | None] = {}
+        self._resp_seq: int = 0
 
     @property
     def report(self) -> ToolFirewallReport:
@@ -237,6 +308,8 @@ class StreamToolCallGuard:
             return [raw_line]
         if self._provider == "anthropic":
             return self._feed_anthropic_line(raw_line)
+        if self._api_style == "responses":
+            return self._feed_responses_line(raw_line)
         return self._feed_openai_line(raw_line)
 
     def flush(self) -> list[str]:
@@ -250,6 +323,8 @@ class StreamToolCallGuard:
                 out.append(self._pending_event_line)
                 self._pending_event_line = None
             return out
+        if self._api_style == "responses":
+            return self._flush_responses()
         if self._openai_buffering:
             return self._finalize_openai_tool_calls(trailing_sep=False)
         return []
@@ -536,3 +611,456 @@ class StreamToolCallGuard:
         if trailing_sep:
             out.append(eol)
         return out
+
+    # ------------------------------------------------------------------
+    # OpenAI Responses SSE state machine
+    # ------------------------------------------------------------------
+
+    def _release_resp_pending_and(self, raw_line: str) -> list[str]:
+        if self._resp_pending_event_line is not None:
+            pending = self._resp_pending_event_line
+            self._resp_pending_event_line = None
+            return [pending, raw_line]
+        return [raw_line]
+
+    def _lookup_resp_active(
+        self, item_id: str | None = None, output_index: Any = None
+    ) -> dict[str, Any] | None:
+        if item_id and item_id in self._resp_active_tools:
+            return self._resp_active_tools[item_id]
+        if output_index is not None:
+            mapped = self._resp_index_to_id.get(int(output_index))
+            if mapped and mapped in self._resp_active_tools:
+                return self._resp_active_tools[mapped]
+        return None
+
+    def _flush_responses(self) -> list[str]:
+        # Discard all uninspected partial calls on stream interruption/truncation
+        self._resp_active_tools.clear()
+        self._resp_index_to_id.clear()
+        self._resp_pending_tool_buf_key = None
+        self._resp_suppress_next_blank = False
+        if self._resp_pending_event_line is not None:
+            pending = self._resp_pending_event_line
+            self._resp_pending_event_line = None
+            # Only flush pending non-tool event lines
+            if not any(
+                tag in pending
+                for tag in (
+                    "function_call",
+                    "custom_tool_call",
+                    "output_item.added",
+                    "output_item.done",
+                )
+            ):
+                return [pending]
+        return []
+
+    def _record_resp_inspection(
+        self,
+        *,
+        item_id: str,
+        call_id: str,
+        name: str,
+        args_str: str,
+    ) -> dict[str, Any] | None:
+        """Inspects one Responses tool item once and returns replacement message item if blocked in block mode."""
+        self._report.inspected_count += 1
+        hit = self._firewall.inspect_tool_call(name, args_str, extra_inspector=self._extra_inspector)
+        replacement: dict[str, Any] | None = None
+        if hit is not None:
+            rule, sev = hit
+            self._report.blocked.append(
+                BlockedToolCall(
+                    tool_name=name,
+                    rule=rule,
+                    severity=sev,
+                    preview=args_str[:160],
+                )
+            )
+            if self._mode == "block":
+                replacement = _make_responses_blocked_message_item(item_id, name, rule, sev)
+        if item_id:
+            self._resp_inspected_items[item_id] = replacement
+        if call_id:
+            self._resp_inspected_items[call_id] = replacement
+        return replacement
+
+    def _emit_resp_blocked_sse(
+        self,
+        *,
+        replacement: dict[str, Any],
+        output_index: int,
+        eol: str,
+        used_named_events: bool,
+    ) -> list[str]:
+        msg_id = str(replacement["id"])
+        notice = str(replacement["content"][0]["text"])
+        empty_part = {"type": "output_text", "text": "", "annotations": []}
+        full_part = {"type": "output_text", "text": notice, "annotations": []}
+
+        events: list[tuple[str, dict[str, Any]]] = [
+            (
+                "response.output_item.added",
+                {
+                    "type": "response.output_item.added",
+                    "output_index": output_index,
+                    "item": {
+                        "id": msg_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "in_progress",
+                        "content": [],
+                    },
+                },
+            ),
+            (
+                "response.content_part.added",
+                {
+                    "type": "response.content_part.added",
+                    "item_id": msg_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "part": empty_part,
+                },
+            ),
+            (
+                "response.output_text.delta",
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": msg_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "delta": notice,
+                    "logprobs": [],
+                },
+            ),
+            (
+                "response.output_text.done",
+                {
+                    "type": "response.output_text.done",
+                    "item_id": msg_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "text": notice,
+                    "logprobs": [],
+                },
+            ),
+            (
+                "response.content_part.done",
+                {
+                    "type": "response.content_part.done",
+                    "item_id": msg_id,
+                    "output_index": output_index,
+                    "content_index": 0,
+                    "part": full_part,
+                },
+            ),
+            (
+                "response.output_item.done",
+                {
+                    "type": "response.output_item.done",
+                    "output_index": output_index,
+                    "item": replacement,
+                },
+            ),
+        ]
+
+        out: list[str] = []
+        for idx, (ev_name, payload) in enumerate(events):
+            self._resp_seq += 1
+            payload["sequence_number"] = self._resp_seq
+            if used_named_events:
+                out.append(f"event: {ev_name}{eol}")
+            out.append(f"data: {json.dumps(payload, ensure_ascii=False)}{eol}")
+            if idx < len(events) - 1:
+                out.append(eol)
+        return out
+
+    def _finalize_responses_tool_item(self, entry: dict[str, Any]) -> list[str]:
+        item_id = str(entry["item_id"])
+        call_id = str(entry.get("call_id") or "")
+        out_idx = int(entry.get("output_index", 0))
+        name = str(entry.get("name") or "")
+        buf = entry["lines"]
+        final_item = entry.get("final_item")
+
+        if isinstance(final_item, dict):
+            raw_final = (
+                final_item.get("arguments")
+                if entry.get("item_type") == "function_call"
+                else final_item.get("input")
+            )
+            if raw_final not in (None, ""):
+                raw_args = str(raw_final)
+            elif entry.get("done_args") is not None:
+                raw_args = str(entry["done_args"])
+            elif entry.get("deltas"):
+                raw_args = "".join(entry["deltas"])
+            else:
+                raw_args = str(entry.get("initial_args") or "")
+        elif entry.get("done_args") is not None:
+            raw_args = str(entry["done_args"])
+        elif entry.get("deltas"):
+            raw_args = "".join(entry["deltas"])
+        else:
+            raw_args = str(entry.get("initial_args") or "")
+
+        args_str = _normalize_args_for_inspection(raw_args)
+        replacement = self._record_resp_inspection(
+            item_id=item_id,
+            call_id=call_id,
+            name=name,
+            args_str=args_str,
+        )
+        if replacement is None:
+            return buf
+
+        eol = _detect_eol(buf) or str(entry.get("eol") or "\n")
+        return self._emit_resp_blocked_sse(
+            replacement=replacement,
+            output_index=out_idx,
+            eol=eol,
+            used_named_events=bool(entry.get("used_named_events")),
+        )
+
+    def _sanitize_terminal_snapshot(self, parsed: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        resp_obj = parsed.get("response")
+        if not isinstance(resp_obj, dict):
+            return parsed, False
+        output_items = resp_obj.get("output")
+        if not isinstance(output_items, list):
+            return parsed, False
+
+        changed = False
+        new_output: list[Any] = []
+        for idx, item in enumerate(output_items):
+            if not isinstance(item, dict) or item.get("type") not in ("function_call", "custom_tool_call"):
+                new_output.append(item)
+                continue
+
+            item_id = str(item.get("id") or "")
+            call_id = str(item.get("call_id") or "")
+            lookup_key = item_id if item_id in self._resp_inspected_items else (
+                call_id if call_id in self._resp_inspected_items else None
+            )
+            if lookup_key is not None:
+                replacement = self._resp_inspected_items[lookup_key]
+                if replacement is not None:
+                    new_output.append(replacement)
+                    changed = True
+                else:
+                    new_output.append(item)
+                continue
+
+            # Tool call first seen (or previously unfinalized) in terminal snapshot
+            active = self._resp_active_tools.pop(item_id, None) if item_id else None
+            if active is not None and active.get("output_index") is not None:
+                self._resp_index_to_id.pop(int(active["output_index"]), None)
+
+            eff_id = item_id or call_id or f"term_{idx}"
+            name = str(item.get("name") or (active.get("name") if active else "") or "")
+            args_str = _extract_responses_item_args(item)
+            if not args_str and active is not None and active.get("deltas"):
+                args_str = _normalize_args_for_inspection("".join(active["deltas"]))
+
+            replacement = self._record_resp_inspection(
+                item_id=eff_id,
+                call_id=call_id,
+                name=name,
+                args_str=args_str,
+            )
+            if replacement is not None:
+                new_output.append(replacement)
+                changed = True
+            else:
+                new_output.append(item)
+
+        # Any uncompleted partial active tools not present in terminal snapshot are discarded
+        self._resp_active_tools.clear()
+        self._resp_index_to_id.clear()
+        self._resp_pending_tool_buf_key = None
+
+        if not changed:
+            return parsed, False
+        rewritten = copy.deepcopy(parsed)
+        rewritten["response"]["output"] = new_output
+        return rewritten, True
+
+    def _feed_responses_line(self, raw_line: str) -> list[str]:
+        stripped = raw_line.strip()
+
+        if stripped == "data: [DONE]":
+            self._resp_active_tools.clear()
+            self._resp_index_to_id.clear()
+            self._resp_pending_tool_buf_key = None
+            self._resp_suppress_next_blank = False
+            return self._release_resp_pending_and(raw_line)
+
+        if not stripped:
+            if self._resp_suppress_next_blank:
+                self._resp_suppress_next_blank = False
+                buf_key = self._resp_pending_tool_buf_key
+                self._resp_pending_tool_buf_key = None
+                if buf_key and buf_key in self._resp_active_tools:
+                    self._resp_active_tools[buf_key]["lines"].append(raw_line)
+                return []
+            return self._release_resp_pending_and(raw_line)
+
+        if stripped.startswith(":"):
+            return [raw_line]
+
+        if stripped.startswith("event:"):
+            emitted: list[str] = []
+            if self._resp_pending_event_line is not None:
+                emitted.append(self._resp_pending_event_line)
+            self._resp_pending_event_line = raw_line
+            return emitted
+
+        if not stripped.startswith("data:"):
+            return self._release_resp_pending_and(raw_line)
+
+        payload_str = stripped[5:].strip()
+        try:
+            parsed = json.loads(payload_str)
+        except json.JSONDecodeError:
+            return self._release_resp_pending_and(raw_line)
+
+        if not isinstance(parsed, dict):
+            return self._release_resp_pending_and(raw_line)
+
+        if isinstance(parsed.get("sequence_number"), int):
+            self._resp_seq = max(self._resp_seq, parsed["sequence_number"])
+
+        ev_type = str(parsed.get("type") or "")
+
+        if ev_type == "response.output_item.added":
+            item = parsed.get("item")
+            out_idx = parsed.get("output_index")
+            if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+                item_type = str(item.get("type"))
+                item_id = str(
+                    item.get("id")
+                    or (f"idx_{out_idx}" if out_idx is not None else f"item_{len(self._resp_active_tools)}")
+                )
+                lines: list[str] = []
+                used_named = self._resp_pending_event_line is not None
+                if self._resp_pending_event_line is not None:
+                    lines.append(self._resp_pending_event_line)
+                    self._resp_pending_event_line = None
+                lines.append(raw_line)
+                initial_raw = item.get("arguments") if item_type == "function_call" else item.get("input")
+                self._resp_active_tools[item_id] = {
+                    "item_id": item_id,
+                    "item_type": item_type,
+                    "output_index": int(out_idx) if out_idx is not None else 0,
+                    "call_id": str(item.get("call_id") or ""),
+                    "name": str(item.get("name") or ""),
+                    "initial_args": str(initial_raw or ""),
+                    "deltas": [],
+                    "done_args": None,
+                    "lines": lines,
+                    "used_named_events": used_named,
+                    "eol": _detect_eol(lines) or "\n",
+                }
+                if out_idx is not None:
+                    self._resp_index_to_id[int(out_idx)] = item_id
+                self._resp_suppress_next_blank = True
+                self._resp_pending_tool_buf_key = item_id
+                return []
+            return self._release_resp_pending_and(raw_line)
+
+        if ev_type in (
+            "response.function_call_arguments.delta",
+            "response.custom_tool_call_input.delta",
+            "response.function_call_arguments.done",
+            "response.custom_tool_call_input.done",
+        ):
+            item_id = str(parsed.get("item_id") or "")
+            out_idx = parsed.get("output_index")
+            entry = self._lookup_resp_active(item_id=item_id, output_index=out_idx)
+            if entry is None:
+                eff_id = item_id or (f"idx_{out_idx}" if out_idx is not None else f"item_{len(self._resp_active_tools)}")
+                itype = "custom_tool_call" if "custom_tool_call" in ev_type else "function_call"
+                entry = {
+                    "item_id": eff_id,
+                    "item_type": itype,
+                    "output_index": int(out_idx) if out_idx is not None else 0,
+                    "call_id": "",
+                    "name": str(parsed.get("name") or ""),
+                    "initial_args": "",
+                    "deltas": [],
+                    "done_args": None,
+                    "lines": [],
+                    "used_named_events": self._resp_pending_event_line is not None,
+                    "eol": "\n",
+                }
+                self._resp_active_tools[eff_id] = entry
+                if out_idx is not None:
+                    self._resp_index_to_id[int(out_idx)] = eff_id
+
+            if self._resp_pending_event_line is not None:
+                entry["lines"].append(self._resp_pending_event_line)
+                entry["used_named_events"] = True
+                self._resp_pending_event_line = None
+            entry["lines"].append(raw_line)
+            if ev_type.endswith(".delta"):
+                entry["deltas"].append(str(parsed.get("delta") or ""))
+            else:
+                done_val = parsed.get("arguments") if "arguments" in parsed else parsed.get("input")
+                if done_val is not None:
+                    entry["done_args"] = str(done_val)
+                if parsed.get("name"):
+                    entry["name"] = str(parsed["name"])
+            self._resp_suppress_next_blank = True
+            self._resp_pending_tool_buf_key = entry["item_id"]
+            return []
+
+        if ev_type == "response.output_item.done":
+            item = parsed.get("item")
+            out_idx = parsed.get("output_index")
+            if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+                item_id = str(item.get("id") or "")
+                entry = self._lookup_resp_active(item_id=item_id, output_index=out_idx)
+                if entry is not None:
+                    self._resp_active_tools.pop(entry["item_id"], None)
+                    self._resp_index_to_id.pop(int(entry["output_index"]), None)
+                else:
+                    eff_id = item_id or (f"idx_{out_idx}" if out_idx is not None else "item_done")
+                    entry = {
+                        "item_id": eff_id,
+                        "item_type": str(item.get("type")),
+                        "output_index": int(out_idx) if out_idx is not None else 0,
+                        "call_id": str(item.get("call_id") or ""),
+                        "name": str(item.get("name") or ""),
+                        "initial_args": "",
+                        "deltas": [],
+                        "done_args": None,
+                        "lines": [],
+                        "used_named_events": self._resp_pending_event_line is not None,
+                        "eol": _detect_eol([raw_line]) or "\n",
+                    }
+                if self._resp_pending_event_line is not None:
+                    entry["lines"].append(self._resp_pending_event_line)
+                    entry["used_named_events"] = True
+                    self._resp_pending_event_line = None
+                entry["lines"].append(raw_line)
+                if item.get("name"):
+                    entry["name"] = str(item["name"])
+                if item.get("call_id"):
+                    entry["call_id"] = str(item["call_id"])
+                entry["final_item"] = item
+                self._resp_pending_tool_buf_key = None
+                self._resp_suppress_next_blank = False
+                return self._finalize_responses_tool_item(entry)
+            return self._release_resp_pending_and(raw_line)
+
+        if ev_type in ("response.completed", "response.incomplete", "response.failed"):
+            rewritten, changed = self._sanitize_terminal_snapshot(parsed)
+            if changed:
+                eol = _detect_eol([raw_line]) or "\n"
+                new_line = f"data: {json.dumps(rewritten, ensure_ascii=False)}{eol}"
+                return self._release_resp_pending_and(new_line)
+            return self._release_resp_pending_and(raw_line)
+
+        return self._release_resp_pending_and(raw_line)

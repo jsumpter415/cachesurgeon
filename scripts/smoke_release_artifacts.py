@@ -95,6 +95,46 @@ def _start_mock_server(provider: str) -> tuple[ThreadingHTTPServer, MockRecorder
             model = str(body.get("model") or "unknown")
             is_stream = bool(body.get("stream"))
 
+            if parsed.path == "/v1/responses" and provider in ("openai", "ollama"):
+                text = f"{provider} responses ok"
+                part = {"type": "output_text", "text": text, "annotations": []}
+                message = {"id": "msg_smoke", "type": "message", "role": "assistant",
+                           "status": "completed", "content": [part]}
+                response = {"id": "resp_smoke", "object": "response", "created_at": 1700000000,
+                            "model": model, "status": "completed", "output": [message],
+                            "usage": {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 60},
+                                      "output_tokens": 4, "total_tokens": 104}}
+                if is_stream:
+                    item = {"output_index": 0, "item_id": message["id"]}
+                    content = {**item, "content_index": 0}
+                    events = [
+                        ("response.created", {"response": {**response, "status": "in_progress", "output": [], "usage": None}}),
+                        ("response.output_item.added", {"output_index": 0, "item": {**message, "status": "in_progress", "content": []}}),
+                        ("response.content_part.added", {**content, "part": {**part, "text": ""}}),
+                        ("response.output_text.delta", {**content, "delta": text}),
+                        ("response.output_text.done", {**content, "text": text}),
+                        ("response.content_part.done", {**content, "part": part}),
+                        ("response.output_item.done", {"output_index": 0, "item": message}),
+                        ("response.completed", {"response": response}),
+                    ]
+                    frames = []
+                    for seq, (name, fields) in enumerate(events):
+                        event = {"type": name, "sequence_number": seq, **fields}
+                        frames.append(f"event: {name}\ndata: {json.dumps(event)}\n\n")
+                    self._send_bytes(200, "text/event-stream", "".join(frames).encode())
+                else:
+                    self._send_bytes(200, "application/json", json.dumps(response).encode())
+                return
+
+            if provider == "anthropic" and parsed.path == "/v1/messages/count_tokens":
+                self._send_bytes(200, "application/json", b'{"input_tokens":42}')
+                return
+
+            if provider == "anthropic" and model == "smoke-rate-limited":
+                self._send_bytes(429, "application/json", b'{"type":"error","error":{"type":"rate_limit_error","message":"retry later"}}',
+                                 {"Retry-After": "7"})
+                return
+
             if provider == "anthropic":
                 if is_stream:
                     events = [
@@ -118,6 +158,7 @@ def _start_mock_server(provider: str) -> tuple[ThreadingHTTPServer, MockRecorder
                                 },
                             },
                         ),
+                        ("ping", {"type": "ping"}),
                         (
                             "content_block_start",
                             {
@@ -222,8 +263,10 @@ def _start_mock_server(provider: str) -> tuple[ThreadingHTTPServer, MockRecorder
             ).encode("utf-8")
             self._send_bytes(200, "application/json", payload)
 
-        def _send_bytes(self, code: int, content_type: str, data: bytes) -> None:
+        def _send_bytes(self, code: int, content_type: str, data: bytes, headers: dict[str, str] | None = None) -> None:
             self.send_response(code)
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Connection", "close")
@@ -589,6 +632,41 @@ def _verify_provider_sdks(
         assert req["path"] == "/v1/chat/completions"
         assert req["query"] == ""
         assert "x-api-key" not in req["headers"]
+
+    def metrics() -> dict[str, Any]:
+        with urllib.request.urlopen(f"{base_url}/api/metrics", timeout=5) as resp:
+            return json.load(resp)["summary"]
+
+    before = metrics()
+    clear_all()
+    for client, model, upstream in ((oa, "gpt-5.4-mini", "openai"), (ol, "ollama:smollm2:1.7b", "ollama")):
+        assert client.responses.create(model=model, input="hello").output_text == f"{upstream} responses ok"
+        with client.responses.stream(model=model, input="hello stream") as stream:
+            assert stream.get_final_response().output_text == f"{upstream} responses ok"
+    for recorder in (openai_rec, ollama_rec):
+        requests = recorder.snapshot()
+        assert [r["path"] for r in requests] == ["/v1/responses"] * 2
+        for req in requests:
+            if recorder is ollama_rec:
+                assert req["body"]["model"] == "smollm2:1.7b"
+                assert "authorization" not in req["headers"] and "x-api-key" not in req["headers"]
+            else:
+                assert req["body"]["model"] == "gpt-5.4-mini"
+    assert not anthropic_rec.snapshot()
+    after = metrics()
+    assert after["total_prompt_tokens"] - before["total_prompt_tokens"] == 400
+    assert after["total_cached_tokens"] - before["total_cached_tokens"] == 240
+
+    count = ant.messages.count_tokens(model="claude-sonnet-4-6", messages=[{"role": "user", "content": "count me"}])
+    assert count.input_tokens == 42
+    assert metrics()["total_requests"] == after["total_requests"]
+    try:
+        ant.with_options(max_retries=0).messages.create(model="smoke-rate-limited", max_tokens=10,
+            messages=[{"role": "user", "content": "rate limit smoke"}], stream=True)
+    except anthropic.RateLimitError as exc:
+        assert exc.response.headers["retry-after"] == "7"
+    else:
+        raise AssertionError("Expected upstream streaming rate limit")
 
 
 def _smoke_one_artifact(

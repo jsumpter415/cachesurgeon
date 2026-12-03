@@ -97,8 +97,8 @@ class _GatewayServer(uvicorn.Server):
             Panel(
                 f"[bold cyan]CacheSurgeon v{__version__}[/bold cyan] listening on "
                 f"[bold white]http://{self._display_host}:{bound_port}[/bold white]\n"
-                f"OpenAI Chat Completions (/v1/chat/completions): [green]http://{self._display_host}:{bound_port}/v1[/green]\n"
-                f"Anthropic Messages (/v1/messages): [green]http://{self._display_host}:{bound_port}[/green]\n"
+                f"OpenAI Chat Completions and Responses: [green]http://{self._display_host}:{bound_port}/v1[/green]\n"
+                f"Anthropic Messages and token counting: [green]http://{self._display_host}:{bound_port}[/green]\n"
                 f'Local Ollama (OpenAI client, model="ollama:<tag>"): [green]http://{self._display_host}:{bound_port}/v1[/green]\n'
                 f"Ledger directory: [dim]{self._data_dir}[/dim]",
                 title="CACHESURGEON GATEWAY",

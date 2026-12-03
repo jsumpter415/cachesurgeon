@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -56,6 +57,11 @@ PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 _VAULT_TOKEN_RE = re.compile(r"__CS_[A-Z0-9_]+_\d+__")
 
 
+_PRESERVED_KEYS = frozenset(
+    ("role", "type", "model", "name", "id", "tool_call_id", "call_id", "status", "encrypted_content", "signature")
+)
+
+
 class SecretVault:
     """Scrubs credentials & PII from outbound payloads and optionally re-hydrates opaque tokens."""
 
@@ -83,6 +89,10 @@ class SecretVault:
         session_id: str,
         redact_pii: bool = True,
         findings: list[SecretFinding] | None = None,
+        *,
+        _raw_map: dict[str, str] | None = None,
+        _tok_map: dict[str, str] | None = None,
+        _counter: list[int] | None = None,
     ) -> str:
         patterns = list(SECRET_PATTERNS) + (list(PII_PATTERNS) if redact_pii else [])
         out = text
@@ -91,7 +101,17 @@ class SecretVault:
                 raw_val = match.group(0)
                 if _VAULT_TOKEN_RE.fullmatch(raw_val):
                     return raw_val
-                token = self._mint_token(session_id, cat, raw_val)
+                if _raw_map is not None and _tok_map is not None and _counter is not None:
+                    if raw_val in _raw_map:
+                        token = _raw_map[raw_val]
+                    else:
+                        _counter[0] += 1
+                        cat_tag = cat.upper()[:16]
+                        token = f"__CS_{cat_tag}_{_counter[0]:02d}__"
+                        _raw_map[raw_val] = token
+                        _tok_map[token] = raw_val
+                else:
+                    token = self._mint_token(session_id, cat, raw_val)
                 if findings is not None:
                     findings.append(
                         SecretFinding(
@@ -111,41 +131,63 @@ class SecretVault:
         session_id: str = "default",
         mode: str = "reversible",
         redact_pii: bool = True,
+        dry_run: bool = False,
     ) -> tuple[dict[str, Any], SecretRedactionReport]:
         if mode == "off":
             return payload, SecretRedactionReport()
 
         out = copy.deepcopy(payload)
         findings: list[SecretFinding] = []
+        raw_map = dict(self._raw_to_token.get(session_id, {})) if dry_run else None
+        tok_map = dict(self._token_to_raw.get(session_id, {})) if dry_run else None
+        counter = [self._counters.get(session_id, 0)] if dry_run else None
 
         def _walk(node: Any) -> Any:
             if isinstance(node, str):
-                return self.scrub_text(node, session_id, redact_pii=redact_pii, findings=findings)
+                return self.scrub_text(
+                    node,
+                    session_id,
+                    redact_pii=redact_pii,
+                    findings=findings,
+                    _raw_map=raw_map,
+                    _tok_map=tok_map,
+                    _counter=counter,
+                )
             if isinstance(node, list):
                 return [_walk(item) for item in node]
             if isinstance(node, dict):
                 return {
-                    k: (v if k in ("role", "type", "model", "name", "id", "tool_call_id") else _walk(v))
+                    k: (v if k in _PRESERVED_KEYS else _walk(v))
                     for k, v in node.items()
                 }
             return node
 
-        for field_name in ("messages", "system", "input"):
+        for field_name in ("messages", "system", "input", "instructions"):
             if field_name in out:
                 out[field_name] = _walk(out[field_name])
 
-        if mode == "redact":
+        if mode == "redact" and not dry_run:
             # In permanent redaction mode, drop the reverse lookup so tokens cannot be re-hydrated
             self._token_to_raw.pop(session_id, None)
 
         return out, SecretRedactionReport(findings=findings)
 
-    def rehydrate_text(self, text: str, session_id: str) -> str:
+    def rehydrate_text(self, text: str, session_id: str, *, json_escape: bool = False) -> str:
         """Restores opaque vault tokens back to original values when reversible mode is enabled."""
         mapping = self._token_to_raw.get(session_id)
         if not mapping or "__CS_" not in text:
             return text
-        return _VAULT_TOKEN_RE.sub(lambda m: mapping.get(m.group(0), m.group(0)), text)
+
+        def _sub(match: re.Match[str]) -> str:
+            tok = match.group(0)
+            if tok not in mapping:
+                return tok
+            raw = mapping[tok]
+            if json_escape:
+                return json.dumps(raw, ensure_ascii=False)[1:-1]
+            return raw
+
+        return _VAULT_TOKEN_RE.sub(_sub, text)
 
     def get_session_secrets(self, session_id: str) -> dict[str, str]:
         """Returns in-memory {token: raw_secret} map for Sentinel provenance inspection (never persisted)."""
@@ -165,9 +207,10 @@ class StreamRehydrator:
 
     MAX_TOKEN_LEN = 40
 
-    def __init__(self, vault: SecretVault, session_id: str) -> None:
+    def __init__(self, vault: SecretVault, session_id: str, *, json_escape: bool = False) -> None:
         self._vault = vault
         self._session_id = session_id
+        self._json_escape = json_escape
         self._pending = ""
 
     def feed(self, chunk: str) -> str:
@@ -179,21 +222,27 @@ class StreamRehydrator:
             for tail_len in (3, 2, 1):
                 if combined.endswith("__CS"[:tail_len]):
                     self._pending = combined[-tail_len:]
-                    return self._vault.rehydrate_text(combined[:-tail_len], self._session_id)
+                    return self._vault.rehydrate_text(
+                        combined[:-tail_len], self._session_id, json_escape=self._json_escape
+                    )
             self._pending = ""
-            return self._vault.rehydrate_text(combined, self._session_id)
+            return self._vault.rehydrate_text(combined, self._session_id, json_escape=self._json_escape)
 
         tail = combined[marker_idx:]
         if _VAULT_TOKEN_RE.search(tail) or len(tail) > self.MAX_TOKEN_LEN or "\n" in tail:
             self._pending = ""
-            return self._vault.rehydrate_text(combined, self._session_id)
+            return self._vault.rehydrate_text(combined, self._session_id, json_escape=self._json_escape)
 
         self._pending = tail
-        return self._vault.rehydrate_text(combined[:marker_idx], self._session_id)
+        return self._vault.rehydrate_text(
+            combined[:marker_idx], self._session_id, json_escape=self._json_escape
+        )
 
     def flush(self) -> str:
         if not self._pending:
             return ""
-        rest = self._vault.rehydrate_text(self._pending, self._session_id)
+        rest = self._vault.rehydrate_text(
+            self._pending, self._session_id, json_escape=self._json_escape
+        )
         self._pending = ""
         return rest

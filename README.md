@@ -38,19 +38,33 @@ Open the live Power-Grid Telemetry Cockpit at `http://127.0.0.1:8787` (click **S
 
 ### Connect Supported Clients (Tested API Surfaces)
 
-CacheSurgeon exposes two proxy endpoints: **`POST /v1/chat/completions`** (OpenAI Chat Completions & OpenAI-compatible Ollama, JSON and SSE) and **`POST /v1/messages`** (Anthropic Messages, JSON and SSE).
+The gateway accepts OpenAI Chat Completions and Responses, Anthropic Messages, and Anthropic token counts. Streaming generation preserves upstream errors and retry headers. Token counting uses the scrubbed and healed prompt without recording a billable turn.
 
 ```bash
-# OpenAI Chat Completions (POST /v1/chat/completions; OpenAI Responses /v1/responses used by Codex CLI is not exposed)
+# OpenAI Chat Completions (POST /v1/chat/completions and POST /v1/responses)
 export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
 
-# Anthropic Messages (POST /v1/messages; preserves query params such as ?beta=true and anthropic-beta/anthropic-version headers; optional count_tokens is not exposed)
+# Anthropic Messages (POST /v1/messages; preserves query params such as ?beta=true and anthropic-beta/anthropic-version headers; token counts use POST /v1/messages/count_tokens)
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
 
 # Local Ollama via OpenAI-compatible client (requires local Ollama running on http://127.0.0.1:11434 or CACHESURGEON_OLLAMA_UPSTREAM; native /api/chat is not exposed)
 export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
 # Set model="ollama:<tag>" (e.g. model="ollama:gpt-oss:20b"); CacheSurgeon strips the "ollama:" prefix before forwarding to Ollama.
 ```
+
+For Codex CLI, select this provider in your Codex configuration. The gateway forwards your provider credentials to the OpenAI upstream.
+
+```toml
+model_provider = "cachesurgeon"
+
+[model_providers.cachesurgeon]
+name = "CacheSurgeon"
+base_url = "http://127.0.0.1:8787/v1"
+wire_api = "responses"
+env_key = "OPENAI_API_KEY"
+```
+
+Local Ollama Responses requests require native stateless Responses support. Requests that reference a previous cloud response need that provider’s conversation state.
 
 ### Run Sentinel Forensics & Deterministic Verifier (CLI)
 
@@ -61,7 +75,7 @@ cachesurgeon sentinel verify
 
 ### Deploy for a 20-Person Team in 5 Minutes
 
-See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.2.1/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
+See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.3.0/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
 
 ### Deploy On-Premise via Docker
 

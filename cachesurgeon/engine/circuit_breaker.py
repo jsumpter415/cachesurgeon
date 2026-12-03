@@ -24,41 +24,64 @@ class BreakerVerdict:
 def _extract_latest_signature(payload: dict[str, Any]) -> tuple[str, str]:
     """Extracts a normalized fingerprint of the latest tool call or error turn in the conversation."""
     messages = payload.get("messages")
-    if not isinstance(messages, list) or not messages:
-        return "", ""
-
-    # Inspect the last 3 messages for repeating tool calls or repeating tool error outputs
     recent_parts: list[str] = []
     label = "turn"
-    for msg in messages[-3:]:
-        if not isinstance(msg, dict):
-            continue
-        role = str(msg.get("role", ""))
-        tool_calls = msg.get("tool_calls")
-        if isinstance(tool_calls, list) and tool_calls:
-            names = []
-            for tc in tool_calls:
-                fn = tc.get("function", {}) if isinstance(tc, dict) else {}
-                names.append(f"{fn.get('name', '')}:{str(fn.get('arguments', ''))[:160]}")
-            label = f"tool_call({','.join(names)[:80]})"
-            recent_parts.append(label)
-        elif role == "tool":
-            content = str(msg.get("content", ""))
-            # Normalize line numbers & hex addresses so identical errors fingerprint together
-            norm = " ".join(content.lower().split())[:220]
-            if any(err in norm for err in ("error", "exception", "failed", "traceback", "exit code 1")):
-                label = f"tool_error({norm[:70]})"
-                recent_parts.append(norm)
-        elif role == "user":
-            content = msg.get("content")
-            if isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") == "tool_result":
-                        text = str(part.get("content", ""))
-                        norm = " ".join(text.lower().split())[:220]
-                        if part.get("is_error") or "error" in norm or "failed" in norm:
-                            label = f"anthropic_tool_error({norm[:70]})"
-                            recent_parts.append(norm)
+
+    if isinstance(messages, list) and messages:
+        # Inspect the last 3 messages for repeating tool calls or repeating tool error outputs
+        for msg in messages[-3:]:
+            if not isinstance(msg, dict):
+                continue
+            role = str(msg.get("role", ""))
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list) and tool_calls:
+                names = []
+                for tc in tool_calls:
+                    fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+                    names.append(f"{fn.get('name', '')}:{str(fn.get('arguments', ''))[:160]}")
+                label = f"tool_call({','.join(names)[:80]})"
+                recent_parts.append(label)
+            elif role == "tool":
+                content = str(msg.get("content", ""))
+                # Normalize line numbers & hex addresses so identical errors fingerprint together
+                norm = " ".join(content.lower().split())[:220]
+                if any(err in norm for err in ("error", "exception", "failed", "traceback", "exit code 1")):
+                    label = f"tool_error({norm[:70]})"
+                    recent_parts.append(norm)
+            elif role == "user":
+                content = msg.get("content")
+                if isinstance(content, list):
+                    for part in content:
+                        if isinstance(part, dict) and part.get("type") == "tool_result":
+                            text = str(part.get("content", ""))
+                            norm = " ".join(text.lower().split())[:220]
+                            if part.get("is_error") or "error" in norm or "failed" in norm:
+                                label = f"anthropic_tool_error({norm[:70]})"
+                                recent_parts.append(norm)
+    else:
+        inp = payload.get("input")
+        if isinstance(inp, list) and inp:
+            for item in inp[-6:]:
+                if not isinstance(item, dict):
+                    continue
+                itype = str(item.get("type", ""))
+                if itype in ("function_call", "custom_tool_call"):
+                    args_val = item.get("arguments") if itype == "function_call" else item.get("input")
+                    call_sig = f"{item.get('name', '')}:{str(args_val or '')[:160]}"
+                    label = f"tool_call({call_sig[:80]})"
+                    recent_parts.append(label)
+                elif itype in ("function_call_output", "custom_tool_call_output"):
+                    out_val = item.get("output", "")
+                    if isinstance(out_val, list):
+                        text = " ".join(
+                            str(sub.get("text", "")) for sub in out_val if isinstance(sub, dict)
+                        )
+                    else:
+                        text = str(out_val or "")
+                    norm = " ".join(text.lower().split())[:220]
+                    if any(err in norm for err in ("error", "exception", "failed", "traceback", "exit code 1")):
+                        label = f"tool_error({norm[:70]})"
+                        recent_parts.append(norm)
 
     if not recent_parts:
         return "", ""
@@ -171,6 +194,12 @@ class CircuitBreaker:
             msgs = pivoted.get("messages")
             if isinstance(msgs, list):
                 msgs.append({"role": "user", "content": pivot_directive})
+            elif isinstance(pivoted.get("input"), list):
+                pivoted["input"].append(
+                    {"role": "user", "content": [{"type": "input_text", "text": pivot_directive}]}
+                )
+            elif isinstance(pivoted.get("input"), str):
+                pivoted["input"] = pivoted["input"] + "\n\n" + pivot_directive
             return pivoted, BreakerVerdict(
                 triggered=True,
                 action="pivot",

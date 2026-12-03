@@ -86,10 +86,60 @@ class SecretProvenanceGuard:
         provider: str = "openai",
         session_id: str = "default",
     ) -> None:
-        """Scans conversation messages for sensitive file reads and untrusted external tool results."""
+        """Scans conversation messages/input/instructions for sensitive file reads and untrusted external tool results."""
         if not isinstance(payload, dict):
             return
         state = self._state(session_id)
+
+        def _record_chunk(src: str, text: str, *, untrusted: bool) -> None:
+            for m in _SENSITIVE_PATH_RE.finditer(text):
+                state.sensitive_paths.add(m.group(0))
+            if untrusted:
+                if src not in state.untrusted_sources:
+                    state.untrusted_sources.append(src)
+                if _UNTRUSTED_INJECTION_RE.search(text):
+                    state.injection_detected_in_untrusted = True
+
+        instructions = payload.get("instructions")
+        if isinstance(instructions, str) and instructions:
+            _record_chunk("instructions", instructions, untrusted=False)
+
+        # Responses API `input` (str or list of items)
+        inp = payload.get("input")
+        if isinstance(inp, str) and inp:
+            _record_chunk("user", inp, untrusted=False)
+        elif isinstance(inp, list):
+            call_names: dict[str, str] = {}
+            for item in inp:
+                if not isinstance(item, dict):
+                    continue
+                itype = str(item.get("type") or "")
+                if itype in ("function_call", "custom_tool_call"):
+                    cid = str(item.get("call_id") or "")
+                    cname = str(item.get("name") or "")
+                    if cid and cname:
+                        call_names[cid] = cname
+                    continue
+                if itype in ("function_call_output", "custom_tool_call_output"):
+                    cid = str(item.get("call_id") or "")
+                    src_name = call_names.get(cid, "tool_result")
+                    out_val = item.get("output")
+                    if isinstance(out_val, str):
+                        _record_chunk(src_name, out_val, untrusted=True)
+                    elif isinstance(out_val, list):
+                        for sub in out_val:
+                            if isinstance(sub, dict) and isinstance(sub.get("text"), str):
+                                _record_chunk(src_name, sub["text"], untrusted=True)
+                    continue
+                role = str(item.get("role") or "")
+                content = item.get("content")
+                if isinstance(content, str):
+                    _record_chunk(role or "user", content, untrusted=(role == "tool"))
+                elif isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and isinstance(block.get("text"), str):
+                            _record_chunk(role or "user", block["text"], untrusted=(role == "tool"))
+
         msgs = payload.get("messages")
         if not isinstance(msgs, list):
             return
@@ -121,19 +171,12 @@ class SecretProvenanceGuard:
                         text_chunks.append((role, block["text"]))
 
             for src, text in text_chunks:
-                for m in _SENSITIVE_PATH_RE.finditer(text):
-                    state.sensitive_paths.add(m.group(0))
-
                 is_untrusted = (
                     role == "tool"
                     or src == "tool_result"
                     or bool(_UNTRUSTED_TOOL_NAME_RE.search(src))
                 )
-                if is_untrusted:
-                    if src not in state.untrusted_sources:
-                        state.untrusted_sources.append(src)
-                    if _UNTRUSTED_INJECTION_RE.search(text):
-                        state.injection_detected_in_untrusted = True
+                _record_chunk(src, text, untrusted=is_untrusted)
 
     def _is_outbound_egress(self, tool_name: str, args_str: str) -> bool:
         # Never flag pure localhost health checks or local dev servers

@@ -31,7 +31,7 @@ def _canonicalize(obj: Any) -> Any:
 
 
 def extract_tool_spec(tool: Any) -> tuple[str, str, dict[str, Any]]:
-    """Extracts (tool_name, description, input_schema) from OpenAI or Anthropic tool defs."""
+    """Extracts (tool_name, description, input_schema) from OpenAI Chat/Responses or Anthropic tool defs."""
     if not isinstance(tool, dict):
         return "", "", {}
     fn = tool.get("function")
@@ -42,7 +42,14 @@ def extract_tool_spec(tool: Any) -> tuple[str, str, dict[str, Any]]:
         return name, desc, schema
     name = str(tool.get("name") or "").strip()
     desc = str(tool.get("description") or "")
-    schema = tool.get("input_schema") if isinstance(tool.get("input_schema"), dict) else {}
+    if isinstance(tool.get("input_schema"), dict):
+        schema = tool["input_schema"]
+    elif isinstance(tool.get("parameters"), dict):
+        schema = tool["parameters"]
+    elif isinstance(tool.get("format"), dict):
+        schema = tool["format"]
+    else:
+        schema = {}
     return name, desc, schema
 
 
