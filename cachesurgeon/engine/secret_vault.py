@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
 import re
+import secrets
+import threading
+import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,23 +70,62 @@ _PRESERVED_KEYS = frozenset(
 class SecretVault:
     """Scrubs credentials & PII from outbound payloads and optionally re-hydrates opaque tokens."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_sessions: int = 2048, ttl_seconds: float = 1800.0) -> None:
+        self._max_sessions = max(1, int(max_sessions))
+        self._ttl_seconds = max(0.0, float(ttl_seconds))
+        self._lock = threading.Lock()
+        self._instance_salt = secrets.token_bytes(16)
         # Per-session reversible maps: session_id -> {token: raw_secret}, {raw_secret: token}
-        self._token_to_raw: dict[str, dict[str, str]] = {}
-        self._raw_to_token: dict[str, dict[str, str]] = {}
+        self._token_to_raw: OrderedDict[str, dict[str, str]] = OrderedDict()
+        self._raw_to_token: OrderedDict[str, dict[str, str]] = OrderedDict()
         self._counters: dict[str, int] = {}
+        self._last_seen: dict[str, float] = {}
+
+    def _evict_expired_and_lru(self, now: float | None = None) -> None:
+        ts = time.monotonic() if now is None else now
+        if self._ttl_seconds > 0:
+            expired = [
+                sid for sid, seen in list(self._last_seen.items())
+                if (ts - seen) > self._ttl_seconds
+            ]
+            for sid in expired:
+                self._drop_session_unlocked(sid)
+        while len(self._raw_to_token) > self._max_sessions:
+            oldest, _ = self._raw_to_token.popitem(last=False)
+            self._drop_session_unlocked(oldest)
+        while len(self._token_to_raw) > self._max_sessions:
+            oldest, _ = self._token_to_raw.popitem(last=False)
+            self._drop_session_unlocked(oldest)
+
+    def _drop_session_unlocked(self, session_id: str) -> None:
+        self._token_to_raw.pop(session_id, None)
+        self._raw_to_token.pop(session_id, None)
+        self._counters.pop(session_id, None)
+        self._last_seen.pop(session_id, None)
+
+    def _session_salt(self, session_id: str) -> str:
+        return hmac.new(self._instance_salt, session_id.encode("utf-8"), hashlib.sha256).hexdigest()[:6].upper()
 
     def _mint_token(self, session_id: str, category: str, raw_value: str) -> str:
-        raw_map = self._raw_to_token.setdefault(session_id, {})
-        if raw_value in raw_map:
-            return raw_map[raw_value]
-        idx = self._counters.get(session_id, 0) + 1
-        self._counters[session_id] = idx
-        cat_tag = category.upper()[:16]
-        token = f"__CS_{cat_tag}_{idx:02d}__"
-        raw_map[raw_value] = token
-        self._token_to_raw.setdefault(session_id, {})[token] = raw_value
-        return token
+        with self._lock:
+            now = time.monotonic()
+            self._evict_expired_and_lru(now)
+            raw_map = self._raw_to_token.setdefault(session_id, {})
+            self._raw_to_token.move_to_end(session_id)
+            self._last_seen[session_id] = now
+            if raw_value in raw_map:
+                return raw_map[raw_value]
+            idx = self._counters.get(session_id, 0) + 1
+            self._counters[session_id] = idx
+            cat_tag = category.upper()[:16]
+            salt = self._session_salt(session_id)
+            token = f"__CS_{cat_tag}_{salt}_{idx:02d}__"
+            raw_map[raw_value] = token
+            tok_map = self._token_to_raw.setdefault(session_id, {})
+            tok_map[token] = raw_value
+            self._token_to_raw.move_to_end(session_id)
+            self._evict_expired_and_lru(now)
+            return token
 
     def scrub_text(
         self,
@@ -107,7 +151,8 @@ class SecretVault:
                     else:
                         _counter[0] += 1
                         cat_tag = cat.upper()[:16]
-                        token = f"__CS_{cat_tag}_{_counter[0]:02d}__"
+                        salt = self._session_salt(session_id)
+                        token = f"__CS_{cat_tag}_{salt}_{_counter[0]:02d}__"
                         _raw_map[raw_val] = token
                         _tok_map[token] = raw_val
                 else:
@@ -197,15 +242,14 @@ class SecretVault:
         return {token: raw for raw, token in raw_map.items()}
 
     def clear_session(self, session_id: str) -> None:
-        self._token_to_raw.pop(session_id, None)
-        self._raw_to_token.pop(session_id, None)
-        self._counters.pop(session_id, None)
+        with self._lock:
+            self._drop_session_unlocked(session_id)
 
 
 class StreamRehydrator:
     """Sliding-window SSE token re-hydrator handling vault tokens split across tiny chunks."""
 
-    MAX_TOKEN_LEN = 40
+    MAX_TOKEN_LEN = 48
 
     def __init__(self, vault: SecretVault, session_id: str, *, json_escape: bool = False) -> None:
         self._vault = vault

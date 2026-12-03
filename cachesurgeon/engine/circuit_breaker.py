@@ -143,7 +143,9 @@ class CircuitBreaker:
         repeat_threshold: int = 3,
         max_session_usd: float = 5.0,
         persisted_spend: float = 0.0,
+        loop_session_id: str | None = None,
     ) -> tuple[dict[str, Any], BreakerVerdict]:
+        loop_key = loop_session_id or session_id
         with self._lock:
             spend = self._session_spend.get(session_id, 0.0)
             if persisted_spend > spend:
@@ -164,19 +166,23 @@ class CircuitBreaker:
                     session_spend_usd=spend,
                 )
 
-            # 2. Sliding-window semantic loop detection
+            # 2. Sliding-window semantic loop detection (scoped by loop_key, independent of spend owner)
             sig, label = _extract_latest_signature(payload)
             if not sig:
                 return payload, BreakerVerdict(session_spend_usd=spend)
 
-            window = self._fingerprints.get(session_id)
-            if window is None:
-                window = deque(maxlen=self._window_size)
-                self._fingerprints[session_id] = window
-            self._fingerprints.move_to_end(session_id)
-            self._evict_lru(self._fingerprints)
-            window.append(sig)
-            repeats = sum(1 for item in window if item == sig)
+            if loop_key.startswith("anonymous-"):
+                # Single-use anonymous request IDs cannot match a later turn; avoid LRU churn.
+                repeats = 1
+            else:
+                window = self._fingerprints.get(loop_key)
+                if window is None:
+                    window = deque(maxlen=self._window_size)
+                    self._fingerprints[loop_key] = window
+                self._fingerprints.move_to_end(loop_key)
+                self._evict_lru(self._fingerprints)
+                window.append(sig)
+                repeats = sum(1 for item in window if item == sig)
 
         if repeats < repeat_threshold:
             return payload, BreakerVerdict(
