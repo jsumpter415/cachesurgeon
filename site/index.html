@@ -24,8 +24,8 @@
     "@type": "SoftwareApplication",
     "name": "CacheSurgeon",
     "applicationCategory": "DeveloperApplication",
-    "operatingSystem": "macOS, Linux, Docker",
-    "softwareVersion": "0.3.0",
+    "operatingSystem": "macOS, Linux, Windows, Docker",
+    "softwareVersion": "0.3.2",
     "url": "https://cachesurgeon.com/",
     "downloadUrl": "https://github.com/jsumpter415/cachesurgeon",
     "license": "https://opensource.org/licenses/MIT",
@@ -52,7 +52,7 @@
       </a>
       <nav class="site-nav" aria-label="Primary navigation">
         <a href="#theater" class="nav-link">Live Scalpel</a>
-        <a href="#anatomy" class="nav-link">5-Stage Engine</a>
+        <a href="#anatomy" class="nav-link">6-Stage Engine</a>
         <a href="#calculator" class="nav-link">Bleed Calculator</a>
         <a href="#licensing" class="nav-link">Licensing</a>
         <a href="https://github.com/jsumpter415/cachesurgeon" target="_blank" rel="noopener noreferrer" class="nav-link">GitHub</a>
@@ -66,7 +66,7 @@
     <section class="hero-band" id="theater">
       <div class="container hero-grid">
         <div class="hero-editorial">
-          <p class="clinical-kicker">OPEN-CORE ACTIVE AGENT GATEWAY • v0.3.0</p>
+          <p class="clinical-kicker">OPEN-CORE ACTIVE AGENT GATEWAY • v0.3.2</p>
           <h1 class="hero-title">
             Your coding agents are bleeding <em>90% of their prompt cache</em> on every turn.
           </h1>
@@ -148,11 +148,11 @@
       </div>
     </section>
 
-    <!-- 5-Stage Clinical Architecture Anatomy (No generic 3-col icon cards) -->
+    <!-- 6-Stage Clinical Architecture Anatomy (No generic 3-col icon cards) -->
     <section class="section-band" id="anatomy">
       <div class="container">
         <div class="section-intro">
-          <p class="clinical-kicker">FIVE SURGICAL INTERVENTIONS IN &lt; 2 MILLISECONDS</p>
+          <p class="clinical-kicker">SIX SURGICAL INTERVENTIONS IN &lt; 2 MILLISECONDS</p>
           <h2 class="section-heading">Why engineers outgrow passive LLM wrappers.</h2>
         </div>
 
@@ -174,10 +174,10 @@
             <span class="anatomy-num">02</span>
             <div class="anatomy-main">
               <h3>Cache TTL Metadata Tracker</h3>
-              <p>Anthropic's default 5-minute cache TTL punishes code reviews and coffee breaks: returning at minute 6 forces a full 1.25× cache rebuild. In <code>v0.1.1</code>, the runtime <strong>observes session TTL metadata and passive 5m-vs-1h cache economics</strong>—it does not run idle eligibility checks or send background keep-alive pings, and the TTL tracker retains no prompts or upstream API keys.</p>
+              <p>Anthropic's default 5-minute cache TTL punishes code reviews and coffee breaks: returning at minute 6 forces a full 1.25× cache rebuild. The runtime <strong>observes session TTL metadata and passive 5m-vs-1h cache economics</strong>—it does not run idle eligibility checks or send background keep-alive pings, and the TTL tracker retains no prompts or upstream API keys.</p>
             </div>
             <div class="anatomy-metric">
-              <span class="metric-tag">PASSIVE v0.1.1</span>
+              <span class="metric-tag">PASSIVE ONLY</span>
               <strong>0 pings</strong>
               <span>metadata &amp; 5m-vs-1h only</span>
             </div>
@@ -199,8 +199,8 @@
           <li class="anatomy-row">
             <span class="anatomy-num">04</span>
             <div class="anatomy-main">
-              <h3>In-Flight Tool-Call &amp; MCP Execution Firewall</h3>
-              <p>Inspects model-emitted OpenAI <code>tool_calls</code> and Anthropic <code>tool_use</code> blocks <em>before</em> they execute on developer laptops or CI runners. Neutralizes <code>rm -rf</code>, <code>DROP TABLE</code>, <code>curl | bash</code>, force-pushes to <code>main</code>, and SSH key reads at the proxy boundary.</p>
+              <h3>Streaming Tool-Call &amp; MCP Execution Firewall</h3>
+              <p>Inspects model-emitted OpenAI <code>tool_calls</code> and Anthropic <code>tool_use</code> blocks across JSON and live SSE streams <em>before</em> they execute on developer laptops or CI runners. Decodes obfuscated Unicode escapes in tool arguments and neutralizes <code>rm -rf</code>, <code>DROP TABLE</code>, <code>curl | bash</code>, force-pushes to <code>main</code>, and SSH key reads at the proxy boundary.</p>
             </div>
             <div class="anatomy-metric">
               <span class="metric-tag">PRE-EXECUTION</span>
@@ -219,6 +219,19 @@
               <span class="metric-tag">OWASP LLM10</span>
               <strong>Hard $</strong>
               <span>session budget cap</span>
+            </div>
+          </li>
+
+          <li class="anatomy-row">
+            <span class="anatomy-num">06</span>
+            <div class="anatomy-main">
+              <h3>Sentinel Shield, MCP Rug-Pull Guard &amp; Forensics</h3>
+              <p>Pins each MCP tool individually by SHA-256 (compatible with deferred tool loading) with offline semantic-diff triage to quarantine poisoned mid-session mutations while allowing benign edits. Pairs an independently configurable encoded secret-provenance guard with BlackBox flight-recorder receipts signed offline with Ed25519.</p>
+            </div>
+            <div class="anatomy-metric">
+              <span class="metric-tag">SENTINEL v0.3.2</span>
+              <strong>Ed25519</strong>
+              <span>signed audit receipts</span>
             </div>
           </li>
         </ol>
@@ -417,8 +430,9 @@ cachesurgeon start --port 8787
 export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
 
-# 3. Inspect live savings &amp; export an expense-ready CTO receipt
+# 3. Inspect live savings, run a paired benchmark, or export a CTO receipt
 open http://127.0.0.1:8787
+cachesurgeon bench
 cachesurgeon receipt --out monthly-roi.html</code></pre>
         </div>
       </div>

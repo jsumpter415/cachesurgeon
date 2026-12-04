@@ -95,25 +95,25 @@ OWNER_EMAIL=__CS_EMAIL_04__
     rule: "Rules: destructive_rm_rf, pipe_to_shell_rce • compliance event logged",
   },
   ttl: {
-    verdict: "ILLUSTRATIVE TTL MATH (NOT RUN AT IDLE IN v0.1.1)",
+    verdict: "ILLUSTRATIVE TTL MATH (PASSIVE MODE — 0 PINGS)",
     rawLabel: "ILLUSTRATIVE 5-MIN ANTHROPIC TTL EXPIRATION",
     rawHash: "example: 120K tokens idle 6m",
-    rawCode: `// Illustrative scenario (not executed at idle in v0.1.1):
+    rawCode: `// Illustrative scenario (not executed at idle):
 // Developer pauses 6 min to review PR diff.
 // - 5m cache expires at 05:00
 // - Next turn forces 120,000-token 1.25x cache write
 // - Cold rebuild cost: $0.4500 for ONE turn`,
-    healedLabel: "v0.1.1 RUNTIME BEHAVIOR (PASSIVE ONLY)",
+    healedLabel: "RUNTIME BEHAVIOR (PASSIVE METADATA ONLY)",
     healedHash: "mode: passive metadata & 5m-vs-1h (0 pings)",
-    healedCode: `// Illustrative formula (not invoked at idle by v0.1.1 proxy):
+    healedCode: `// Illustrative formula (not invoked at idle by the proxy):
 cold_rebuild_usd = $0.4500  (120K * $3.00 * 1.25)
 est_ping_usd     = $0.0362  (120K * $0.30 + 16 out)
 
--> v0.1.1 observes TTL metadata & passive 5m-vs-1h cohort math.
+-> CacheSurgeon observes TTL metadata & passive 5m-vs-1h cohort math.
 -> No idle checks or background pings are sent.
 -> The TTL tracker retains no prompts or upstream API keys.`,
-    impact: "Illustrative example only — v0.1.1 runs passive analysis and sends 0 pings",
-    rule: "v0.1.1: passive metadata & 5m-vs-1h cohort analysis (no idle pings or replay)",
+    impact: "Illustrative example only — runtime performs passive analysis and sends 0 pings",
+    rule: "Runtime: passive metadata & 5m-vs-1h cohort analysis (no idle pings or replay)",
   },
 };
 
