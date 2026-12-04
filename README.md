@@ -91,7 +91,7 @@ The JSON export includes the UTC observation time, HTTP status, outcome, recogni
 
 ### Deploy for a 20-Person Team in 5 Minutes
 
-See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.3.1/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
+See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.3.2/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
 
 ### Deploy On-Premise via Docker
 

@@ -48,16 +48,16 @@ _SUPPORTS_POSIX_DIR_PERMS = os.name != "nt" and not _is_posix_root()
 
 def test_candidate_version_is_0_3_0_and_matches_pyproject() -> None:
     pyproject_ver = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    assert __version__ == "0.3.1"
+    assert __version__ == "0.3.2"
     assert pyproject_ver == __version__
 
 
 def _build_synthetic_dist(
     dist_dir: Path,
     *,
-    wheel_ver: str = "0.3.1",
+    wheel_ver: str = "0.3.2",
     wheel_init_ver: str | None = None,
-    sdist_ver: str = "0.3.1",
+    sdist_ver: str = "0.3.2",
     sdist_pkg_ver: str | None = None,
     sdist_init_ver: str | None = None,
 ) -> None:
@@ -91,7 +91,7 @@ def _build_synthetic_dist(
 def test_verify_release_version_gate_matrix(tmp_path: Path) -> None:
     gate_script = REPO_ROOT / "scripts" / "verify_release_version.py"
     good_dist = tmp_path / "good_dist"
-    _build_synthetic_dist(good_dist, wheel_ver="0.3.1", sdist_ver="0.3.1")
+    _build_synthetic_dist(good_dist, wheel_ver="0.3.2", sdist_ver="0.3.2")
 
     class PyPIHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args) -> None:  # noqa: A002
@@ -127,7 +127,7 @@ def test_verify_release_version_gate_matrix(tmp_path: Path) -> None:
             "--event-name",
             "release",
             "--release-tag",
-            "v0.3.1",
+            "v0.3.2",
             "--check-pypi",
             "--pypi-json-url",
             pypi_url,
@@ -135,7 +135,7 @@ def test_verify_release_version_gate_matrix(tmp_path: Path) -> None:
             str(gh_out),
         )
         assert ok_rel.returncode == 0, ok_rel.stderr
-        assert "expected_version=0.3.1" in gh_out.read_text(encoding="utf-8")
+        assert "expected_version=0.3.2" in gh_out.read_text(encoding="utf-8")
 
         # Matching workflow_dispatch with explicit expected_version passes
         ok_manual = run_gate(
@@ -146,7 +146,7 @@ def test_verify_release_version_gate_matrix(tmp_path: Path) -> None:
             "--event-name",
             "workflow_dispatch",
             "--expected-version",
-            "0.3.1",
+            "0.3.2",
             "--check-pypi",
             "--pypi-json-url",
             pypi_url,
@@ -193,7 +193,7 @@ def test_verify_release_version_gate_matrix(tmp_path: Path) -> None:
             "--event-name",
             "workflow_dispatch",
             "--expected-version",
-            "0.3.1",
+            "0.3.2",
             "--git-ref",
             "refs/tags/v0.2.0",
         )
@@ -218,14 +218,14 @@ def test_verify_release_version_gate_matrix(tmp_path: Path) -> None:
 
         # Wheel vs sdist metadata disagreement fails
         mismatch_dist = tmp_path / "mismatch_dist"
-        _build_synthetic_dist(mismatch_dist, wheel_ver="0.3.1", sdist_ver="0.3.1", sdist_init_ver="0.2.0")
+        _build_synthetic_dist(mismatch_dist, wheel_ver="0.3.2", sdist_ver="0.3.2", sdist_init_ver="0.2.0")
         bad_artifact = run_gate(
             "--dist-dir",
             str(mismatch_dist),
             "--event-name",
             "release",
             "--release-tag",
-            "v0.3.1",
+            "v0.3.2",
         )
         assert bad_artifact.returncode != 0
     finally:
@@ -919,7 +919,7 @@ def test_publish_workflow_uses_consistent_workspace_relative_dist_dir(tmp_path: 
 
     # Simulate container WORKDIR (/github/workspace) visibility for download -> gate -> packages-dir
     sim_workspace = tmp_path / "github_workspace"
-    _build_synthetic_dist(sim_workspace / download_path, wheel_ver="0.3.1", sdist_ver="0.3.1")
+    _build_synthetic_dist(sim_workspace / download_path, wheel_ver="0.3.2", sdist_ver="0.3.2")
 
     gate_proc = subprocess.run(
         [
@@ -930,7 +930,7 @@ def test_publish_workflow_uses_consistent_workspace_relative_dist_dir(tmp_path: 
             "--event-name",
             "release",
             "--release-tag",
-            "v0.3.1",
+            "v0.3.2",
         ],
         cwd=str(sim_workspace),
         capture_output=True,
@@ -940,8 +940,8 @@ def test_publish_workflow_uses_consistent_workspace_relative_dist_dir(tmp_path: 
     assert gate_proc.returncode == 0, gate_proc.stderr
 
     upload_dir = sim_workspace / upload_packages_dir
-    assert (upload_dir / "cachesurgeon-0.3.1-py3-none-any.whl").is_file()
-    assert (upload_dir / "cachesurgeon-0.3.1.tar.gz").is_file()
+    assert (upload_dir / "cachesurgeon-0.3.2-py3-none-any.whl").is_file()
+    assert (upload_dir / "cachesurgeon-0.3.2.tar.gz").is_file()
 
 
 def test_ci_docker_smoke_job_and_dockerignore_configured() -> None:
