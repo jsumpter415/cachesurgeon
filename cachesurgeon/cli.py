@@ -294,8 +294,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.blackbox_cmd == "autopilot":
-            ap = BlackBoxAutopilot(runtime.ledger, runtime.sentinel_verifier)
-            res = ap.run_cycle(runtime.policy, audit_only=bool(args.audit_only))
+            ledger = runtime.ledger
+            saved_policy = ledger.get_active_policy()
+            current_policy = runtime.policy
+            if saved_policy is not None:
+                try:
+                    current_policy = GuardrailPolicy(**saved_policy)
+                except (TypeError, ValueError):
+                    current_policy = runtime.policy
+            ap = BlackBoxAutopilot(ledger, runtime.sentinel_verifier)
+            res = ap.run_cycle(
+                current_policy,
+                apply_callback=lambda p: ledger.save_active_policy(p.model_dump()),
+                audit_only=bool(args.audit_only),
+            )
             print(json.dumps(res, indent=2))
             return 0
 

@@ -308,6 +308,17 @@ class CacheSurgeonRuntime:
         self._scope_hmac_key = secrets.token_bytes(32)
         self._clock = time.time
         self.ledger = TelemetryLedger(settings.db_path)
+        if settings.policy == GuardrailPolicy() and hasattr(self.ledger, "get_active_policy"):
+            saved = self.ledger.get_active_policy()
+            if isinstance(saved, dict) and saved:
+                merged = self.policy.model_dump()
+                for k, v in saved.items():
+                    if k in merged:
+                        merged[k] = v
+                try:
+                    self.policy = GuardrailPolicy(**merged)
+                except (ValidationError, ValueError):
+                    pass
         self.rug_pull_guard = ToolRugPullGuard(ledger=self.ledger)
         self.provenance_guard = SecretProvenanceGuard(self.vault)
         self.schema_tax = SchemaTaxAdvisor(ledger=self.ledger)
@@ -414,9 +425,13 @@ class CacheSurgeonRuntime:
             # Strictly withhold all cloud credentials and provider-specific headers from local Ollama
             return headers
 
+        omit_auth = bool(getattr(request.state, "proxy_key_via_bearer", False))
         for k, v in request.headers.items():
             lk = k.lower()
-            if lk in ("authorization", "x-api-key"):
+            if lk == "authorization":
+                if not omit_auth:
+                    headers[k] = v
+            elif lk == "x-api-key":
                 headers[k] = v
             elif target_provider == "anthropic" and lk.startswith("anthropic-"):
                 headers[k] = v
@@ -476,8 +491,41 @@ class CacheSurgeonRuntime:
         effective_api_style = api_style or (
             "messages" if incoming_provider == "anthropic" else "chat_completions"
         )
-        raw_payload = await request.json()
+        try:
+            raw_payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Malformed JSON request body.") from exc
+        if not isinstance(raw_payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
         session_id, has_explicit_session = self._request_session(request, raw_payload)
+        cleanup_delegated = False
+        try:
+            response = await self._handle_proxy_request_inner(
+                request=request,
+                raw_payload=raw_payload,
+                incoming_provider=incoming_provider,
+                effective_api_style=effective_api_style,
+                session_id=session_id,
+                has_explicit_session=has_explicit_session,
+            )
+            cleanup_delegated = isinstance(response, StreamingResponse)
+            return response
+        finally:
+            if not has_explicit_session and not cleanup_delegated:
+                self.vault.clear_session(session_id)
+                self.provenance_guard.clear_session(session_id)
+
+    async def _handle_proxy_request_inner(
+        self,
+        *,
+        request: Request,
+        raw_payload: dict[str, Any],
+        incoming_provider: str,
+        effective_api_style: str,
+        session_id: str,
+        has_explicit_session: bool,
+    ) -> Response:
+        assert self._client is not None
         seat_id = (request.headers.get("x-cachesurgeon-seat") or "default").strip() or "default"
         repo = (request.headers.get("x-cachesurgeon-repo") or "").strip()
         route_header = request.headers.get("x-cachesurgeon-route")
@@ -729,7 +777,12 @@ class CacheSurgeonRuntime:
             )
 
         # Non-streaming request with safe same-family downgrade first, then opt-in local failover
-        upstream_resp = await self._client.post(upstream_url, content=serialized, headers=headers)
+        try:
+            upstream_resp = await self._client.post(upstream_url, content=serialized, headers=headers)
+        except httpx.TimeoutException as exc:
+            raise HTTPException(status_code=504, detail="Upstream provider request timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Upstream provider error: {exc}") from exc
         effective_route = route
         if upstream_resp.status_code == 429 and route.target_provider != "ollama":
             # 1. Safe same-family downgrade (preserves prompt & tool schema semantics)
@@ -890,8 +943,9 @@ class CacheSurgeonRuntime:
 
         total_ms = round((time.perf_counter() - t0) * 1000)
         raw_text = upstream_resp.text
-        if self.policy.secret_vault_mode == "reversible" and secret_report.count > 0:
-            raw_text = self.vault.rehydrate_text(raw_text, session_id, json_escape=True)
+        should_rehydrate = self.policy.secret_vault_mode == "reversible" and (
+            secret_report.count > 0 or self.vault.has_session_tokens(session_id)
+        )
 
         try:
             resp_json = json.loads(raw_text)
@@ -905,6 +959,7 @@ class CacheSurgeonRuntime:
                 observer.observe(upstream_resp, upstream_resp.json())
 
         # 5. In-Flight Tool-Call / MCP Execution Firewall + Sentinel Provenance Guard
+        # Inspect un-rehydrated resp_json with rehydrate_fn so incident previews never store plaintext secrets
         prov_alerts_nonstream: list[Any] = []
         observed_tool_calls_nonstream: list[str] = []
 
@@ -935,6 +990,11 @@ class CacheSurgeonRuntime:
             mode=effective_fw_mode,
             extra_inspector=_nonstream_extra_inspector,
             api_style=effective_api_style,
+            rehydrate_fn=(
+                (lambda s: self.vault.rehydrate_text(s, session_id))
+                if should_rehydrate
+                else None
+            ),
         )
         if self.policy.sentinel_enabled:
             self.schema_tax.observe_tool_calls(
@@ -976,6 +1036,8 @@ class CacheSurgeonRuntime:
                     seat_id=seat_id,
                     repo=repo,
                 )
+        if should_rehydrate:
+            raw_text = self.vault.rehydrate_text(raw_text, session_id, json_escape=True)
 
         um = _extract_usage_metrics(
             resp_json, incoming_provider, api_style=effective_api_style
@@ -1124,8 +1186,74 @@ class CacheSurgeonRuntime:
         assert self._client is not None
 
         req = self._client.build_request("POST", upstream_url, content=body, headers=headers)
-        resp = await self._client.send(req, stream=True)
+        try:
+            resp = await self._client.send(req, stream=True)
+        except httpx.TimeoutException as exc:
+            raise HTTPException(status_code=504, detail="Upstream provider request timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Upstream provider error: {exc}") from exc
         effective_route = route
+
+        def _finalize_stream_error(
+            *,
+            status_code: int,
+            err_bytes: bytes,
+            media_type: str,
+            passthrough_headers: dict[str, str],
+            err_route: Any,
+        ) -> Response:
+            for k, v in passthrough_headers.items():
+                resp_headers.setdefault(k, v)
+            total_ms = round((time.perf_counter() - t0) * 1000)
+            req_id = self.ledger.record_request(
+                {
+                    "session_id": session_id,
+                    "seat_id": seat_id,
+                    "repo": repo,
+                    "provider": err_route.target_provider,
+                    "original_model": err_route.original_model,
+                    "target_model": err_route.target_model,
+                    "route_reason": f"upstream_http_{status_code}",
+                    "is_stream": True,
+                    "usage_observed": False,
+                    "ttft_ms": total_ms,
+                    "total_ms": total_ms,
+                    "proxy_overhead_ms": overhead_ms,
+                    "budget_session": budget_session,
+                    "sentinel_receipt": resp_headers.get("X-CacheSurgeon-Sentinel-Receipt", ""),
+                    "raw_prefix_hash": heal_report.raw_prefix_hash,
+                    "healed_prefix_hash": heal_report.healed_prefix_hash,
+                    "fixes_applied": heal_report.fixes_applied,
+                    "cache_miss_prevented": False,
+                    "secrets_redacted": secret_report_count,
+                    "breaker_action": verdict_action,
+                    "raw_preview": heal_report.raw_preview,
+                    "healed_preview": heal_report.healed_preview,
+                }
+            )
+            FlightRecorder(self.ledger).record_turn(
+                session_id=session_id,
+                request_id=req_id,
+                model=err_route.target_model,
+                prefix_hash=heal_report.healed_prefix_hash,
+                policy=self.policy,
+                actual_cost_usd=0.0,
+                saved_usd=0.0,
+                secrets_redacted=secret_report_count,
+                tools_blocked=0,
+                breaker_action=verdict_action,
+                failover_reason=resp_headers.get("X-CacheSurgeon-Failover", ""),
+            )
+            self.broadcast({"type": "update", "snapshot": self.snapshot()})
+            if not has_explicit_session:
+                self.vault.clear_session(session_id)
+                self.provenance_guard.clear_session(session_id)
+            return Response(
+                content=err_bytes,
+                status_code=status_code,
+                media_type=media_type,
+                headers=resp_headers,
+            )
 
         if (
             resp.status_code in (400, 403)
@@ -1216,13 +1344,12 @@ class CacheSurgeonRuntime:
             if recovered_resp is None:
                 if observer is not None:
                     observer.observe_http_error(resp)
-                for k, v in orig_passthrough.items():
-                    resp_headers.setdefault(k, v)
-                return Response(
-                    content=orig_err_bytes,
+                return _finalize_stream_error(
                     status_code=orig_status,
+                    err_bytes=orig_err_bytes,
                     media_type=orig_media,
-                    headers=resp_headers,
+                    passthrough_headers=orig_passthrough,
+                    err_route=route,
                 )
             resp = recovered_resp
 
@@ -1326,41 +1453,12 @@ class CacheSurgeonRuntime:
             if recovered_resp is None:
                 if observer is not None:
                     observer.observe_http_error(resp)
-                for k, v in orig_passthrough.items():
-                    resp_headers.setdefault(k, v)
-                total_ms = round((time.perf_counter() - t0) * 1000)
-                self.ledger.record_request(
-                    {
-                        "session_id": session_id,
-                        "seat_id": seat_id,
-                        "repo": repo,
-                        "provider": route.target_provider,
-                        "original_model": route.original_model,
-                        "target_model": route.target_model,
-                        "route_reason": f"upstream_http_{orig_status}",
-                        "is_stream": True,
-                        "usage_observed": False,
-                        "ttft_ms": total_ms,
-                        "total_ms": total_ms,
-                        "proxy_overhead_ms": overhead_ms,
-                        "budget_session": budget_session,
-                        "sentinel_receipt": resp_headers.get("X-CacheSurgeon-Sentinel-Receipt", ""),
-                        "raw_prefix_hash": heal_report.raw_prefix_hash,
-                        "healed_prefix_hash": heal_report.healed_prefix_hash,
-                        "fixes_applied": heal_report.fixes_applied,
-                        "cache_miss_prevented": False,
-                        "secrets_redacted": secret_report_count,
-                        "breaker_action": verdict_action,
-                        "raw_preview": heal_report.raw_preview,
-                        "healed_preview": heal_report.healed_preview,
-                    }
-                )
-                self.broadcast({"type": "update", "snapshot": self.snapshot()})
-                return Response(
-                    content=orig_err_bytes,
+                return _finalize_stream_error(
                     status_code=orig_status,
+                    err_bytes=orig_err_bytes,
                     media_type=orig_media,
-                    headers=resp_headers,
+                    passthrough_headers=orig_passthrough,
+                    err_route=route,
                 )
             resp = recovered_resp
 
@@ -1374,42 +1472,12 @@ class CacheSurgeonRuntime:
                     observer.observe_http_error(resp)
             finally:
                 await resp.aclose()
-                if not has_explicit_session:
-                    self.vault.clear_session(session_id)
-                    self.provenance_guard.clear_session(session_id)
-            total_ms = round((time.perf_counter() - t0) * 1000)
-            self.ledger.record_request(
-                {
-                    "session_id": session_id,
-                    "seat_id": seat_id,
-                    "repo": repo,
-                    "provider": effective_route.target_provider,
-                    "original_model": effective_route.original_model,
-                    "target_model": effective_route.target_model,
-                    "route_reason": f"upstream_http_{resp.status_code}",
-                    "is_stream": True,
-                    "usage_observed": False,
-                    "ttft_ms": total_ms,
-                    "total_ms": total_ms,
-                    "proxy_overhead_ms": overhead_ms,
-                    "budget_session": budget_session,
-                    "sentinel_receipt": resp_headers.get("X-CacheSurgeon-Sentinel-Receipt", ""),
-                    "raw_prefix_hash": heal_report.raw_prefix_hash,
-                    "healed_prefix_hash": heal_report.healed_prefix_hash,
-                    "fixes_applied": heal_report.fixes_applied,
-                    "cache_miss_prevented": False,
-                    "secrets_redacted": secret_report_count,
-                    "breaker_action": verdict_action,
-                    "raw_preview": heal_report.raw_preview,
-                    "healed_preview": heal_report.healed_preview,
-                }
-            )
-            self.broadcast({"type": "update", "snapshot": self.snapshot()})
-            return Response(
-                content=err_bytes,
+            return _finalize_stream_error(
                 status_code=resp.status_code,
+                err_bytes=err_bytes,
                 media_type=resp.headers.get("content-type") or "application/json",
-                headers=resp_headers,
+                passthrough_headers={},
+                err_route=effective_route,
             )
 
         async def _gen() -> AsyncIterator[bytes]:
@@ -1418,9 +1486,17 @@ class CacheSurgeonRuntime:
             anthropic_usage = _AnthropicStreamUsageAccumulator()
             buf = ""
             completed = False
+            should_rehydrate = self.policy.secret_vault_mode == "reversible" and (
+                secret_report_count > 0 or self.vault.has_session_tokens(session_id)
+            )
             rehydrator = (
                 StreamRehydrator(self.vault, session_id, json_escape=True)
-                if (self.policy.secret_vault_mode == "reversible" and secret_report_count > 0)
+                if should_rehydrate
+                else None
+            )
+            rehydrate_fn = (
+                (lambda s: self.vault.rehydrate_text(s, session_id=session_id))
+                if should_rehydrate
                 else None
             )
             prov_alerts_stream: list[Any] = []
@@ -1452,6 +1528,7 @@ class CacheSurgeonRuntime:
                 mode=effective_stream_fw_mode,
                 extra_inspector=_stream_extra_inspector,
                 api_style=api_style,
+                rehydrate_fn=rehydrate_fn,
             )
 
             def _emit_out(lines: list[str]) -> bytes:
@@ -1688,7 +1765,12 @@ class CacheSurgeonRuntime:
     async def handle_count_tokens(self, request: Request) -> Response:
         """Side-effect-free Anthropic /v1/messages/count_tokens preview & passthrough."""
         assert self._client is not None
-        raw_payload = await request.json()
+        try:
+            raw_payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Malformed JSON request body.") from exc
+        if not isinstance(raw_payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object.")
         session_id, _ = self._request_session(request, raw_payload)
 
         scrubbed_payload, _ = self.vault.scrub_payload(
@@ -1714,7 +1796,12 @@ class CacheSurgeonRuntime:
         upstream_url = f"{base}?{query}" if query else base
         headers = self._forward_headers(request, "anthropic")
         serialized = json.dumps(healed_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        upstream_resp = await self._client.post(upstream_url, content=serialized, headers=headers)
+        try:
+            upstream_resp = await self._client.post(upstream_url, content=serialized, headers=headers)
+        except httpx.TimeoutException as exc:
+            raise HTTPException(status_code=504, detail="Upstream provider request timed out.") from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Upstream provider error: {exc}") from exc
         resp_headers = _passthrough_response_headers(upstream_resp.headers)
         return Response(
             content=upstream_resp.content,
@@ -1971,6 +2058,8 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         if not any(hmac.compare_digest(candidate, valid) for valid in cfg.proxy_api_keys):
             raise HTTPException(status_code=401, detail="Invalid or missing CacheSurgeon proxy key.")
         request.state.proxy_principal = runtime.sentinel_verifier.principal_scope(candidate)
+        if bearer and any(hmac.compare_digest(bearer, valid) for valid in cfg.proxy_api_keys):
+            request.state.proxy_key_via_bearer = True
 
     if WEB_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
@@ -2000,9 +2089,25 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         return runtime.snapshot()
 
     @app.post("/api/policies")
-    async def update_policies(policy: GuardrailPolicy, request: Request) -> dict[str, Any]:
+    async def update_policies(request: Request) -> dict[str, Any]:
         _require_admin(request)
-        runtime.policy = policy
+        try:
+            raw = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Malformed JSON policy payload.") from exc
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=422, detail="Policy payload must be a JSON object.")
+        merged = runtime.policy.model_dump()
+        for k, v in raw.items():
+            if k in merged:
+                merged[k] = v
+        try:
+            new_policy = GuardrailPolicy(**merged)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid policy configuration: {exc}") from exc
+        runtime.policy = new_policy
+        if hasattr(runtime.ledger, "save_active_policy"):
+            runtime.ledger.save_active_policy(runtime.policy.model_dump())
         snap = runtime.snapshot()
         runtime.broadcast({"type": "policy_updated", "snapshot": snap})
         return snap
@@ -2220,8 +2325,12 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             audit_only=audit_only,
         )
         if res.get("applied"):
-            runtime.broadcast({"type": "update", "snapshot": runtime.snapshot()})
-        return res
+            if hasattr(runtime.ledger, "save_active_policy"):
+                runtime.ledger.save_active_policy(runtime.policy.model_dump())
+            snap = runtime.snapshot()
+            runtime.broadcast({"type": "update", "snapshot": snap})
+            return {**res, "snapshot": snap}
+        return {**res, "snapshot": runtime.snapshot()}
 
     @app.post("/api/blackbox/rollback")
     async def blackbox_rollback_endpoint(request: Request) -> dict[str, Any]:
@@ -2233,8 +2342,12 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         autopilot = BlackBoxAutopilot(runtime.ledger, runtime.sentinel_verifier)
         res = autopilot.rollback_last(_apply)
         if res.get("rolled_back"):
-            runtime.broadcast({"type": "update", "snapshot": runtime.snapshot()})
-        return res
+            if hasattr(runtime.ledger, "save_active_policy"):
+                runtime.ledger.save_active_policy(runtime.policy.model_dump())
+            snap = runtime.snapshot()
+            runtime.broadcast({"type": "update", "snapshot": snap})
+            return {**res, "snapshot": snap}
+        return {**res, "snapshot": runtime.snapshot()}
 
     @app.get("/api/blackbox/verify-chain/{session_id}")
     async def blackbox_verify_chain_endpoint(session_id: str, request: Request) -> dict[str, Any]:

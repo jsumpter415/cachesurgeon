@@ -138,6 +138,7 @@ class ToolCallFirewall:
         mode: str = "block",  # off | audit | block
         extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
         api_style: str | None = None,
+        rehydrate_fn: Callable[[str], str] | None = None,
     ) -> tuple[dict[str, Any], ToolFirewallReport]:
         if (mode == "off" and not self.quarantined_tools) or not isinstance(response_json, dict):
             return response_json, ToolFirewallReport()
@@ -155,7 +156,8 @@ class ToolCallFirewall:
                         inspected += 1
                         name = str(block.get("name", ""))
                         args_str = json.dumps(block.get("input", {}), ensure_ascii=False)
-                        hit = self.inspect_tool_call(name, args_str, extra_inspector=extra_inspector, mode=mode)
+                        inspect_args = rehydrate_fn(args_str) if rehydrate_fn is not None else args_str
+                        hit = self.inspect_tool_call(name, inspect_args, extra_inspector=extra_inspector, mode=mode)
                         if hit:
                             rule, sev = hit
                             blocked.append(
@@ -192,7 +194,8 @@ class ToolCallFirewall:
                         inspected += 1
                         name = str(item.get("name", ""))
                         args_str = _extract_responses_item_args(item)
-                        hit = self.inspect_tool_call(name, args_str, extra_inspector=extra_inspector, mode=mode)
+                        inspect_args = rehydrate_fn(args_str) if rehydrate_fn is not None else args_str
+                        hit = self.inspect_tool_call(name, inspect_args, extra_inspector=extra_inspector, mode=mode)
                         if hit:
                             rule, sev = hit
                             blocked.append(
@@ -231,7 +234,8 @@ class ToolCallFirewall:
                     fn = tc.get("function", {}) if isinstance(tc, dict) else {}
                     name = str(fn.get("name", ""))
                     args_str = str(fn.get("arguments", ""))
-                    hit = self.inspect_tool_call(name, args_str, extra_inspector=extra_inspector, mode=mode)
+                    inspect_args = rehydrate_fn(args_str) if rehydrate_fn is not None else args_str
+                    hit = self.inspect_tool_call(name, inspect_args, extra_inspector=extra_inspector, mode=mode)
                     if hit:
                         rule, sev = hit
                         blocked.append(
@@ -276,12 +280,14 @@ class StreamToolCallGuard:
         mode: str = "block",
         extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
         api_style: str | None = None,
+        rehydrate_fn: Callable[[str], str] | None = None,
     ) -> None:
         self._firewall = firewall
         self._provider = provider
         self._mode = mode
         self._extra_inspector = extra_inspector
         self._api_style = api_style or ("messages" if provider == "anthropic" else "chat_completions")
+        self._rehydrate_fn = rehydrate_fn
         self._report = ToolFirewallReport()
 
         # Anthropic SSE state
@@ -442,8 +448,11 @@ class StreamToolCallGuard:
         self._anthropic_partial_json = []
         self._anthropic_buffer = []
 
+        inspect_args = self._rehydrate_fn(args_str) if self._rehydrate_fn is not None else args_str
         self._report.inspected_count += 1
-        hit = self._firewall.inspect_tool_call(name, args_str, extra_inspector=self._extra_inspector, mode=self._mode)
+        hit = self._firewall.inspect_tool_call(
+            name, inspect_args, extra_inspector=self._extra_inspector, mode=self._mode
+        )
         if hit is None:
             return buf
 
@@ -586,7 +595,10 @@ class StreamToolCallGuard:
             self._report.inspected_count += 1
             name = call["name"]
             args_str = _normalize_args_for_inspection(call["arguments"])
-            hit = self._firewall.inspect_tool_call(name, args_str, extra_inspector=self._extra_inspector, mode=self._mode)
+            inspect_args = self._rehydrate_fn(args_str) if self._rehydrate_fn is not None else args_str
+            hit = self._firewall.inspect_tool_call(
+                name, inspect_args, extra_inspector=self._extra_inspector, mode=self._mode
+            )
             if hit is not None:
                 rule, sev = hit
                 self._report.blocked.append(
@@ -675,8 +687,11 @@ class StreamToolCallGuard:
         args_str: str,
     ) -> dict[str, Any] | None:
         """Inspects one Responses tool item once and returns replacement message item if blocked in block mode."""
+        inspect_args = self._rehydrate_fn(args_str) if self._rehydrate_fn is not None else args_str
         self._report.inspected_count += 1
-        hit = self._firewall.inspect_tool_call(name, args_str, extra_inspector=self._extra_inspector, mode=self._mode)
+        hit = self._firewall.inspect_tool_call(
+            name, inspect_args, extra_inspector=self._extra_inspector, mode=self._mode
+        )
         replacement: dict[str, Any] | None = None
         if hit is not None:
             rule, sev = hit

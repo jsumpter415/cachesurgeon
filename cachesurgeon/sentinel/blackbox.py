@@ -28,6 +28,20 @@ from cachesurgeon.sentinel.governance import compute_policy_hash
 
 GENESIS_HASH = "0" * 64
 
+_SECURITY_MODE_RANKS: dict[str, dict[str, int]] = {
+    "tool_firewall_mode": {"off": 0, "audit": 1, "block": 2},
+    "rug_pull_mode": {"off": 0, "audit": 1, "quarantine": 2},
+    "provenance_guard_mode": {"off": 0, "audit": 1, "block": 2},
+    "secret_vault_mode": {"off": 0, "redact": 1, "reversible": 1},
+    "breaker_action": {"warn": 0, "pivot": 1, "trip": 2},
+}
+_SECURITY_BOOL_CONTROLS: tuple[str, ...] = (
+    "sentinel_enabled",
+    "circuit_breaker_enabled",
+    "redact_pii",
+    "failover_on_refusal",
+)
+
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -203,9 +217,8 @@ class PolicyTimeMachine:
         limit: int = 500,
     ) -> BlastRadiusDiff:
         t0 = time.perf_counter()
-        requests = self._ledger.recent_requests(limit=limit)
-        findings = self._ledger.list_sentinel_findings(limit=limit)
-        pins = self._ledger.list_tool_pins()
+        requests = self._ledger.recent_requests(limit=limit, include_demo=False)
+        findings = self._ledger.list_sentinel_findings(limit=limit, include_demo=False)
 
         cur_d = current_policy.model_dump()
         cand_d = candidate_policy.model_dump()
@@ -261,7 +274,7 @@ class PolicyTimeMachine:
 
         # Counterfactual Sentinel rug-pull & provenance tightening
         if current_policy.rug_pull_mode != "quarantine" and candidate_policy.rug_pull_mode == "quarantine":
-            rp_events = sum(1 for f in findings if "rug_pull" in str(f.get("kind") or ""))
+            rp_events = sum(1 for f in findings if str(f.get("kind") or "") == "rug_pull_quarantined")
             if rp_events > 0:
                 threats_would_block += rp_events
                 reasons.append(f"Quarantines {rp_events} detected MCP rug-pull drift events pre-LLM.")
@@ -282,23 +295,28 @@ class PolicyTimeMachine:
             benign_interrupted += max(1, auto_repins)
             reasons.append("Disabling benign auto-repin interrupts developers on harmless tool wording tweaks.")
 
-        # Unused MCP schema tax savings estimate
-        bloated_unused = [
-            p
-            for p in pins
-            if int(p.get("avg_schema_tokens") or 0) >= 800
-            and int(p.get("seen_declarations") or 0) >= 10
-            and int(p.get("seen_calls") or 0) == 0
-        ]
-        if bloated_unused and policy_diff:
-            for p in bloated_unused:
-                usd_saved += round((int(p.get("avg_schema_tokens") or 0) * 30 * 3.0) / 1_000_000.0, 4)
+        # Reject any candidate that weakens an active security control
+        security_downgraded = False
+        for ctrl, ranks in _SECURITY_MODE_RANKS.items():
+            cur_val = str(cur_d.get(ctrl) or "")
+            cand_val = str(cand_d.get(ctrl) or "")
+            if ranks.get(cand_val, 0) < ranks.get(cur_val, 0):
+                security_downgraded = True
+                reasons.append(f"Rejected: security control '{ctrl}' downgraded ({cur_val} -> {cand_val}).")
+        for ctrl in _SECURITY_BOOL_CONTROLS:
+            if bool(cur_d.get(ctrl)) and not bool(cand_d.get(ctrl)):
+                security_downgraded = True
+                reasons.append(f"Rejected: security control '{ctrl}' disabled.")
 
         if not reasons and policy_diff:
             reasons.append(f"Evaluated {len(policy_diff)} policy delta(s) across {len(requests)} recorded turns.")
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        safe = benign_interrupted == 0 and (threats_would_block > 0 or loops_would_halt > 0 or usd_saved > 0)
+        safe = (
+            not security_downgraded
+            and benign_interrupted == 0
+            and (threats_would_block > 0 or loops_would_halt > 0 or usd_saved > 0)
+        )
 
         return BlastRadiusDiff(
             elapsed_ms=elapsed_ms,
@@ -445,7 +463,7 @@ def export_autopsy_capsule(
     recorder = FlightRecorder(ledger)
     chain = recorder.verify_session_chain(session_id)
     turns = ledger.list_flight_turns(session_id)
-    findings = [f for f in ledger.list_sentinel_findings(limit=200) if f.get("session_id") == session_id]
+    findings = ledger.list_sentinel_findings(limit=200, session_id=session_id)
 
     payload = {
         "schema_version": "1.0",

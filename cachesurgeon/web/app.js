@@ -1,6 +1,9 @@
 const state = {
   snapshot: null,
   selectedRequestId: null,
+  selectedSession: null,
+  policyDirty: false,
+  sentinelFetchSeq: 0,
   lastTriggerEl: null,
   adminToken: sessionStorage.getItem("cachesurgeon_admin_token") || "",
   eventSource: null,
@@ -120,7 +123,7 @@ function renderXray(req) {
   els.xrayHealed.textContent = fmtPreview(req.healed_preview);
 }
 
-function renderSnapshot(snap) {
+function renderSnapshot(snap, { forcePolicySync = false } = {}) {
   if (!snap) return;
   state.snapshot = snap;
   const s = snap.summary || {};
@@ -150,8 +153,11 @@ function renderSnapshot(snap) {
     s.avg_ttft_ms || 0
   )}ms TTFT • ${ttl.tracked_sessions || 0} TTL tracked`;
 
-  // Sync policy inputs
-  if (snap.policy) {
+  // Sync policy inputs (skip while user is editing/focused unless forced)
+  const policyFocused = Boolean(
+    els.policyForm && document.activeElement && els.policyForm.contains(document.activeElement)
+  );
+  if (snap.policy && (forcePolicySync || (!state.policyDirty && !policyFocused))) {
     els.polSurgeon.checked = Boolean(snap.policy.prefix_surgeon_enabled);
     els.polAnthropic.checked = Boolean(snap.policy.inject_anthropic_cache_control);
     els.polTtl.checked = Boolean(snap.policy.ttl_warmer_enabled);
@@ -168,6 +174,7 @@ function renderSnapshot(snap) {
   if (!reqs.length) {
     els.requestsBody.innerHTML = `<tr><td colspan="5" class="empty-cell">No proxied agent traffic yet. Click <strong>Simulate Agent Attack &amp; Leak</strong> or point your agent at <code>http://127.0.0.1:8787</code>.</td></tr>`;
     state.selectedRequestId = null;
+    state.selectedSession = null;
     renderXray(null);
   } else {
     if (!state.selectedRequestId || !reqs.some((r) => r.id === state.selectedRequestId)) {
@@ -210,6 +217,7 @@ function renderSnapshot(snap) {
       .join("");
 
     const selectedObj = reqs.find((r) => r.id === state.selectedRequestId) || reqs[0];
+    state.selectedSession = selectedObj?.session_id || null;
     renderXray(selectedObj);
   }
 
@@ -547,28 +555,41 @@ function renderSentinelForensics(forensics) {
 }
 
 async function fetchSentinelDetails() {
+  const seq = ++state.sentinelFetchSeq;
   try {
     const [pinsRes, forensicsRes] = await Promise.all([
       fetch("/api/sentinel/pins", { headers: authHeaders() }),
       fetch("/api/sentinel/forensics", { headers: authHeaders() }),
     ]);
-    if (pinsRes.ok) renderSentinelPins(await pinsRes.json());
-    if (forensicsRes.ok) renderSentinelForensics(await forensicsRes.json());
+    const [pinsData, forensicsData] = await Promise.all([
+      pinsRes.ok ? pinsRes.json() : null,
+      forensicsRes.ok ? forensicsRes.json() : null,
+    ]);
+    if (seq !== state.sentinelFetchSeq) return;
+    if (pinsData !== null) renderSentinelPins(pinsData);
+    if (forensicsData !== null) renderSentinelForensics(forensicsData);
   } catch {
     // non-fatal during startup or reconnect
   }
 }
 
 async function fetchSentinelAll() {
+  const seq = ++state.sentinelFetchSeq;
   try {
     const [statusRes, pinsRes, forensicsRes] = await Promise.all([
       fetch("/api/sentinel/status", { headers: authHeaders() }),
       fetch("/api/sentinel/pins", { headers: authHeaders() }),
       fetch("/api/sentinel/forensics", { headers: authHeaders() }),
     ]);
-    if (statusRes.ok) renderSentinelStatus(await statusRes.json());
-    if (pinsRes.ok) renderSentinelPins(await pinsRes.json());
-    if (forensicsRes.ok) renderSentinelForensics(await forensicsRes.json());
+    const [statusData, pinsData, forensicsData] = await Promise.all([
+      statusRes.ok ? statusRes.json() : null,
+      pinsRes.ok ? pinsRes.json() : null,
+      forensicsRes.ok ? forensicsRes.json() : null,
+    ]);
+    if (seq !== state.sentinelFetchSeq) return;
+    if (statusData !== null) renderSentinelStatus(statusData);
+    if (pinsData !== null) renderSentinelPins(pinsData);
+    if (forensicsData !== null) renderSentinelForensics(forensicsData);
   } catch {
     // non-fatal during startup or reconnect
   }
@@ -641,12 +662,40 @@ function openModal(dialog, trigger) {
   dialog.showModal();
 }
 
+function openAuthDialogIfNeeded(status) {
+  if (status === 401 && els.authDialog && !els.authDialog.open) {
+    els.authDialog.showModal();
+  }
+}
+
+async function readErrorPayload(res) {
+  const raw = await res.text();
+  if (!raw) return { detail: `HTTP ${res.status}` };
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return { detail: raw };
+  }
+}
+
+function selectRequestRow(reqId) {
+  if (!state.snapshot) return;
+  const reqs = state.snapshot.requests || [];
+  const selectedObj = reqs.find((r) => r.id === reqId);
+  if (!selectedObj) return;
+  state.selectedRequestId = selectedObj.id;
+  state.selectedSession = selectedObj.session_id || null;
+  els.requestsBody.querySelectorAll("tr[data-req-id]").forEach((tr) => {
+    tr.classList.toggle("is-selected", Number(tr.dataset.reqId) === state.selectedRequestId);
+  });
+  renderXray(selectedObj);
+}
+
 function bindEvents() {
   els.requestsBody.addEventListener("click", (e) => {
     const row = e.target.closest("tr[data-req-id]");
     if (!row || !state.snapshot) return;
-    state.selectedRequestId = Number(row.dataset.reqId);
-    renderSnapshot(state.snapshot);
+    selectRequestRow(Number(row.dataset.reqId));
   });
 
   els.requestsBody.addEventListener("keydown", (e) => {
@@ -654,8 +703,7 @@ function bindEvents() {
     const row = e.target.closest("tr[data-req-id]");
     if (!row || !state.snapshot) return;
     e.preventDefault();
-    state.selectedRequestId = Number(row.dataset.reqId);
-    renderSnapshot(state.snapshot);
+    selectRequestRow(Number(row.dataset.reqId));
   });
 
   els.simulateBtn.addEventListener("click", async () => {
@@ -825,6 +873,13 @@ function bindEvents() {
     if (bbOutput) bbOutput.textContent = JSON.stringify(payloadObj, null, 2);
   }
 
+  async function handleBlackBoxHttpError(res) {
+    openAuthDialogIfNeeded(res.status);
+    const errPayload = await readErrorPayload(res);
+    if (bbStatusTag) bbStatusTag.textContent = `HTTP ${res.status}`;
+    if (bbOutput) bbOutput.textContent = JSON.stringify(errPayload, null, 2);
+  }
+
   if (bbSimBtn) {
     bbSimBtn.addEventListener("click", async () => {
       bbSimBtn.disabled = true;
@@ -838,9 +893,14 @@ function bindEvents() {
             failover_on_refusal: true,
           }),
         });
+        if (!res.ok) {
+          await handleBlackBoxHttpError(res);
+          return;
+        }
         const data = await res.json();
         renderBlackBoxDiff(data, data.safe_to_auto_apply ? "SAFE (0 FP)" : "REVIEW", data);
       } catch (err) {
+        if (bbStatusTag) bbStatusTag.textContent = "ERR NET";
         if (bbOutput) bbOutput.textContent = `Time Machine error: ${err}`;
       } finally {
         bbSimBtn.disabled = false;
@@ -857,9 +917,17 @@ function bindEvents() {
           headers: authHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({}),
         });
+        if (!res.ok) {
+          await handleBlackBoxHttpError(res);
+          return;
+        }
         const data = await res.json();
         renderBlackBoxDiff(data.blast_radius, data.applied ? "APPLIED" : "NO-OP / GATED", data);
+        if (data.applied) state.policyDirty = false;
+        if (data.snapshot) renderSnapshot(data.snapshot, { forcePolicySync: Boolean(data.applied) });
+        if (data.verification) renderVerifierResult(data.verification, data.node_public_key);
       } catch (err) {
+        if (bbStatusTag) bbStatusTag.textContent = "ERR NET";
         if (bbOutput) bbOutput.textContent = `Autopilot error: ${err}`;
       } finally {
         bbAutoBtn.disabled = false;
@@ -875,9 +943,17 @@ function bindEvents() {
           method: "POST",
           headers: authHeaders(),
         });
+        if (!res.ok) {
+          await handleBlackBoxHttpError(res);
+          return;
+        }
         const data = await res.json();
         renderBlackBoxDiff(null, data.rolled_back ? "ROLLED BACK" : "NO HISTORY", data);
+        if (data.rolled_back) state.policyDirty = false;
+        if (data.snapshot) renderSnapshot(data.snapshot, { forcePolicySync: Boolean(data.rolled_back) });
+        if (data.verification) renderVerifierResult(data.verification, data.node_public_key);
       } catch (err) {
+        if (bbStatusTag) bbStatusTag.textContent = "ERR NET";
         if (bbOutput) bbOutput.textContent = `Rollback error: ${err}`;
       } finally {
         bbRollbackBtn.disabled = false;
@@ -887,15 +963,28 @@ function bindEvents() {
 
   if (bbVerifyBtn) {
     bbVerifyBtn.addEventListener("click", async () => {
+      if (!state.selectedSession) {
+        if (bbStatusTag) bbStatusTag.textContent = "SELECT SESSION";
+        if (bbOutput) {
+          bbOutput.textContent =
+            "Select a request row in the Surgery Stream to verify its Merkle chain.";
+        }
+        return;
+      }
       bbVerifyBtn.disabled = true;
       try {
-        const sid = encodeURIComponent(state.selectedSession || "default");
+        const sid = encodeURIComponent(state.selectedSession);
         const res = await fetch(`/api/blackbox/verify-chain/${sid}`, {
           headers: authHeaders(),
         });
+        if (!res.ok) {
+          await handleBlackBoxHttpError(res);
+          return;
+        }
         const data = await res.json();
         renderBlackBoxDiff(null, data.valid ? "MERKLE VALID" : "TAMPERED", data);
       } catch (err) {
+        if (bbStatusTag) bbStatusTag.textContent = "ERR NET";
         if (bbOutput) bbOutput.textContent = `Merkle verify error: ${err}`;
       } finally {
         bbVerifyBtn.disabled = false;
@@ -903,9 +992,18 @@ function bindEvents() {
     });
   }
 
+  if (els.policyForm) {
+    const markPolicyDirty = () => {
+      state.policyDirty = true;
+    };
+    els.policyForm.addEventListener("input", markPolicyDirty);
+    els.policyForm.addEventListener("change", markPolicyDirty);
+  }
+
   els.policyForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const policy = {
+      ...(state.snapshot?.policy || {}),
       prefix_surgeon_enabled: els.polSurgeon.checked,
       relocate_timestamps: els.polSurgeon.checked,
       inject_anthropic_cache_control: els.polAnthropic.checked,
@@ -913,26 +1011,30 @@ function bindEvents() {
       secret_vault_mode: els.polVault.value,
       redact_pii: els.polVault.value !== "off",
       tool_firewall_mode: els.polFirewall.value,
-      circuit_breaker_enabled: true,
       breaker_action: els.polBreaker.value,
       loop_repeat_threshold: Number(els.polRepeats.value) || 3,
       max_session_usd: Number(els.polBudget.value) || 5.0,
       cascade_mode: els.polCascade.value,
-      cheap_cascade_model: "gpt-6-luna",
-      local_fallback_model: "gemma4:e4b",
-      local_speed_mode: "turbo",
     };
-    const res = await fetch("/api/policies", {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify(policy),
-    });
-    if (res.ok) {
-      renderSnapshot(await res.json());
+    try {
+      const res = await fetch("/api/policies", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(policy),
+      });
+      if (!res.ok) {
+        openAuthDialogIfNeeded(res.status);
+        els.policySavedTag.textContent = `ERR ${res.status}`;
+        return;
+      }
+      state.policyDirty = false;
+      renderSnapshot(await res.json(), { forcePolicySync: true });
       els.policySavedTag.textContent = "SAVED";
       setTimeout(() => {
         els.policySavedTag.textContent = "LIVE";
       }, 1400);
+    } catch {
+      els.policySavedTag.textContent = "ERR NET";
     }
   });
 
@@ -949,20 +1051,31 @@ function bindEvents() {
 
   els.licenseForm.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const res = await fetch("/api/license", {
-      method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({
-        license_key: els.licenseKeyInput.value.trim(),
-        public_key_b64: els.licensePubInput.value.trim() || null,
-      }),
-    });
-    const data = await res.json();
-    if (data.license?.valid) {
-      els.licenseFeedback.textContent = `Activated ${data.license.tier.toUpperCase()} license for ${data.license.org}.`;
-      renderSnapshot(data.snapshot);
-    } else {
-      els.licenseFeedback.textContent = data.license?.error || "License verification failed.";
+    try {
+      const res = await fetch("/api/license", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          license_key: els.licenseKeyInput.value.trim(),
+          public_key_b64: els.licensePubInput.value.trim() || null,
+        }),
+      });
+      if (!res.ok) {
+        openAuthDialogIfNeeded(res.status);
+        const errPayload = await readErrorPayload(res);
+        els.licenseFeedback.textContent =
+          errPayload.detail || `License request failed (HTTP ${res.status}).`;
+        return;
+      }
+      const data = await res.json();
+      if (data.license?.valid) {
+        els.licenseFeedback.textContent = `Activated ${data.license.tier.toUpperCase()} license for ${data.license.org}.`;
+        if (data.snapshot) renderSnapshot(data.snapshot);
+      } else {
+        els.licenseFeedback.textContent = data.license?.error || "License verification failed.";
+      }
+    } catch {
+      els.licenseFeedback.textContent = "Unable to reach /api/license. Check proxy connection.";
     }
   });
 

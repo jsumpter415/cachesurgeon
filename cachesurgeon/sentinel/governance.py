@@ -144,7 +144,7 @@ def build_governance_attestation(
             "tools_blocked": int(summary.get("tools_blocked") or 0),
             "provenance_exfil_blocked": provenance_blocks,
             "refusal_failovers": refusal_failovers,
-            "loops_prevented": int(summary.get("loops_prevented") or 0),
+            "loops_prevented": int(summary.get("loops_halted") or summary.get("loops_prevented") or 0),
             "cache_misses_prevented": int(summary.get("cache_misses_prevented") or 0),
         },
         "mcp_supply_chain": {

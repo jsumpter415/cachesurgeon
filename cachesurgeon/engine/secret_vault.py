@@ -241,6 +241,12 @@ class SecretVault:
             return {}
         return {token: raw for raw, token in raw_map.items()}
 
+    def has_session_tokens(self, session_id: str) -> bool:
+        """Returns True if the session has active reversible tokens in the vault."""
+        with self._lock:
+            self._evict_expired_and_lru()
+            return bool(self._token_to_raw.get(session_id))
+
     def clear_session(self, session_id: str) -> None:
         with self._lock:
             self._drop_session_unlocked(session_id)

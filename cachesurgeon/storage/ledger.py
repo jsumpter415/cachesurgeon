@@ -236,6 +236,12 @@ class TelemetryLedger:
                     claim_token TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS runtime_policy (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    policy_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             # Keep historical pins in administrator scope and never grant them to a session.
@@ -429,11 +435,17 @@ class TelemetryLedger:
             "incidents_by_kind": inc_counts,
         }
 
-    def recent_requests(self, limit: int = 40) -> list[dict[str, Any]]:
+    def recent_requests(self, limit: int = 50, include_demo: bool = True) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM requests ORDER BY id DESC LIMIT ?", (limit,)
-            ).fetchall()
+            if include_demo:
+                rows = conn.execute(
+                    "SELECT * FROM requests ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM requests WHERE is_demo = 0 ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
         results = []
         for r in rows:
             item = dict(r)
@@ -746,39 +758,29 @@ class TelemetryLedger:
         call_inc = 1 if was_called else 0
         decl_inc = 1 if tokens > 0 else 0
         with self._lock, self._connect() as conn:
-            row = conn.execute(
-                "SELECT seen_calls, seen_declarations, avg_schema_tokens FROM tool_pins WHERE tool_name = ? AND session_id = ?",
-                (cleaned, session_id),
-            ).fetchone()
-            if row is None:
-                conn.execute(
-                    """
-                    INSERT INTO tool_pins (
-                        session_id, tool_name, canonical_hash, description_snapshot, schema_snapshot,
-                        status, first_seen_at, last_seen_at, mutation_count, last_diff_summary,
-                        seen_calls, seen_declarations, avg_schema_tokens
-                    ) VALUES (?, ?, '', '', '{}', 'pinned', ?, ?, 0, '', ?, ?, ?)
-                    """,
-                    (session_id, cleaned, now, now, call_inc, decl_inc, tokens),
-                )
-                return
-
-            prev_calls = int(row["seen_calls"] or 0)
-            prev_decls = int(row["seen_declarations"] or 0)
-            prev_avg = int(row["avg_schema_tokens"] or 0)
-            new_calls = prev_calls + call_inc
-            new_decls = prev_decls + decl_inc
-            if decl_inc:
-                new_avg = int(round(((prev_avg * prev_decls) + tokens) / new_decls))
-            else:
-                new_avg = prev_avg
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
-                UPDATE tool_pins
-                SET seen_calls = ?, seen_declarations = ?, avg_schema_tokens = ?, last_seen_at = ?
-                WHERE tool_name = ? AND session_id = ?
+                INSERT INTO tool_pins (
+                    session_id, tool_name, canonical_hash, description_snapshot, schema_snapshot,
+                    status, first_seen_at, last_seen_at, mutation_count, last_diff_summary,
+                    seen_calls, seen_declarations, avg_schema_tokens
+                ) VALUES (?, ?, '', '', '{}', 'pinned', ?, ?, 0, '', ?, ?, ?)
+                ON CONFLICT(session_id, tool_name) DO UPDATE SET
+                    seen_calls = tool_pins.seen_calls + excluded.seen_calls,
+                    seen_declarations = tool_pins.seen_declarations + excluded.seen_declarations,
+                    avg_schema_tokens = CASE
+                        WHEN excluded.seen_declarations > 0 THEN CAST(
+                            ROUND(
+                                ((tool_pins.avg_schema_tokens * tool_pins.seen_declarations) + excluded.avg_schema_tokens) * 1.0
+                                / (tool_pins.seen_declarations + excluded.seen_declarations)
+                            ) AS INTEGER
+                        )
+                        ELSE tool_pins.avg_schema_tokens
+                    END,
+                    last_seen_at = excluded.last_seen_at
                 """,
-                (new_calls, new_decls, new_avg, now, cleaned, session_id),
+                (session_id, cleaned, now, now, call_inc, decl_inc, tokens),
             )
 
     def record_sentinel_finding(self, finding: dict[str, Any]) -> int:
@@ -823,11 +825,26 @@ class TelemetryLedger:
             ).fetchone()
             return json.loads(row[0]) if row else None
 
-    def list_sentinel_findings(self, limit: int = 50) -> list[dict[str, Any]]:
+    def list_sentinel_findings(
+        self,
+        limit: int = 100,
+        session_id: str | None = None,
+        include_demo: bool = True,
+    ) -> list[dict[str, Any]]:
+        capped = max(1, int(limit))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if not include_demo:
+            clauses.append("is_demo = 0")
+        where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(capped)
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM sentinel_findings ORDER BY id DESC LIMIT ?",
-                (max(1, int(limit)),),
+                f"SELECT * FROM sentinel_findings {where_sql}ORDER BY id DESC LIMIT ?",
+                tuple(params),
             ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
@@ -1133,6 +1150,34 @@ class TelemetryLedger:
             conn.execute(
                 "UPDATE autopilot_history SET rolled_back = 1 WHERE event_id = ?",
                 (event_id,),
+            )
+
+    def get_active_policy(self) -> dict[str, Any] | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT policy_json FROM runtime_policy WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            parsed = json.loads(row["policy_json"])
+        except (json.JSONDecodeError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def save_active_policy(self, policy_dict: dict[str, Any]) -> None:
+        payload = json.dumps(policy_dict, sort_keys=True)
+        now = _utc_now()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO runtime_policy (id, policy_json, updated_at)
+                VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    policy_json = excluded.policy_json,
+                    updated_at = excluded.updated_at
+                """,
+                (payload, now),
             )
 
     def clear_all(self) -> None:

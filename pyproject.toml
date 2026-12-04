@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cachesurgeon"
-version = "0.3.0"
+version = "0.3.1"
 description = "CacheSurgeon — Active AI Agent Prefix-Cache Surgeon, Sentinel MCP Rug-Pull Guard, Reversible Secret Vault, and Streaming Tool-Call Firewall."
 readme = "README.md"
 license = "MIT"
