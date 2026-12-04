@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import threading
 import time
 from contextlib import closing
@@ -75,11 +76,21 @@ class TelemetryLedger:
                 raise PermissionError(f"Database file '{self.db_path}' is read-only or inaccessible.")
         for suffix in ("-wal", "-shm", "-journal"):
             sidecar = Path(f"{self.db_path}{suffix}")
-            if sidecar.exists() and (
-                not sidecar.is_file()
-                or (not _is_posix_root() and not os.access(sidecar, os.R_OK | os.W_OK))
-            ):
+            try:
+                st = sidecar.stat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                # Windows may transiently return WinError 5 (delete-pending) while SQLite unlinks -wal/-shm
+                if os.name == "nt":
+                    continue
                 raise PermissionError(f"Database sidecar '{sidecar}' is read-only or invalid.")
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"Database sidecar '{sidecar}' is read-only or invalid.")
+            if not _is_posix_root() and not os.access(sidecar, os.R_OK | os.W_OK):
+                # Re-check existence in case another process's SQLite close just unlinked the sidecar
+                if sidecar.exists():
+                    raise PermissionError(f"Database sidecar '{sidecar}' is read-only or invalid.")
         self._lock = threading.Lock()
         self._init_schema()
 
