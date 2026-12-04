@@ -188,10 +188,22 @@ class SecretVault:
             self._evict_expired_and_lru(now)
             return token
 
+    def _clean_digest(self, session_id: str, text: str) -> bytes:
+        h = hashlib.blake2b(key=self._instance_salt, digest_size=16)
+        h.update(session_id.encode("utf-8", errors="surrogatepass"))
+        h.update(b"\x00")
+        h.update(text.encode("utf-8", errors="surrogatepass"))
+        return h.digest()
+
     def _is_known_clean(self, digest: bytes, redact_pii: bool) -> bool:
-        if digest in self._clean_digests_all:
-            return True
-        return (not redact_pii) and (digest in self._clean_digests_secrets)
+        with self._lock:
+            if digest in self._clean_digests_all:
+                self._clean_digests_all.move_to_end(digest)
+                return True
+            if not redact_pii and digest in self._clean_digests_secrets:
+                self._clean_digests_secrets.move_to_end(digest)
+                return True
+            return False
 
     def _remember_clean(self, digest: bytes, redact_pii: bool) -> None:
         cache = self._clean_digests_all if redact_pii else self._clean_digests_secrets
@@ -215,9 +227,10 @@ class SecretVault:
         if len(text) < _MIN_MATCH_LEN:
             return text
 
+        is_dry_run = _raw_map is not None
         digest: bytes | None = None
         if len(text) >= _CLEAN_CACHE_MIN_LEN:
-            digest = hashlib.blake2b(text.encode("utf-8", errors="surrogatepass"), digest_size=16).digest()
+            digest = self._clean_digest(session_id, text)
             if self._is_known_clean(digest, redact_pii):
                 return text
 
@@ -258,7 +271,7 @@ class SecretVault:
 
             out = pattern.sub(_replace, out)
 
-        if digest is not None and not found_any:
+        if digest is not None and not found_any and not is_dry_run:
             self._remember_clean(digest, redact_pii)
         return out
 
@@ -325,7 +338,7 @@ class SecretVault:
             # In permanent redaction mode, drop the reverse lookup so tokens cannot be re-hydrated
             self._token_to_raw.pop(session_id, None)
 
-        return (out if out is not None else payload), SecretRedactionReport(findings=findings)
+        return (out if out is not None else dict(payload)), SecretRedactionReport(findings=findings)
 
     def rehydrate_text(self, text: str, session_id: str, *, json_escape: bool = False) -> str:
         """Restores opaque vault tokens back to original values when reversible mode is enabled."""
