@@ -177,10 +177,32 @@ def test_secret_vault_clean_digest_cache_respects_redact_pii_toggle() -> None:
     # First pass with redact_pii=False: clean of secrets, cached only in secrets-only cache
     scrubbed_no_pii, rep_no_pii = vault.scrub_payload(payload, session_id="pii-toggle", redact_pii=False)
     assert rep_no_pii.count == 0
-    assert scrubbed_no_pii is payload
+    assert scrubbed_no_pii is not payload
+    assert scrubbed_no_pii["messages"] is payload["messages"]
 
     # Second pass with redact_pii=True MUST still detect and redact both PII items
     scrubbed_with_pii, rep_with_pii = vault.scrub_payload(payload, session_id="pii-toggle", redact_pii=True)
     assert rep_with_pii.count == 2
     assert "oncall@example.org" not in scrubbed_with_pii["messages"][0]["content"]
     assert "123-45-6789" not in scrubbed_with_pii["messages"][0]["content"]
+
+
+def test_secret_vault_dry_run_and_session_isolation_on_clean_cache() -> None:
+    vault = SecretVault()
+    clean_text = "Clean engineering prompt discussing architecture and caching invariants." * 2
+    payload = {"model": "claude-sonnet-4", "messages": [{"role": "user", "content": clean_text}]}
+
+    # dry_run=True must not mutate clean-digest caches
+    out_dry, rep_dry = vault.scrub_payload(payload, session_id="sess-a", dry_run=True)
+    assert rep_dry.count == 0
+    assert out_dry is not payload
+    assert len(vault._clean_digests_all) == 0
+    assert len(vault._clean_digests_secrets) == 0
+
+    # Live call populates clean cache scoped to sess-a only (not sess-b)
+    out_live, _ = vault.scrub_payload(payload, session_id="sess-a", dry_run=False)
+    out_live["model"] = "mutated-model"
+    assert payload["model"] == "claude-sonnet-4"
+    assert len(vault._clean_digests_all) == 1
+    assert vault._is_known_clean(vault._clean_digest("sess-a", clean_text), redact_pii=True)
+    assert not vault._is_known_clean(vault._clean_digest("sess-b", clean_text), redact_pii=True)
