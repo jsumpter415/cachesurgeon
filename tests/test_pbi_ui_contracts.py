@@ -300,3 +300,12 @@ def test_blackbox_autopilot_and_rollback_clear_policy_dirty_and_force_sync() -> 
     assert "forcePolicySync: Boolean(data.applied)" in app_js
     assert "if (data.rolled_back) state.policyDirty = false;" in app_js
     assert "forcePolicySync: Boolean(data.rolled_back)" in app_js
+
+
+def test_sentinel_pins_button_re_enables_in_finally_if_still_connected() -> None:
+    """Round 3 PBI UI Defect 1: Approve/Quarantine button restores state in finally when refresh fails."""
+    app_js = _read_app_js()
+    block = _extract_block(app_js, "if (els.sentinelPinsBody)", "// --- BlackBox Time Machine")
+    assert "finally {" in block
+    assert "if (btn.isConnected)" in block
+    assert "openAuthDialogIfNeeded(res.status)" in block

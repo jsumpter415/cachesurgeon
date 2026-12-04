@@ -975,20 +975,13 @@ class CacheSurgeonRuntime:
                     return alert.rule, alert.severity
             return None
 
-        effective_fw_mode = self.policy.tool_firewall_mode
-        if (
-            effective_fw_mode == "off"
-            and self.policy.sentinel_enabled
-            and self.policy.provenance_guard_mode != "off"
-        ):
-            effective_fw_mode = self.policy.provenance_guard_mode
-
         firewall = ToolCallFirewall(self.ledger.quarantined_tool_names(session_id))
         resp_json, fw_report = firewall.inspect_response(
             resp_json,
             provider=incoming_provider,
-            mode=effective_fw_mode,
-            extra_inspector=_nonstream_extra_inspector,
+            mode=self.policy.tool_firewall_mode,
+            extra_inspector=_nonstream_extra_inspector if self.policy.sentinel_enabled else None,
+            extra_inspector_mode=self.policy.provenance_guard_mode if self.policy.sentinel_enabled else "off",
             api_style=effective_api_style,
             rehydrate_fn=(
                 (lambda s: self.vault.rehydrate_text(s, session_id))
@@ -1514,19 +1507,12 @@ class CacheSurgeonRuntime:
                         return alert.rule, alert.severity
                 return None
 
-            effective_stream_fw_mode = self.policy.tool_firewall_mode
-            if (
-                effective_stream_fw_mode == "off"
-                and self.policy.sentinel_enabled
-                and self.policy.provenance_guard_mode != "off"
-            ):
-                effective_stream_fw_mode = self.policy.provenance_guard_mode
-
             stream_guard = StreamToolCallGuard(
                 firewall=ToolCallFirewall(self.ledger.quarantined_tool_names(session_id)),
                 provider=incoming_provider,
-                mode=effective_stream_fw_mode,
-                extra_inspector=_stream_extra_inspector,
+                mode=self.policy.tool_firewall_mode,
+                extra_inspector=_stream_extra_inspector if self.policy.sentinel_enabled else None,
+                extra_inspector_mode=self.policy.provenance_guard_mode if self.policy.sentinel_enabled else "off",
                 api_style=api_style,
                 rehydrate_fn=rehydrate_fn,
             )

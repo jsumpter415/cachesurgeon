@@ -115,21 +115,45 @@ class ToolCallFirewall:
     def __init__(self, quarantined_tools: frozenset[str] = frozenset()) -> None:
         self.quarantined_tools = quarantined_tools
 
+    def _inspect_with_enforcement(
+        self,
+        name: str,
+        args_str: str,
+        extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
+        mode: str = "block",
+        extra_inspector_mode: str | None = None,
+    ) -> tuple[str, str, bool] | None:
+        """Returns (rule, severity, should_block), supporting independent extra_inspector_mode."""
+        if name in self.quarantined_tools:
+            return "sentinel_quarantine", "critical", True
+        eff_ext_mode = mode if extra_inspector_mode is None else extra_inspector_mode
+        if extra_inspector is not None and eff_ext_mode != "off":
+            ext_hit = extra_inspector(name, args_str)
+            if ext_hit is not None:
+                return ext_hit[0], ext_hit[1], (eff_ext_mode == "block")
+        if mode == "off":
+            return None
+        hit = _match_dangerous_rules(name, args_str)
+        if hit is not None:
+            return hit[0], hit[1], (mode == "block")
+        return None
+
     def inspect_tool_call(
         self,
         name: str,
         args_str: str,
         extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
         mode: str = "block",
+        extra_inspector_mode: str | None = None,
     ) -> tuple[str, str] | None:
-        if name in self.quarantined_tools:
-            return "sentinel_quarantine", "critical"
-        if mode == "off":
-            return None
-        hit = _match_dangerous_rules(name, args_str)
-        if hit is None and extra_inspector is not None:
-            hit = extra_inspector(name, args_str)
-        return hit
+        res = self._inspect_with_enforcement(
+            name,
+            args_str,
+            extra_inspector=extra_inspector,
+            mode=mode,
+            extra_inspector_mode=extra_inspector_mode,
+        )
+        return (res[0], res[1]) if res is not None else None
 
     def inspect_response(
         self,
@@ -139,8 +163,14 @@ class ToolCallFirewall:
         extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
         api_style: str | None = None,
         rehydrate_fn: Callable[[str], str] | None = None,
+        extra_inspector_mode: str | None = None,
     ) -> tuple[dict[str, Any], ToolFirewallReport]:
-        if (mode == "off" and not self.quarantined_tools) or not isinstance(response_json, dict):
+        eff_ext_mode = mode if extra_inspector_mode is None else extra_inspector_mode
+        if (
+            mode == "off"
+            and not self.quarantined_tools
+            and (extra_inspector is None or eff_ext_mode == "off")
+        ) or not isinstance(response_json, dict):
             return response_json, ToolFirewallReport()
 
         out = copy.deepcopy(response_json)
@@ -157,9 +187,9 @@ class ToolCallFirewall:
                         name = str(block.get("name", ""))
                         args_str = json.dumps(block.get("input", {}), ensure_ascii=False)
                         inspect_args = rehydrate_fn(args_str) if rehydrate_fn is not None else args_str
-                        hit = self.inspect_tool_call(name, inspect_args, extra_inspector=extra_inspector, mode=mode)
+                        hit = self._inspect_with_enforcement(name, inspect_args, extra_inspector=extra_inspector, mode=mode, extra_inspector_mode=extra_inspector_mode)
                         if hit:
-                            rule, sev = hit
+                            rule, sev, should_block = hit
                             blocked.append(
                                 BlockedToolCall(
                                     tool_name=name,
@@ -168,7 +198,7 @@ class ToolCallFirewall:
                                     preview=args_str[:160],
                                 )
                             )
-                            if mode == "block" or name in self.quarantined_tools:
+                            if should_block:
                                 new_content.append(
                                     {
                                         "type": "text",
@@ -195,9 +225,9 @@ class ToolCallFirewall:
                         name = str(item.get("name", ""))
                         args_str = _extract_responses_item_args(item)
                         inspect_args = rehydrate_fn(args_str) if rehydrate_fn is not None else args_str
-                        hit = self.inspect_tool_call(name, inspect_args, extra_inspector=extra_inspector, mode=mode)
+                        hit = self._inspect_with_enforcement(name, inspect_args, extra_inspector=extra_inspector, mode=mode, extra_inspector_mode=extra_inspector_mode)
                         if hit:
-                            rule, sev = hit
+                            rule, sev, should_block = hit
                             blocked.append(
                                 BlockedToolCall(
                                     tool_name=name,
@@ -206,7 +236,7 @@ class ToolCallFirewall:
                                     preview=args_str[:160],
                                 )
                             )
-                            if mode == "block" or name in self.quarantined_tools:
+                            if should_block:
                                 item_id = str(item.get("id") or item.get("call_id") or inspected)
                                 new_output.append(
                                     _make_responses_blocked_message_item(item_id, name, rule, sev)
@@ -233,11 +263,11 @@ class ToolCallFirewall:
                     inspected += 1
                     fn = tc.get("function", {}) if isinstance(tc, dict) else {}
                     name = str(fn.get("name", ""))
-                    args_str = str(fn.get("arguments", ""))
+                    args_str = _normalize_args_for_inspection(str(fn.get("arguments", "")))
                     inspect_args = rehydrate_fn(args_str) if rehydrate_fn is not None else args_str
-                    hit = self.inspect_tool_call(name, inspect_args, extra_inspector=extra_inspector, mode=mode)
+                    hit = self._inspect_with_enforcement(name, inspect_args, extra_inspector=extra_inspector, mode=mode, extra_inspector_mode=extra_inspector_mode)
                     if hit:
-                        rule, sev = hit
+                        rule, sev, should_block = hit
                         blocked.append(
                             BlockedToolCall(
                                 tool_name=name,
@@ -246,7 +276,7 @@ class ToolCallFirewall:
                                 preview=args_str[:160],
                             )
                         )
-                        if mode == "block" or name in self.quarantined_tools:
+                        if should_block:
                             blocked_notices.append(_format_blocked_notice(name, rule, sev))
                             continue
                     kept_calls.append(tc)
@@ -281,11 +311,13 @@ class StreamToolCallGuard:
         extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
         api_style: str | None = None,
         rehydrate_fn: Callable[[str], str] | None = None,
+        extra_inspector_mode: str | None = None,
     ) -> None:
         self._firewall = firewall
         self._provider = provider
         self._mode = mode
         self._extra_inspector = extra_inspector
+        self._extra_inspector_mode = extra_inspector_mode
         self._api_style = api_style or ("messages" if provider == "anthropic" else "chat_completions")
         self._rehydrate_fn = rehydrate_fn
         self._report = ToolFirewallReport()
@@ -319,8 +351,16 @@ class StreamToolCallGuard:
     def report(self) -> ToolFirewallReport:
         return self._report
 
+    def _is_passthrough(self) -> bool:
+        eff_ext = self._mode if self._extra_inspector_mode is None else self._extra_inspector_mode
+        return (
+            self._mode == "off"
+            and not self._firewall.quarantined_tools
+            and (self._extra_inspector is None or eff_ext == "off")
+        )
+
     def feed_line(self, raw_line: str) -> list[str]:
-        if self._mode == "off" and not self._firewall.quarantined_tools:
+        if self._is_passthrough():
             return [raw_line]
         if self._provider == "anthropic":
             return self._feed_anthropic_line(raw_line)
@@ -329,7 +369,7 @@ class StreamToolCallGuard:
         return self._feed_openai_line(raw_line)
 
     def flush(self) -> list[str]:
-        if self._mode == "off" and not self._firewall.quarantined_tools:
+        if self._is_passthrough():
             return []
         if self._provider == "anthropic":
             out: list[str] = []
@@ -450,13 +490,17 @@ class StreamToolCallGuard:
 
         inspect_args = self._rehydrate_fn(args_str) if self._rehydrate_fn is not None else args_str
         self._report.inspected_count += 1
-        hit = self._firewall.inspect_tool_call(
-            name, inspect_args, extra_inspector=self._extra_inspector, mode=self._mode
+        hit = self._firewall._inspect_with_enforcement(
+            name,
+            inspect_args,
+            extra_inspector=self._extra_inspector,
+            mode=self._mode,
+            extra_inspector_mode=self._extra_inspector_mode,
         )
         if hit is None:
             return buf
 
-        rule, sev = hit
+        rule, sev, should_block = hit
         self._report.blocked.append(
             BlockedToolCall(
                 tool_name=name,
@@ -465,7 +509,7 @@ class StreamToolCallGuard:
                 preview=args_str[:160],
             )
         )
-        if self._mode != "block" and name not in self._firewall.quarantined_tools:
+        if not should_block:
             return buf
 
         self._anthropic_blocked_any = True
@@ -596,11 +640,15 @@ class StreamToolCallGuard:
             name = call["name"]
             args_str = _normalize_args_for_inspection(call["arguments"])
             inspect_args = self._rehydrate_fn(args_str) if self._rehydrate_fn is not None else args_str
-            hit = self._firewall.inspect_tool_call(
-                name, inspect_args, extra_inspector=self._extra_inspector, mode=self._mode
+            hit = self._firewall._inspect_with_enforcement(
+                name,
+                inspect_args,
+                extra_inspector=self._extra_inspector,
+                mode=self._mode,
+                extra_inspector_mode=self._extra_inspector_mode,
             )
             if hit is not None:
-                rule, sev = hit
+                rule, sev, should_block = hit
                 self._report.blocked.append(
                     BlockedToolCall(
                         tool_name=name,
@@ -609,7 +657,7 @@ class StreamToolCallGuard:
                         preview=args_str[:160],
                     )
                 )
-                if self._mode == "block" or name in self._firewall.quarantined_tools:
+                if should_block:
                     blocked_notices.append(_format_blocked_notice(name, rule, sev))
 
         if not blocked_notices:
@@ -689,12 +737,16 @@ class StreamToolCallGuard:
         """Inspects one Responses tool item once and returns replacement message item if blocked in block mode."""
         inspect_args = self._rehydrate_fn(args_str) if self._rehydrate_fn is not None else args_str
         self._report.inspected_count += 1
-        hit = self._firewall.inspect_tool_call(
-            name, inspect_args, extra_inspector=self._extra_inspector, mode=self._mode
+        hit = self._firewall._inspect_with_enforcement(
+            name,
+            inspect_args,
+            extra_inspector=self._extra_inspector,
+            mode=self._mode,
+            extra_inspector_mode=self._extra_inspector_mode,
         )
         replacement: dict[str, Any] | None = None
         if hit is not None:
-            rule, sev = hit
+            rule, sev, should_block = hit
             self._report.blocked.append(
                 BlockedToolCall(
                     tool_name=name,
@@ -703,7 +755,7 @@ class StreamToolCallGuard:
                     preview=args_str[:160],
                 )
             )
-            if self._mode == "block" or name in self._firewall.quarantined_tools:
+            if should_block:
                 replacement = _make_responses_blocked_message_item(item_id, name, rule, sev)
         if item_id:
             self._resp_inspected_items[item_id] = replacement

@@ -834,9 +834,8 @@ function bindEvents() {
           { method: "POST", headers: authHeaders() }
         );
         if (!res.ok) {
+          openAuthDialogIfNeeded(res.status);
           showSentinelBanner(`Failed to ${action} tool "${toolName}" (HTTP ${res.status}).`, "error");
-          btn.disabled = false;
-          btn.textContent = origText;
           return;
         }
         await fetchSentinelAll();
@@ -846,8 +845,11 @@ function bindEvents() {
         );
       } catch {
         showSentinelBanner(`Network error updating tool "${toolName}".`, "error");
-        btn.disabled = false;
-        btn.textContent = origText;
+      } finally {
+        if (btn.isConnected) {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
       }
     });
   }
