@@ -287,6 +287,24 @@ def test_autopsy_capsule_not_truncated_by_205_other_session_findings(tmp_path: P
     assert len(capsule["findings"]) == 3
 
 
+def test_summary_cache_is_invalidated_and_returns_isolated_copies(tmp_path: Path) -> None:
+    ledger = TelemetryLedger(tmp_path / "summary_cache.db")
+
+    initial = ledger.summary()
+    initial["total_requests"] = 999
+    initial["incidents_by_kind"]["loop_pivoted"] = 999
+
+    assert ledger.summary()["total_requests"] == 0
+    assert ledger.summary()["incidents_by_kind"] == {}
+
+    ledger.record_request({"session_id": "cache-test", "prompt_tokens": 100, "cached_tokens": 75})
+    assert ledger.summary()["total_requests"] == 1
+    assert ledger.summary()["total_prompt_tokens"] == 100
+
+    ledger.record_incident("cache-test", "loop_pivoted", "high", "Pivoted runaway loop")
+    assert ledger.summary()["loops_halted"] == 1
+
+
 def test_governance_attestation_reports_loops_prevented_from_loops_halted(tmp_path: Path) -> None:
     """#21.3D: Governance attestation reads loops_halted from ledger.summary() for loops_prevented."""
     ledger = TelemetryLedger(tmp_path / "gov_loops.db")

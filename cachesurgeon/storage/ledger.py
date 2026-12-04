@@ -8,6 +8,7 @@ import sqlite3
 import stat
 import threading
 import time
+from copy import deepcopy
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -92,6 +93,7 @@ class TelemetryLedger:
                 if sidecar.exists():
                     raise PermissionError(f"Database sidecar '{sidecar}' is read-only or invalid.")
         self._lock = threading.Lock()
+        self._summary_cache: dict[str, Any] | None = None
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -358,6 +360,7 @@ class TelemetryLedger:
                     record.get("budget_session"),
                 ),
             )
+            self._summary_cache = None
             return int(cur.lastrowid or 0)
 
     def record_incident(
@@ -389,62 +392,68 @@ class TelemetryLedger:
                     str(repo or "").strip(),
                 ),
             )
+            self._summary_cache = None
             return int(cur.lastrowid or 0)
 
     def summary(self) -> dict[str, Any]:
-        with self._lock, self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT
-                    COUNT(*) AS total_requests,
-                    COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
-                    COALESCE(SUM(cached_tokens), 0) AS total_cached_tokens,
-                    COALESCE(SUM(completion_tokens), 0) AS total_completion_tokens,
-                    COALESCE(SUM(raw_cost_usd), 0.0) AS total_raw_usd,
-                    COALESCE(SUM(actual_cost_usd), 0.0) AS total_actual_usd,
-                    COALESCE(SUM(saved_usd), 0.0) AS total_saved_usd,
-                    COALESCE(AVG(NULLIF(ttft_ms, 0)), 0.0) AS avg_ttft_ms,
-                    COALESCE(AVG(NULLIF(proxy_overhead_ms, 0)), 0.0) AS avg_overhead_ms,
-                    COALESCE(SUM(cache_miss_prevented), 0) AS cache_misses_prevented,
-                    COALESCE(SUM(CASE WHEN fixes_json != '[]' THEN 1 ELSE 0 END), 0) AS prefixes_healed,
-                    COALESCE(SUM(secrets_redacted), 0) AS secrets_redacted,
-                    COALESCE(SUM(tools_blocked), 0) AS tools_blocked
-                FROM requests
-                """
-            ).fetchone()
-            inc_rows = conn.execute(
-                "SELECT kind, COUNT(*) AS c FROM incidents GROUP BY kind"
-            ).fetchall()
+        with self._lock:
+            if self._summary_cache is not None:
+                return deepcopy(self._summary_cache)
 
-        inc_counts = {r["kind"]: int(r["c"]) for r in inc_rows}
-        prompt_tokens = int(row["total_prompt_tokens"])
-        cached_tokens = int(row["total_cached_tokens"])
-        raw_usd = float(row["total_raw_usd"])
-        saved_usd = float(row["total_saved_usd"])
-        cache_hit_pct = round((cached_tokens / prompt_tokens) * 100.0, 1) if prompt_tokens else 0.0
-        savings_pct = round((saved_usd / raw_usd) * 100.0, 1) if raw_usd > 0 else 0.0
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) AS total_requests,
+                        COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
+                        COALESCE(SUM(cached_tokens), 0) AS total_cached_tokens,
+                        COALESCE(SUM(completion_tokens), 0) AS total_completion_tokens,
+                        COALESCE(SUM(raw_cost_usd), 0.0) AS total_raw_usd,
+                        COALESCE(SUM(actual_cost_usd), 0.0) AS total_actual_usd,
+                        COALESCE(SUM(saved_usd), 0.0) AS total_saved_usd,
+                        COALESCE(AVG(NULLIF(ttft_ms, 0)), 0.0) AS avg_ttft_ms,
+                        COALESCE(AVG(NULLIF(proxy_overhead_ms, 0)), 0.0) AS avg_overhead_ms,
+                        COALESCE(SUM(cache_miss_prevented), 0) AS cache_misses_prevented,
+                        COALESCE(SUM(CASE WHEN fixes_json != '[]' THEN 1 ELSE 0 END), 0) AS prefixes_healed,
+                        COALESCE(SUM(secrets_redacted), 0) AS secrets_redacted,
+                        COALESCE(SUM(tools_blocked), 0) AS tools_blocked
+                    FROM requests
+                    """
+                ).fetchone()
+                inc_rows = conn.execute(
+                    "SELECT kind, COUNT(*) AS c FROM incidents GROUP BY kind"
+                ).fetchall()
 
-        return {
-            "total_requests": int(row["total_requests"]),
-            "total_prompt_tokens": prompt_tokens,
-            "total_cached_tokens": cached_tokens,
-            "total_completion_tokens": int(row["total_completion_tokens"]),
-            "cache_hit_pct": cache_hit_pct,
-            "total_raw_usd": round(raw_usd, 4),
-            "total_actual_usd": round(float(row["total_actual_usd"]), 4),
-            "total_saved_usd": round(saved_usd, 4),
-            "savings_pct": savings_pct,
-            "avg_ttft_ms": round(float(row["avg_ttft_ms"]), 1),
-            "avg_overhead_ms": round(float(row["avg_overhead_ms"]), 2),
-            "cache_misses_prevented": int(row["cache_misses_prevented"]),
-            "prefixes_healed": int(row["prefixes_healed"]),
-            "secrets_redacted": int(row["secrets_redacted"]),
-            "tools_blocked": int(row["tools_blocked"]),
-            "loops_halted": inc_counts.get("loop_pivoted", 0) + inc_counts.get("breaker_tripped", 0),
-            "failovers": inc_counts.get("cloud_failover_to_local", 0)
-            + inc_counts.get("same_family_failover", 0),
-            "incidents_by_kind": inc_counts,
-        }
+            inc_counts = {r["kind"]: int(r["c"]) for r in inc_rows}
+            prompt_tokens = int(row["total_prompt_tokens"])
+            cached_tokens = int(row["total_cached_tokens"])
+            raw_usd = float(row["total_raw_usd"])
+            saved_usd = float(row["total_saved_usd"])
+            cache_hit_pct = round((cached_tokens / prompt_tokens) * 100.0, 1) if prompt_tokens else 0.0
+            savings_pct = round((saved_usd / raw_usd) * 100.0, 1) if raw_usd > 0 else 0.0
+
+            self._summary_cache = {
+                "total_requests": int(row["total_requests"]),
+                "total_prompt_tokens": prompt_tokens,
+                "total_cached_tokens": cached_tokens,
+                "total_completion_tokens": int(row["total_completion_tokens"]),
+                "cache_hit_pct": cache_hit_pct,
+                "total_raw_usd": round(raw_usd, 4),
+                "total_actual_usd": round(float(row["total_actual_usd"]), 4),
+                "total_saved_usd": round(saved_usd, 4),
+                "savings_pct": savings_pct,
+                "avg_ttft_ms": round(float(row["avg_ttft_ms"]), 1),
+                "avg_overhead_ms": round(float(row["avg_overhead_ms"]), 2),
+                "cache_misses_prevented": int(row["cache_misses_prevented"]),
+                "prefixes_healed": int(row["prefixes_healed"]),
+                "secrets_redacted": int(row["secrets_redacted"]),
+                "tools_blocked": int(row["tools_blocked"]),
+                "loops_halted": inc_counts.get("loop_pivoted", 0) + inc_counts.get("breaker_tripped", 0),
+                "failovers": inc_counts.get("cloud_failover_to_local", 0)
+                + inc_counts.get("same_family_failover", 0),
+                "incidents_by_kind": inc_counts,
+            }
+            return deepcopy(self._summary_cache)
 
     def recent_requests(self, limit: int = 50, include_demo: bool = True) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -1200,3 +1209,4 @@ class TelemetryLedger:
             conn.execute("DELETE FROM sentinel_verifications")
             conn.execute("DELETE FROM flight_recorder_turns")
             conn.execute("DELETE FROM autopilot_history")
+            self._summary_cache = None
