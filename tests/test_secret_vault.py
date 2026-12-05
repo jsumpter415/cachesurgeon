@@ -108,3 +108,101 @@ def test_secret_vault_zero_false_positives_on_benign_developer_code() -> None:
         )
         assert report.count == 0, f"Unexpected false positive on: {snippet}"
         assert scrubbed["messages"][0]["content"] == snippet
+
+
+def test_secret_vault_prefilters_and_copy_on_write_preserve_input() -> None:
+    vault = SecretVault()
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestkeybody\n-----END RSA PRIVATE KEY-----"
+    aws_asia = "ASIA" + "IOSFODNN7EXAMPLE"
+    openai_key = "sk-proj-" + "abcdefghijklmnopqrstuvwxyz1234"
+    google_key = "AIza" + "SyDaGmWKa4JsXZ-HjUFqISspk0123456789"
+    gh_pat = "github_pat_" + "1234567890abcdefghijklmnop"
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    slack = "xoxb-" + "123456789012-abcdef0123456789"
+    ssn = "123-45-6789"
+    short_email = "a@b.co"
+    plus_email = "ops+alerts@prod.example.org"
+
+    original_text = "\n".join(
+        [
+            "@dataclass",
+            "https://docs.example.com/api-reference",
+            pem,
+            aws_asia,
+            openai_key,
+            google_key,
+            gh_pat,
+            jwt,
+            slack,
+            f"ssn={ssn}",
+            f"mail={short_email} {plus_email}",
+        ]
+    )
+    payload = {
+        "model": "claude-sonnet-4",
+        "tools": [{"type": "function", "function": {"name": "read_file"}}],
+        "messages": [
+            {"role": "system", "content": "Clean system prompt with @decorator and --flag."},
+            {"role": "user", "content": original_text},
+        ],
+    }
+
+    scrubbed, report = vault.scrub_payload(payload, session_id="all-patterns", mode="reversible", redact_pii=True)
+
+    # Original payload must remain completely untouched (copy-on-write safety)
+    assert payload["messages"][1]["content"] == original_text
+    assert scrubbed is not payload
+    # Clean sibling message and tools are shared without needless copying
+    assert scrubbed["messages"][0] is payload["messages"][0]
+    assert scrubbed["tools"] is payload["tools"]
+
+    out = scrubbed["messages"][1]["content"]
+    for secret in (pem, aws_asia, openai_key, google_key, gh_pat, jwt, slack, ssn, short_email, plus_email):
+        assert secret not in out
+    assert "@dataclass" in out
+    assert "https://docs.example.com/api-reference" in out
+    assert report.count == 10
+    assert vault.rehydrate_text(out, session_id="all-patterns") == original_text
+
+
+def test_secret_vault_clean_digest_cache_respects_redact_pii_toggle() -> None:
+    vault = SecretVault()
+    # Long string (>= 64 chars) containing PII (email + SSN) but zero credentials
+    pii_text = (
+        "Incident handoff notes for production deployment review: "
+        "contact oncall@example.org or verify SSN 123-45-6789 before rollout."
+    )
+    payload = {"messages": [{"role": "user", "content": pii_text}]}
+
+    # First pass with redact_pii=False: clean of secrets, cached only in secrets-only cache
+    scrubbed_no_pii, rep_no_pii = vault.scrub_payload(payload, session_id="pii-toggle", redact_pii=False)
+    assert rep_no_pii.count == 0
+    assert scrubbed_no_pii is not payload
+    assert scrubbed_no_pii["messages"] is payload["messages"]
+
+    # Second pass with redact_pii=True MUST still detect and redact both PII items
+    scrubbed_with_pii, rep_with_pii = vault.scrub_payload(payload, session_id="pii-toggle", redact_pii=True)
+    assert rep_with_pii.count == 2
+    assert "oncall@example.org" not in scrubbed_with_pii["messages"][0]["content"]
+    assert "123-45-6789" not in scrubbed_with_pii["messages"][0]["content"]
+
+
+def test_secret_vault_dry_run_and_session_isolation_on_clean_cache() -> None:
+    vault = SecretVault()
+    clean_text = "Clean engineering prompt discussing architecture and caching invariants." * 2
+    payload = {"model": "claude-sonnet-4", "messages": [{"role": "user", "content": clean_text}]}
+
+    # dry_run=True must not mutate clean-digest caches
+    out_dry, rep_dry = vault.scrub_payload(payload, session_id="sess-a", dry_run=True)
+    assert rep_dry.count == 0
+    assert out_dry is not payload
+    assert len(vault._clean_digests_all) == 0
+    assert len(vault._clean_digests_secrets) == 0
+
+    # Live call populates clean cache scoped to sess-a only (not sess-b)
+    out_live, _ = vault.scrub_payload(payload, session_id="sess-a", dry_run=False)
+    out_live["model"] = "mutated-model"
+    assert payload["model"] == "claude-sonnet-4"
+    assert len(vault._clean_digests_all) == 1
+    assert vault._is_known_clean(vault._clean_digest("sess-a", clean_text), redact_pii=True)
+    assert not vault._is_known_clean(vault._clean_digest("sess-b", clean_text), redact_pii=True)
