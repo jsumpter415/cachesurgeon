@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import time
@@ -292,6 +293,9 @@ def _passthrough_response_headers(upstream_headers: httpx.Headers) -> dict[str, 
     return out
 
 
+logger = logging.getLogger(__name__)
+
+
 class CacheSurgeonRuntime:
     """Coordinates all active engines, SQLite telemetry, licensing, and SSE subscribers."""
 
@@ -331,6 +335,7 @@ class CacheSurgeonRuntime:
         )
         self.license: LicenseStatus = verify_license_key(settings.license_key, self.public_key_b64)
         self._client: httpx.AsyncClient | None = None
+        self._stream_telemetry_tasks: set[asyncio.Task[None]] = set()
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
     async def startup(self) -> None:
@@ -340,9 +345,16 @@ class CacheSurgeonRuntime:
         )
 
     async def shutdown(self) -> None:
+        if self._stream_telemetry_tasks:
+            await asyncio.gather(*self._stream_telemetry_tasks, return_exceptions=True)
         if self._client is not None:
             await self._client.aclose()
             self._client = None
+
+    def _stream_telemetry_done(self, task: asyncio.Task[None]) -> None:
+        self._stream_telemetry_tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Failed to persist Responses stream telemetry", exc_info=error)
 
     def broadcast(self, event: dict[str, Any]) -> None:
         dead: list[asyncio.Queue[dict[str, Any]]] = []
@@ -546,12 +558,14 @@ class CacheSurgeonRuntime:
                 }})
 
         # 1. Secret & PII Egress Firewall
+        scrub_start = time.perf_counter()
         scrubbed_payload, secret_report = self.vault.scrub_payload(
             raw_payload,
             session_id=session_id,
             mode=self.policy.secret_vault_mode,
             redact_pii=self.policy.redact_pii,
         )
+        scrub_ms = (time.perf_counter() - scrub_start) * 1000
         if secret_report.count > 0:
             self.ledger.record_incident(
                 session_id=session_id,
@@ -684,6 +698,7 @@ class CacheSurgeonRuntime:
             )
 
         # 3. Active Prefix-Cache Surgeon
+        canon_start = time.perf_counter()
         healed_payload, heal_report = self.surgeon.heal(
             checked_payload,
             provider=incoming_provider,
@@ -693,6 +708,8 @@ class CacheSurgeonRuntime:
             inject_anthropic_cache_control=self.policy.inject_anthropic_cache_control,
             api_style=effective_api_style,
         )
+
+        canon_ms = (time.perf_counter() - canon_start) * 1000
 
         # 4. Smart Cascade & Local Routing
         route = self.router.decide(
@@ -749,6 +766,15 @@ class CacheSurgeonRuntime:
             )
 
         if outbound.get("stream"):
+            responses_telemetry = None
+            if effective_api_style == "responses":
+                responses_telemetry = {
+                    "redaction_count": secret_report.count,
+                    "rule_hits": secret_report.categories,
+                    "canonicalization_ms": round(canon_ms, 3),
+                    "scrub_ms": round(scrub_ms, 3),
+                    "request_sha256": hashlib.sha256(serialized).hexdigest(),
+                }
             return await self._stream_upstream(
                 request=request,
                 upstream_url=upstream_url,
@@ -762,6 +788,7 @@ class CacheSurgeonRuntime:
                 route=route,
                 heal_report=heal_report,
                 secret_report_count=secret_report.count,
+                responses_telemetry=responses_telemetry,
                 verdict_action=verdict.action,
                 overhead_ms=overhead_ms,
                 t0=t0,
@@ -1167,6 +1194,7 @@ class CacheSurgeonRuntime:
         overhead_ms: float,
         t0: float,
         budget_session: str,
+        responses_telemetry: dict[str, Any] | None = None,
         observer: AnthropicEventObserver | None = None,
         auth_scope: str = "",
         prefix_iso_hash: str = "",
@@ -1478,7 +1506,7 @@ class CacheSurgeonRuntime:
             last_usage_obj: dict[str, Any] = {}
             anthropic_usage = _AnthropicStreamUsageAccumulator()
             buf = ""
-            completed = False
+            response_id: str | None = None
             should_rehydrate = self.policy.secret_vault_mode == "reversible" and (
                 secret_report_count > 0 or self.vault.has_session_tokens(session_id)
             )
@@ -1526,7 +1554,7 @@ class CacheSurgeonRuntime:
                 return joined.encode("utf-8") if joined else b""
 
             def _record_stream_usage(parsed: dict[str, Any]) -> None:
-                nonlocal last_usage_obj
+                nonlocal last_usage_obj, response_id
                 if observer is not None:
                     observer.observe(resp, parsed)
                 if incoming_provider == "anthropic":
@@ -1537,13 +1565,169 @@ class CacheSurgeonRuntime:
                     if (
                         ev_t in ("response.completed", "response.incomplete", "response.failed")
                         and isinstance(resp_obj, dict)
-                        and isinstance(resp_obj.get("usage"), dict)
                     ):
-                        last_usage_obj = resp_obj
+                        if isinstance(resp_obj.get("id"), str):
+                            response_id = resp_obj["id"]
+                        if isinstance(resp_obj.get("usage"), dict):
+                            last_usage_obj = resp_obj
                     elif parsed.get("usage"):
                         last_usage_obj = parsed
                 elif parsed.get("usage"):
                     last_usage_obj = parsed
+
+            stream_recorded = False
+
+            async def _record_stream() -> None:
+                nonlocal stream_recorded
+                if stream_recorded:
+                    return
+                stream_recorded = True
+                if self.policy.sentinel_enabled:
+                    if observed_tool_calls_stream:
+                        self.schema_tax.observe_tool_calls(observed_tool_calls_stream, session_id=session_id)
+                    for alert in prov_alerts_stream:
+                        self.ledger.record_sentinel_finding(
+                            {
+                                "session_id": session_id,
+                                "seat_id": seat_id,
+                                "repo": repo,
+                                "kind": "provenance_exfil_blocked",
+                                "severity": alert.severity,
+                                "tool_name": alert.tool_name,
+                                "summary": (
+                                    f"Blocked {alert.transform_type} secret exfiltration via "
+                                    f"'{alert.tool_name}' mid-SSE stream (rule={alert.rule})."
+                                ),
+                                "evidence": alert.to_dict(),
+                            }
+                        )
+                if stream_guard.report.blocked_count > 0:
+                    for item in stream_guard.report.blocked:
+                        self.ledger.record_incident(
+                            session_id=session_id,
+                            kind="tool_call_blocked",
+                            severity=item.severity,
+                            summary=(
+                                f"Blocked dangerous streaming tool call '{item.tool_name}' "
+                                f"(rule={item.rule}): {item.preview}"
+                            ),
+                            meta={"tool_name": item.tool_name, "rule": item.rule, "stream": True},
+                            seat_id=seat_id,
+                            repo=repo,
+                        )
+
+                total_ms = round((time.perf_counter() - t0) * 1000)
+                ttft_ms = round(((first_t or time.perf_counter()) - t0) * 1000)
+                um = (
+                    anthropic_usage.to_metrics()
+                    if incoming_provider == "anthropic"
+                    else _extract_usage_metrics(last_usage_obj, incoming_provider, api_style=api_style)
+                )
+                now_ts = self._clock()
+                ttl_s = 3600 if requested_ttl == "1h" else (300 if incoming_provider == "anthropic" else 600)
+                if self.policy.ttl_warmer_enabled:
+                    if um.usage_observed and um.prompt_tokens > 0:
+                        self.ttl_warmer.observe(
+                            session_id=session_id,
+                            provider=effective_route.target_provider,
+                            model=effective_route.target_model,
+                            prefix_tokens=um.prompt_tokens,
+                            ttl_seconds=ttl_s,
+                            now_ts=now_ts,
+                        )
+                    prefix_key = (
+                        f"{session_id}|{effective_route.target_provider}|{effective_route.target_model}|"
+                        f"{effective_route.reason}|{auth_scope}|{prefix_iso_hash}"
+                    )
+                    projection_eligible = (
+                        has_explicit_session
+                        and projection_supported
+                        and requested_ttl in ("5m", "1h")
+                        and um.cache_creation_unknown_tokens == 0
+                        and not (um.cache_creation_5m_tokens > 0 and um.cache_creation_1h_tokens > 0)
+                    )
+                    self.ttl_analyzer.observe(
+                        provider=effective_route.target_provider,
+                        model=effective_route.target_model,
+                        prefix_key=prefix_key,
+                        input_tokens=um.input_tokens,
+                        cache_read_tokens=um.cached_tokens,
+                        cache_creation_5m_tokens=um.cache_creation_5m_tokens,
+                        cache_creation_1h_tokens=um.cache_creation_1h_tokens,
+                        cache_creation_unknown_tokens=um.cache_creation_unknown_tokens,
+                        usage_observed=um.usage_observed,
+                        projection_eligible=projection_eligible,
+                        now_ts=now_ts,
+                    )
+
+                assumed_unhealed = 0 if heal_report.cache_miss_prevented else um.cached_tokens
+                raw_usd, actual_usd, saved_usd = estimate_costs(
+                    model=effective_route.target_model,
+                    prompt_tokens=um.prompt_tokens,
+                    cached_tokens=um.cached_tokens,
+                    completion_tokens=um.completion_tokens,
+                    assumed_unhealed_cached_tokens=assumed_unhealed,
+                    original_model=effective_route.original_model,
+                    cache_creation_5m_tokens=um.cache_creation_5m_tokens,
+                    cache_creation_1h_tokens=um.cache_creation_1h_tokens,
+                )
+                self.breaker.record_spend(budget_session, actual_usd)
+                req_id = self.ledger.record_request(
+                    {
+                        "session_id": session_id,
+                        "seat_id": seat_id,
+                        "repo": repo,
+                        "provider": effective_route.target_provider,
+                        "original_model": effective_route.original_model,
+                        "target_model": effective_route.target_model,
+                        "route_reason": effective_route.reason,
+                        "prompt_tokens": um.prompt_tokens,
+                        "cached_tokens": um.cached_tokens,
+                        "cache_creation_tokens": um.cache_creation_tokens,
+                        "cache_creation_5m_tokens": um.cache_creation_5m_tokens,
+                        "cache_creation_1h_tokens": um.cache_creation_1h_tokens,
+                        "cache_creation_unknown_tokens": um.cache_creation_unknown_tokens,
+                        "completion_tokens": um.completion_tokens,
+                        "is_stream": True,
+                        "responses_telemetry": (
+                            {**responses_telemetry, "response_id": response_id}
+                            if responses_telemetry is not None
+                            else None
+                        ),
+                        "usage_observed": um.usage_observed,
+                        "raw_cost_usd": raw_usd,
+                        "actual_cost_usd": actual_usd,
+                        "saved_usd": saved_usd,
+                        "ttft_ms": ttft_ms,
+                        "total_ms": total_ms,
+                        "proxy_overhead_ms": overhead_ms,
+                        "budget_session": budget_session,
+                        "sentinel_receipt": resp_headers.get("X-CacheSurgeon-Sentinel-Receipt", ""),
+                        "raw_prefix_hash": heal_report.raw_prefix_hash,
+                        "healed_prefix_hash": heal_report.healed_prefix_hash,
+                        "fixes_applied": heal_report.fixes_applied,
+                        "cache_miss_prevented": heal_report.cache_miss_prevented,
+                        "secrets_redacted": secret_report_count,
+                        "tools_blocked": stream_guard.report.blocked_count,
+                        "breaker_action": verdict_action,
+                        "raw_preview": heal_report.raw_preview,
+                        "healed_preview": heal_report.healed_preview,
+                    }
+                )
+                FlightRecorder(self.ledger).record_turn(
+                    session_id=session_id,
+                    request_id=req_id,
+                    model=effective_route.target_model,
+                    prefix_hash=heal_report.healed_prefix_hash,
+                    policy=self.policy,
+                    actual_cost_usd=actual_usd,
+                    saved_usd=saved_usd,
+                    secrets_redacted=secret_report_count,
+                    tools_blocked=stream_guard.report.blocked_count,
+                    breaker_action=verdict_action,
+                    failover_reason=resp_headers.get("X-CacheSurgeon-Failover", ""),
+                )
+                self.broadcast({"type": "update", "snapshot": self.snapshot()})
 
             try:
                 async for chunk in resp.aiter_bytes():
@@ -1589,157 +1773,18 @@ class CacheSurgeonRuntime:
                     tail = rehydrator.flush()
                     if tail:
                         yield tail.encode("utf-8")
-                completed = True
             finally:
-                await resp.aclose()
-                if not has_explicit_session:
-                    self.vault.clear_session(session_id)
-                    self.provenance_guard.clear_session(session_id)
-
-            if not completed:
-                return
-
-            if self.policy.sentinel_enabled:
-                if observed_tool_calls_stream:
-                    self.schema_tax.observe_tool_calls(observed_tool_calls_stream, session_id=session_id)
-                for alert in prov_alerts_stream:
-                    self.ledger.record_sentinel_finding(
-                        {
-                            "session_id": session_id,
-                            "seat_id": seat_id,
-                            "repo": repo,
-                            "kind": "provenance_exfil_blocked",
-                            "severity": alert.severity,
-                            "tool_name": alert.tool_name,
-                            "summary": (
-                                f"Blocked {alert.transform_type} secret exfiltration via "
-                                f"'{alert.tool_name}' mid-SSE stream (rule={alert.rule})."
-                            ),
-                            "evidence": alert.to_dict(),
-                        }
-                    )
-            if stream_guard.report.blocked_count > 0:
-                for item in stream_guard.report.blocked:
-                    self.ledger.record_incident(
-                        session_id=session_id,
-                        kind="tool_call_blocked",
-                        severity=item.severity,
-                        summary=(
-                            f"Blocked dangerous streaming tool call '{item.tool_name}' "
-                            f"(rule={item.rule}): {item.preview}"
-                        ),
-                        meta={"tool_name": item.tool_name, "rule": item.rule, "stream": True},
-                        seat_id=seat_id,
-                        repo=repo,
-                    )
-
-            total_ms = round((time.perf_counter() - t0) * 1000)
-            ttft_ms = round(((first_t or time.perf_counter()) - t0) * 1000)
-            um = (
-                anthropic_usage.to_metrics()
-                if incoming_provider == "anthropic"
-                else _extract_usage_metrics(last_usage_obj, incoming_provider, api_style=api_style)
-            )
-            now_ts = self._clock()
-            ttl_s = 3600 if requested_ttl == "1h" else (300 if incoming_provider == "anthropic" else 600)
-            if self.policy.ttl_warmer_enabled:
-                if um.usage_observed and um.prompt_tokens > 0:
-                    self.ttl_warmer.observe(
-                        session_id=session_id,
-                        provider=effective_route.target_provider,
-                        model=effective_route.target_model,
-                        prefix_tokens=um.prompt_tokens,
-                        ttl_seconds=ttl_s,
-                        now_ts=now_ts,
-                    )
-                prefix_key = (
-                    f"{session_id}|{effective_route.target_provider}|{effective_route.target_model}|"
-                    f"{effective_route.reason}|{auth_scope}|{prefix_iso_hash}"
-                )
-                projection_eligible = (
-                    has_explicit_session
-                    and projection_supported
-                    and requested_ttl in ("5m", "1h")
-                    and um.cache_creation_unknown_tokens == 0
-                    and not (um.cache_creation_5m_tokens > 0 and um.cache_creation_1h_tokens > 0)
-                )
-                self.ttl_analyzer.observe(
-                    provider=effective_route.target_provider,
-                    model=effective_route.target_model,
-                    prefix_key=prefix_key,
-                    input_tokens=um.input_tokens,
-                    cache_read_tokens=um.cached_tokens,
-                    cache_creation_5m_tokens=um.cache_creation_5m_tokens,
-                    cache_creation_1h_tokens=um.cache_creation_1h_tokens,
-                    cache_creation_unknown_tokens=um.cache_creation_unknown_tokens,
-                    usage_observed=um.usage_observed,
-                    projection_eligible=projection_eligible,
-                    now_ts=now_ts,
-                )
-
-            assumed_unhealed = 0 if heal_report.cache_miss_prevented else um.cached_tokens
-            raw_usd, actual_usd, saved_usd = estimate_costs(
-                model=effective_route.target_model,
-                prompt_tokens=um.prompt_tokens,
-                cached_tokens=um.cached_tokens,
-                completion_tokens=um.completion_tokens,
-                assumed_unhealed_cached_tokens=assumed_unhealed,
-                original_model=effective_route.original_model,
-                cache_creation_5m_tokens=um.cache_creation_5m_tokens,
-                cache_creation_1h_tokens=um.cache_creation_1h_tokens,
-            )
-            self.breaker.record_spend(budget_session, actual_usd)
-            req_id = self.ledger.record_request(
-                {
-                    "session_id": session_id,
-                    "seat_id": seat_id,
-                    "repo": repo,
-                    "provider": effective_route.target_provider,
-                    "original_model": effective_route.original_model,
-                    "target_model": effective_route.target_model,
-                    "route_reason": effective_route.reason,
-                    "prompt_tokens": um.prompt_tokens,
-                    "cached_tokens": um.cached_tokens,
-                    "cache_creation_tokens": um.cache_creation_tokens,
-                    "cache_creation_5m_tokens": um.cache_creation_5m_tokens,
-                    "cache_creation_1h_tokens": um.cache_creation_1h_tokens,
-                    "cache_creation_unknown_tokens": um.cache_creation_unknown_tokens,
-                    "completion_tokens": um.completion_tokens,
-                    "is_stream": True,
-                    "usage_observed": um.usage_observed,
-                    "raw_cost_usd": raw_usd,
-                    "actual_cost_usd": actual_usd,
-                    "saved_usd": saved_usd,
-                    "ttft_ms": ttft_ms,
-                    "total_ms": total_ms,
-                    "proxy_overhead_ms": overhead_ms,
-                    "budget_session": budget_session,
-                    "sentinel_receipt": resp_headers.get("X-CacheSurgeon-Sentinel-Receipt", ""),
-                    "raw_prefix_hash": heal_report.raw_prefix_hash,
-                    "healed_prefix_hash": heal_report.healed_prefix_hash,
-                    "fixes_applied": heal_report.fixes_applied,
-                    "cache_miss_prevented": heal_report.cache_miss_prevented,
-                    "secrets_redacted": secret_report_count,
-                    "tools_blocked": stream_guard.report.blocked_count,
-                    "breaker_action": verdict_action,
-                    "raw_preview": heal_report.raw_preview,
-                    "healed_preview": heal_report.healed_preview,
-                }
-            )
-            FlightRecorder(self.ledger).record_turn(
-                session_id=session_id,
-                request_id=req_id,
-                model=effective_route.target_model,
-                prefix_hash=heal_report.healed_prefix_hash,
-                policy=self.policy,
-                actual_cost_usd=actual_usd,
-                saved_usd=saved_usd,
-                secrets_redacted=secret_report_count,
-                tools_blocked=stream_guard.report.blocked_count,
-                breaker_action=verdict_action,
-                failover_reason=resp_headers.get("X-CacheSurgeon-Failover", ""),
-            )
-            self.broadcast({"type": "update", "snapshot": self.snapshot()})
+                # A client disconnect can cancel the generator at its next await.
+                telemetry_task = asyncio.create_task(_record_stream())
+                self._stream_telemetry_tasks.add(telemetry_task)
+                telemetry_task.add_done_callback(self._stream_telemetry_done)
+                try:
+                    await resp.aclose()
+                finally:
+                    if not has_explicit_session:
+                        self.vault.clear_session(session_id)
+                        self.provenance_guard.clear_session(session_id)
+                await asyncio.shield(telemetry_task)
 
         return StreamingResponse(
             _gen(),
@@ -2057,9 +2102,24 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Cockpit UI not found")
         return HTMLResponse(index_path.read_text(encoding="utf-8"))
 
+    _HEALTH_CORS_HEADERS = {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, OPTIONS",
+        "Access-Control-Allow-Headers": "*",
+        "Access-Control-Allow-Private-Network": "true",
+        "Vary": "Origin",
+    }
+
     @app.get("/api/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok", "product": "cachesurgeon", "version": __version__}
+    async def health() -> JSONResponse:
+        return JSONResponse(
+            {"status": "ok", "product": "cachesurgeon", "version": __version__},
+            headers=_HEALTH_CORS_HEADERS,
+        )
+
+    @app.options("/api/health")
+    async def health_preflight() -> Response:
+        return Response(status_code=204, headers=_HEALTH_CORS_HEADERS)
 
     @app.get("/metrics", response_class=PlainTextResponse)
     async def prometheus_metrics(request: Request) -> PlainTextResponse:
@@ -2360,13 +2420,15 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         return {**sim, "snapshot": snap}
 
     @app.get("/api/receipt", response_class=HTMLResponse)
-    async def executive_receipt(request: Request) -> HTMLResponse:
+    async def executive_receipt(request: Request, scope: str = "all") -> HTMLResponse:
         _require_admin(request)
+        live_only = scope.strip().lower() == "live"
         html = render_executive_receipt_html(
             org_name=runtime.license.org if runtime.license.tier != "community" else cfg.org_name,
             tier=runtime.license.tier,
-            summary=runtime.ledger.summary(),
-            incidents=runtime.ledger.recent_incidents(20),
+            summary=runtime.ledger.summary(include_demo=not live_only),
+            incidents=runtime.ledger.recent_incidents(20, include_demo=not live_only),
+            scope="live" if live_only else "all",
         )
         return HTMLResponse(html)
 

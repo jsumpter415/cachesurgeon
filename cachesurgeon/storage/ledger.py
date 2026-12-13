@@ -93,8 +93,37 @@ class TelemetryLedger:
                 if sidecar.exists():
                     raise PermissionError(f"Database sidecar '{sidecar}' is read-only or invalid.")
         self._lock = threading.Lock()
-        self._summary_cache: dict[str, Any] | None = None
+        self._summary_cache: dict[bool, dict[str, Any]] | None = None
+        self._summary_cache_sig: tuple[Any, ...] | None = None
         self._init_schema()
+
+    def _db_file_signature(self) -> tuple[Any, ...]:
+        """Lightweight cross-process invalidation signature for the SQLite files."""
+        stats: list[Any] = []
+        for path in (self.db_path, Path(f"{self.db_path}-wal"), Path(f"{self.db_path}-journal")):
+            try:
+                st = path.stat()
+                stats.append((st.st_ino, st.st_size, st.st_mtime_ns))
+            except OSError:
+                stats.append(None)
+
+        db_change_counter: bytes | None = None
+        try:
+            with self.db_path.open("rb") as f:
+                hdr = f.read(32)
+                if len(hdr) >= 28:
+                    db_change_counter = hdr[24:28]
+        except OSError:
+            pass
+
+        wal_header: bytes | None = None
+        try:
+            with Path(f"{self.db_path}-wal").open("rb") as f:
+                wal_header = f.read(32)
+        except OSError:
+            pass
+
+        return (tuple(stats), db_change_counter, wal_header)
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
@@ -277,6 +306,8 @@ class TelemetryLedger:
                             ON requests(budget_session, actual_cost_usd) WHERE is_demo = 0""")
             if "sentinel_receipt" not in cols:
                 conn.execute("ALTER TABLE requests ADD COLUMN sentinel_receipt TEXT NOT NULL DEFAULT ''")
+            if "responses_telemetry_json" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN responses_telemetry_json TEXT")
             if "proxy_overhead_ms" not in cols:
                 conn.execute("ALTER TABLE requests ADD COLUMN proxy_overhead_ms REAL NOT NULL DEFAULT 0.0")
             if "tools_blocked" not in cols:
@@ -319,8 +350,9 @@ class TelemetryLedger:
                     raw_cost_usd, actual_cost_usd, saved_usd,
                     ttft_ms, total_ms, proxy_overhead_ms, raw_prefix_hash, healed_prefix_hash,
                     fixes_json, cache_miss_prevented, secrets_redacted, tools_blocked,
-                    breaker_action, raw_preview, healed_preview, is_demo, seat_id, repo, sentinel_receipt, budget_session
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    breaker_action, raw_preview, healed_preview, is_demo, seat_id, repo, sentinel_receipt, budget_session,
+                    responses_telemetry_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.get("created_at") or _utc_now(),
@@ -358,9 +390,12 @@ class TelemetryLedger:
                     str(record.get("repo") or "").strip(),
                     record.get("sentinel_receipt", ""),
                     record.get("budget_session"),
+                    json.dumps(record["responses_telemetry"])
+                    if record.get("responses_telemetry") is not None else None,
                 ),
             )
             self._summary_cache = None
+            self._summary_cache_sig = None
             return int(cur.lastrowid or 0)
 
     def record_incident(
@@ -393,18 +428,29 @@ class TelemetryLedger:
                 ),
             )
             self._summary_cache = None
+            self._summary_cache_sig = None
             return int(cur.lastrowid or 0)
 
-    def summary(self) -> dict[str, Any]:
+    def summary(self, *, include_demo: bool = True) -> dict[str, Any]:
         with self._lock:
-            if self._summary_cache is not None:
-                return deepcopy(self._summary_cache)
+            sig = self._db_file_signature()
+            if (
+                self._summary_cache is not None
+                and self._summary_cache_sig == sig
+                and include_demo in self._summary_cache
+            ):
+                return deepcopy(self._summary_cache[include_demo])
+            if self._summary_cache_sig != sig:
+                self._summary_cache = None
 
+            where_clause = "" if include_demo else "WHERE is_demo = 0"
             with self._connect() as conn:
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT
                         COUNT(*) AS total_requests,
+                        COALESCE(SUM(CASE WHEN is_demo = 0 THEN 1 ELSE 0 END), 0) AS live_requests,
+                        COALESCE(SUM(CASE WHEN is_demo = 1 THEN 1 ELSE 0 END), 0) AS demo_requests,
                         COALESCE(SUM(prompt_tokens), 0) AS total_prompt_tokens,
                         COALESCE(SUM(cached_tokens), 0) AS total_cached_tokens,
                         COALESCE(SUM(completion_tokens), 0) AS total_completion_tokens,
@@ -418,13 +464,37 @@ class TelemetryLedger:
                         COALESCE(SUM(secrets_redacted), 0) AS secrets_redacted,
                         COALESCE(SUM(tools_blocked), 0) AS tools_blocked
                     FROM requests
+                    {where_clause}
                     """
                 ).fetchone()
                 inc_rows = conn.execute(
-                    "SELECT kind, COUNT(*) AS c FROM incidents GROUP BY kind"
+                    f"SELECT kind, is_demo, COUNT(*) AS c FROM incidents {where_clause} GROUP BY kind, is_demo"
                 ).fetchall()
 
-            inc_counts = {r["kind"]: int(r["c"]) for r in inc_rows}
+            inc_counts: dict[str, int] = {}
+            live_incidents = 0
+            demo_incidents = 0
+            for r in inc_rows:
+                kind = r["kind"]
+                cnt = int(r["c"])
+                inc_counts[kind] = inc_counts.get(kind, 0) + cnt
+                if r["is_demo"]:
+                    demo_incidents += cnt
+                else:
+                    live_incidents += cnt
+
+            live_requests = int(row["live_requests"])
+            demo_requests = int(row["demo_requests"])
+            has_demo_data = bool(demo_requests > 0 or demo_incidents > 0)
+            if has_demo_data and live_requests == 0 and live_incidents == 0:
+                traffic_source = "simulated"
+            elif has_demo_data:
+                traffic_source = "mixed"
+            elif live_requests > 0 or live_incidents > 0:
+                traffic_source = "live"
+            else:
+                traffic_source = "empty"
+
             prompt_tokens = int(row["total_prompt_tokens"])
             cached_tokens = int(row["total_cached_tokens"])
             raw_usd = float(row["total_raw_usd"])
@@ -432,8 +502,14 @@ class TelemetryLedger:
             cache_hit_pct = round((cached_tokens / prompt_tokens) * 100.0, 1) if prompt_tokens else 0.0
             savings_pct = round((saved_usd / raw_usd) * 100.0, 1) if raw_usd > 0 else 0.0
 
-            self._summary_cache = {
+            summary_payload = {
                 "total_requests": int(row["total_requests"]),
+                "live_requests": live_requests,
+                "demo_requests": demo_requests,
+                "live_incidents": live_incidents,
+                "demo_incidents": demo_incidents,
+                "has_demo_data": has_demo_data,
+                "traffic_source": traffic_source,
                 "total_prompt_tokens": prompt_tokens,
                 "total_cached_tokens": cached_tokens,
                 "total_completion_tokens": int(row["total_completion_tokens"]),
@@ -453,7 +529,16 @@ class TelemetryLedger:
                 + inc_counts.get("same_family_failover", 0),
                 "incidents_by_kind": inc_counts,
             }
-            return deepcopy(self._summary_cache)
+            post_sig = self._db_file_signature()
+            if post_sig == sig:
+                if self._summary_cache is None:
+                    self._summary_cache = {}
+                self._summary_cache[include_demo] = summary_payload
+                self._summary_cache_sig = sig
+            else:
+                self._summary_cache = None
+                self._summary_cache_sig = None
+            return deepcopy(summary_payload)
 
     def recent_requests(self, limit: int = 50, include_demo: bool = True) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -470,16 +555,24 @@ class TelemetryLedger:
         for r in rows:
             item = dict(r)
             item["fixes_applied"] = json.loads(item.pop("fixes_json", "[]"))
+            if telemetry := item.pop("responses_telemetry_json", None):
+                item["responses_telemetry"] = json.loads(telemetry)
             item["cache_miss_prevented"] = bool(item["cache_miss_prevented"])
             item["is_demo"] = bool(item["is_demo"])
             results.append(item)
         return results
 
-    def recent_incidents(self, limit: int = 30) -> list[dict[str, Any]]:
+    def recent_incidents(self, limit: int = 30, include_demo: bool = True) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM incidents ORDER BY id DESC LIMIT ?", (limit,)
-            ).fetchall()
+            if include_demo:
+                rows = conn.execute(
+                    "SELECT * FROM incidents ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM incidents WHERE is_demo = 0 ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
         out = []
         for r in rows:
             item = dict(r)
@@ -585,7 +678,7 @@ class TelemetryLedger:
 
     def prometheus_metrics(self, ttl_stats: dict[str, Any] | None = None) -> str:
         """Renders Prometheus text exposition format metrics for Grafana / Datadog scraping."""
-        s = self.summary()
+        s = self.summary(include_demo=False)
         ttl = ttl_stats or {}
         lines = [
             "# HELP cachesurgeon_requests_total Total proxied agent requests.",
@@ -1210,3 +1303,4 @@ class TelemetryLedger:
             conn.execute("DELETE FROM flight_recorder_turns")
             conn.execute("DELETE FROM autopilot_history")
             self._summary_cache = None
+            self._summary_cache_sig = None

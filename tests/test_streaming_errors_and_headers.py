@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from cachesurgeon.config import CacheSurgeonSettings, GuardrailPolicy
 from cachesurgeon.proxy.server import create_app
+from cachesurgeon.sentinel.verifier import verify_sentinel_receipt
 
 
 class _ControlledAsyncByteStream(httpx.AsyncByteStream):
@@ -352,5 +355,170 @@ def test_upstream_stream_closed_on_early_client_disconnect(tmp_path: Path) -> No
                 await asyncio.sleep(0.05)
             assert closed == [True]
         hold.set()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("disconnect", [False, True], ids=["complete", "close_after_completed"])
+def test_responses_stream_persists_telemetry_and_receipt(tmp_path: Path, disconnect: bool) -> None:
+    async def _run() -> None:
+        canaries = ("AKIAIOSFODNN7EXAMPLE", "ghp_1234567890abcdefghijklmnopqrstuvwxyz", "sk-proj-" + "9" * 48)
+        tool_output = "\n".join(f"canary_{i}={value}" for i, value in enumerate(canaries))
+        observed_requests: list[bytes] = []
+        upstream_closed: list[bool] = []
+        hold = asyncio.Event()
+        event = {
+            "type": "response.completed",
+            "response": {"id": "resp_canary", "status": "completed", "output": [],
+                         "usage": {"input_tokens": 120, "output_tokens": 7}},
+        }
+        frame = f"event: response.completed\ndata: {json.dumps(event)}\n\n".encode()
+
+        async def upstream(request: httpx.Request) -> httpx.Response:
+            observed_requests.append(request.content)
+            forwarded_output = json.loads(request.content)["input"][-1]["output"]
+            assert all(secret not in forwarded_output for secret in canaries)
+            for category in ("AWS_ACCESS_KEY", "GITHUB_TOKEN", "OPENAI_OR_STRIPE"):
+                assert f"__CS_{category}_" in forwarded_output
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=_ControlledAsyncByteStream(
+                    [frame], gates={0: hold} if disconnect else {}, on_close=upstream_closed,
+                ),
+            )
+
+        settings = CacheSurgeonSettings(data_dir=tmp_path / "responses-telemetry")
+        app = create_app(settings)
+        async with _run_uvicorn_loopback(app, upstream) as base_url:
+            async with httpx.AsyncClient(base_url=base_url, timeout=3.0) as client:
+                before = (await client.get("/api/metrics")).json()["summary"]
+                async with client.stream(
+                    "POST", "/v1/responses", headers={"X-CacheSurgeon-Session": "canary-telemetry"},
+                    json={
+                        "model": "gpt-5.4-mini", "stream": True,
+                        "input": [
+                            {"role": "user", "content": "Read the fixture."},
+                            {"type": "function_call", "name": "read_file", "call_id": "call_read", "arguments": "{}"},
+                            {"type": "function_call_output", "call_id": "call_read", "output": tool_output},
+                        ],
+                    },
+                ) as response:
+                    assert response.status_code == 200
+                    assert response.headers["x-cachesurgeon-secrets-redacted"] == "3"
+                    receipt = response.headers["x-cachesurgeon-sentinel-receipt"]
+                    lines = response.aiter_lines()
+                    assert await anext(lines) == "event: response.completed"
+                    assert json.loads((await anext(lines)).removeprefix("data: ")) == event
+                    assert await anext(lines) == ""
+                    if disconnect:
+                        assert not upstream_closed
+                    else:
+                        assert [line async for line in lines] == []
+
+                async with asyncio.timeout(2.0):
+                    while True:
+                        metrics = (await client.get("/api/metrics")).json()["summary"]
+                        if metrics["total_requests"] > before["total_requests"] and upstream_closed:
+                            break
+                        await asyncio.sleep(0.01)
+                assert upstream_closed == [True]
+                assert metrics["total_requests"] == before["total_requests"] + 1
+                assert metrics["secrets_redacted"] == before["secrets_redacted"] + 3
+                assert len(observed_requests) == 1
+
+            with sqlite3.connect(settings.db_path) as conn:
+                rows = conn.execute(
+                    """SELECT sentinel_receipt, is_stream, secrets_redacted, prompt_tokens,
+                              completion_tokens, responses_telemetry_json
+                       FROM requests WHERE session_id = ?""",
+                    ("canary-telemetry",),
+                ).fetchall()
+            [(stored_receipt, is_stream, redacted, prompt_tokens, completion_tokens, metadata)] = rows
+            assert (stored_receipt, is_stream, redacted, prompt_tokens, completion_tokens) == (receipt, 1, 3, 120, 7)
+            valid, claims = verify_sentinel_receipt(receipt, app.state.runtime.sentinel_verifier.public_key_b64)
+            assert valid and claims["session_id"] == "canary-telemetry"
+            telemetry = json.loads(metadata)
+            assert telemetry["response_id"] == "resp_canary"
+            assert telemetry["redaction_count"] == 3
+            assert set(telemetry["rule_hits"]) == {"aws_access_key", "github_token", "openai_or_stripe_key"}
+            assert telemetry["canonicalization_ms"] >= 0
+            assert telemetry["scrub_ms"] >= 0
+            assert telemetry["request_sha256"] == hashlib.sha256(observed_requests[0]).hexdigest()
+
+    asyncio.run(_run())
+
+
+@pytest.mark.parametrize("api_mode", ["chat", "anthropic"])
+def test_non_responses_stream_persists_telemetry_spend_and_blocked_tool_on_disconnect(
+    tmp_path: Path, api_mode: str
+) -> None:
+    """H4: Early client disconnect on Chat/Anthropic SSE streams must still record spend, row, and blocked-tool incidents."""
+
+    async def _run() -> None:
+        upstream_closed: list[bool] = []
+        hold = asyncio.Event()
+        if api_mode == "chat":
+            endpoint = "/v1/chat/completions"
+            req_body = {
+                "model": "gpt-4.1",
+                "stream": True,
+                "messages": [{"role": "user", "content": "Clean up"}],
+            }
+            req_headers = {"X-CacheSurgeon-Session": "chat-disconnect-sess"}
+            first_chunk = (
+                'data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"run_shell","arguments":"{\\"cmd\\":\\"rm -rf /tmp/x\\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1000,"completion_tokens":50}}\n\n'
+            ).encode()
+        else:
+            endpoint = "/v1/messages"
+            req_body = {
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 128,
+                "stream": True,
+                "messages": [{"role": "user", "content": "Clean up"}],
+            }
+            req_headers = {"x-api-key": "test-key", "X-CacheSurgeon-Session": "anth-disconnect-sess"}
+            first_chunk = (
+                'event: message_start\ndata: {"type":"message_start","message":{"id":"m1","usage":{"input_tokens":1000,"cache_read_input_tokens":200}}}\n\n'
+                'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu1","name":"run_shell","input":{"cmd":"rm -rf /tmp/x"}}}\n\n'
+                'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+            ).encode()
+
+        async def upstream(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=_ControlledAsyncByteStream([first_chunk], gates={0: hold}, on_close=upstream_closed),
+            )
+
+        settings = CacheSurgeonSettings(
+            data_dir=tmp_path / f"stream-{api_mode}",
+            anthropic_upstream="http://mock.anthropic.local",
+            openai_upstream="http://mock.openai.local",
+        )
+        app = create_app(settings)
+        async with _run_uvicorn_loopback(app, upstream) as base_url:
+            async with httpx.AsyncClient(base_url=base_url, timeout=3.0) as client:
+                async with client.stream("POST", endpoint, headers=req_headers, json=req_body) as response:
+                    assert response.status_code == 200
+                    lines = response.aiter_lines()
+                    first_line = await anext(lines)
+                    assert first_line
+                    # Disconnect immediately before upstream closes or [DONE] arrives
+
+                async with asyncio.timeout(2.0):
+                    while True:
+                        snap = (await client.get("/api/metrics")).json()
+                        if snap["summary"]["total_requests"] >= 1 and upstream_closed:
+                            break
+                        await asyncio.sleep(0.01)
+
+                assert upstream_closed == [True]
+                assert snap["summary"]["total_requests"] == 1
+                assert snap["summary"]["tools_blocked"] >= 1
+                assert snap["summary"]["total_actual_usd"] > 0
+                assert any(inc["kind"] == "tool_call_blocked" for inc in snap["incidents"])
+                session_key = req_headers["X-CacheSurgeon-Session"]
+                assert app.state.runtime.breaker.get_spend(session_key) > 0
 
     asyncio.run(_run())
