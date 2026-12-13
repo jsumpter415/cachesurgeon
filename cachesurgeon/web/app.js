@@ -4,6 +4,7 @@ const state = {
   selectedSession: null,
   policyDirty: false,
   sentinelFetchSeq: 0,
+  lastTrafficBannerKey: "",
   lastTriggerEl: null,
   adminToken: sessionStorage.getItem("cachesurgeon_admin_token") || "",
   eventSource: null,
@@ -17,6 +18,8 @@ const els = {
   authForm: document.getElementById("auth-form"),
   authTokenInput: document.getElementById("auth-token-input"),
   authFeedback: document.getElementById("auth-feedback"),
+  trafficBanner: document.getElementById("traffic-banner"),
+  kpiSavedLabel: document.getElementById("kpi-saved-label"),
   kpiSaved: document.getElementById("kpi-saved"),
   kpiSavingsPct: document.getElementById("kpi-savings-pct"),
   kpiCache: document.getElementById("kpi-cache"),
@@ -136,6 +139,54 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
 
   const ttl = snap.ttl_warmer || {};
   const totalThreats = (s.secrets_redacted || 0) + (s.tools_blocked || 0);
+  const trafficSource = s.traffic_source || (s.has_demo_data ? (s.live_requests > 0 ? "mixed" : "simulated") : "empty");
+
+  if (els.kpiSavedLabel) {
+    if (trafficSource === "simulated") {
+      els.kpiSavedLabel.textContent = "SIMULATED SPEND SAVED (DEMO)";
+    } else if (trafficSource === "mixed") {
+      els.kpiSavedLabel.textContent = "SPEND SAVED (INCLUDES DEMO)";
+    } else {
+      els.kpiSavedLabel.textContent = "VERIFIED SPEND SAVED";
+    }
+  }
+  if (els.receiptLink) {
+    if (trafficSource === "simulated") {
+      els.receiptLink.textContent = "Export Demo Receipt (Simulated)";
+    } else if (trafficSource === "mixed") {
+      els.receiptLink.textContent = "Export ROI Receipt (Mixed)";
+    } else {
+      els.receiptLink.textContent = "Export ROI Receipt";
+    }
+  }
+  if (els.trafficBanner) {
+    if (trafficSource === "simulated") {
+      const simCount = s.demo_requests || s.total_requests || 0;
+      const key = `simulated|${simCount}`;
+      if (state.lastTrafficBannerKey !== key) {
+        state.lastTrafficBannerKey = key;
+        els.trafficBanner.dataset.tone = "simulated";
+        els.trafficBanner.innerHTML = `<strong>SIMULATED DEMO TELEMETRY</strong> — Showing ${esc(simCount)} simulated turns (0 live proxied requests). Exported receipts are stamped <code>SIMULATED / DEMO DATA</code>. Click <strong>Reset Ledger</strong> and point an agent at <code>http://127.0.0.1:8787</code> for a verified receipt.`;
+      }
+      els.trafficBanner.hidden = false;
+    } else if (trafficSource === "mixed") {
+      const liveHref = state.adminToken
+        ? `/api/receipt?scope=live&token=${encodeURIComponent(state.adminToken)}`
+        : "/api/receipt?scope=live";
+      const key = `mixed|${s.live_requests || 0}|${s.demo_requests || 0}|${liveHref}`;
+      if (state.lastTrafficBannerKey !== key) {
+        state.lastTrafficBannerKey = key;
+        els.trafficBanner.dataset.tone = "mixed";
+        els.trafficBanner.innerHTML = `<strong>MIXED TRAFFIC</strong> — Ledger holds ${esc(s.live_requests || 0)} live proxied turns + ${esc(s.demo_requests || 0)} simulated turns. <a href="${esc(liveHref)}" target="_blank" rel="noopener noreferrer">Export Live-Only Receipt</a>`;
+      }
+      els.trafficBanner.hidden = false;
+    } else if (state.lastTrafficBannerKey !== "403") {
+      state.lastTrafficBannerKey = "";
+      els.trafficBanner.hidden = true;
+      els.trafficBanner.textContent = "";
+    }
+  }
+
   els.kpiSaved.textContent = `$${Number(s.total_saved_usd || 0).toFixed(4)}`;
   els.kpiSavingsPct.textContent = `${s.savings_pct || 0}% bill cut • ${Number(
     s.avg_overhead_ms || 0
@@ -171,8 +222,14 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
 
   // Requests table
   const reqs = snap.requests || [];
+  const hadRowFocus = Boolean(
+    els.requestsBody && document.activeElement && els.requestsBody.contains(document.activeElement)
+  );
+  const focusedReqId = hadRowFocus
+    ? Number(document.activeElement?.closest?.("tr[data-req-id]")?.dataset?.reqId || 0)
+    : 0;
   if (!reqs.length) {
-    els.requestsBody.innerHTML = `<tr><td colspan="5" class="empty-cell">No proxied agent traffic yet. Click <strong>Simulate Agent Attack &amp; Leak</strong> or point your agent at <code>http://127.0.0.1:8787</code>.</td></tr>`;
+    els.requestsBody.innerHTML = `<tr role="row"><td colspan="5" class="empty-cell" role="gridcell">No proxied agent traffic yet. Click <strong>Simulate Agent Attack &amp; Leak</strong> or point your agent at <code>http://127.0.0.1:8787</code>.</td></tr>`;
     state.selectedRequestId = null;
     state.selectedSession = null;
     renderXray(null);
@@ -195,6 +252,7 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
           pills.push(`<span class="badge badge-leak">${r.tools_blocked} TOOL BLOCKED</span>`);
         if (r.breaker_action && r.breaker_action !== "allow")
           pills.push(`<span class="badge badge-breaker">BREAKER: ${esc(r.breaker_action.toUpperCase())}</span>`);
+        if (r.is_demo) pills.push(`<span class="badge badge-breaker">SIMULATED</span>`);
         if (!pills.length) pills.push(`<span class="badge">CLEAN</span>`);
 
         const costCell =
@@ -204,17 +262,25 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
         const overheadSub =
           r.proxy_overhead_ms > 0 ? `<br>+${Number(r.proxy_overhead_ms).toFixed(1)}ms proxy` : "";
 
-        const selected = r.id === state.selectedRequestId ? "is-selected" : "";
+        const isSel = r.id === state.selectedRequestId;
+        const selected = isSel ? "is-selected" : "";
         return `
-          <tr class="${selected}" data-req-id="${r.id}" tabindex="0">
-            <td><strong>${esc(r.target_model || r.original_model)}</strong><br><span class="mono-num">${esc(r.provider)} • ${esc(r.session_id)}</span></td>
-            <td class="mono-num">${hitPct}%<br>${r.cached_tokens.toLocaleString()} / ${r.prompt_tokens.toLocaleString()}</td>
-            <td class="mono-num">${costCell}</td>
-            <td><div class="pill-group">${pills.join("")}</div></td>
-            <td class="mono-num">${r.ttft_ms}ms${overheadSub}</td>
+          <tr role="row" class="${selected}" data-req-id="${r.id}" tabindex="${isSel ? "0" : "-1"}" aria-selected="${isSel ? "true" : "false"}">
+            <td role="gridcell"><strong>${esc(r.target_model || r.original_model)}</strong><br><span class="mono-num">${esc(r.provider)} • ${esc(r.session_id)}</span></td>
+            <td role="gridcell" class="mono-num">${hitPct}%<br>${r.cached_tokens.toLocaleString()} / ${r.prompt_tokens.toLocaleString()}</td>
+            <td role="gridcell" class="mono-num">${costCell}</td>
+            <td role="gridcell"><div class="pill-group">${pills.join("")}</div></td>
+            <td role="gridcell" class="mono-num">${r.ttft_ms}ms${overheadSub}</td>
           </tr>`;
       })
       .join("");
+
+    if (hadRowFocus) {
+      const targetRow =
+        els.requestsBody.querySelector(`tr[data-req-id="${focusedReqId}"]`) ||
+        els.requestsBody.querySelector(`tr[data-req-id="${state.selectedRequestId}"]`);
+      if (targetRow) targetRow.focus({ preventScroll: true });
+    }
 
     const selectedObj = reqs.find((r) => r.id === state.selectedRequestId) || reqs[0];
     state.selectedSession = selectedObj?.session_id || null;
@@ -232,7 +298,7 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
         (inc) => `
         <li class="incident-item" data-severity="${esc(inc.severity)}">
           <div class="incident-head">
-            <strong>${esc(inc.kind)}</strong>
+            <strong>${esc(inc.kind)}${inc.is_demo ? ` <span class="badge badge-breaker">SIMULATED</span>` : ""}</strong>
             <span>${esc(String(inc.created_at || "").slice(11, 19))} UTC</span>
           </div>
           <p class="incident-body">${esc(inc.summary)}</p>
@@ -357,7 +423,7 @@ function renderSentinelStatus(status) {
           const metaBits = [f.tool_name, f.seat_id && f.seat_id !== "default" ? `seat:${f.seat_id}` : "", f.repo]
             .filter(Boolean)
             .join(" • ");
-          const demoBadge = f.is_demo ? `<span class="badge badge-breaker">DEMO</span>` : "";
+          const demoBadge = f.is_demo ? `<span class="badge badge-breaker">SIMULATED</span>` : "";
           return `
             <li class="incident-item" data-severity="${esc(f.severity || "medium")}">
               <div class="incident-head">
@@ -399,6 +465,18 @@ function renderSentinelPins(payload) {
     els.sentinelPinsCount.textContent = `${pins.length} ${pins.length === 1 ? "TOOL" : "TOOLS"}`;
   }
   if (!els.sentinelPinsBody) return;
+
+  const activePinBtn =
+    document.activeElement && els.sentinelPinsBody.contains(document.activeElement)
+      ? document.activeElement.closest("button[data-pin-action]")
+      : null;
+  const focusSpec = activePinBtn
+    ? {
+        action: activePinBtn.dataset.pinAction || "",
+        toolName: activePinBtn.dataset.toolName || "",
+        session: activePinBtn.dataset.session || "",
+      }
+    : null;
 
   if (!pins.length) {
     els.sentinelPinsBody.innerHTML = `
@@ -452,6 +530,17 @@ function renderSentinelPins(payload) {
         </tr>`;
     })
     .join("");
+
+  if (focusSpec) {
+    const match = Array.from(els.sentinelPinsBody.querySelectorAll("button[data-pin-action]")).find(
+      (btn) =>
+        !btn.disabled &&
+        btn.dataset.pinAction === focusSpec.action &&
+        btn.dataset.toolName === focusSpec.toolName &&
+        (btn.dataset.session || "") === focusSpec.session
+    );
+    if (match) match.focus({ preventScroll: true });
+  }
 }
 
 function renderAttributionRows(container, rows, keyField, emptyText) {
@@ -648,6 +737,18 @@ async function fetchInitial() {
     }
     return false;
   }
+  if (res.status === 403) {
+    const errPayload = await readErrorPayload(res);
+    if (els.trafficBanner) {
+      state.lastTrafficBannerKey = "403";
+      els.trafficBanner.dataset.tone = "simulated";
+      els.trafficBanner.textContent =
+        errPayload.detail ||
+        "Cockpit access requires configuring CACHESURGEON_ADMIN_TOKEN alongside proxy API keys.";
+      els.trafficBanner.hidden = false;
+    }
+    return false;
+  }
   if (res.ok) {
     renderSnapshot(await res.json());
     await fetchSentinelAll();
@@ -660,6 +761,8 @@ async function fetchInitial() {
 function openModal(dialog, trigger) {
   state.lastTriggerEl = trigger;
   dialog.showModal();
+  const focusTarget = dialog.querySelector("button, input, textarea, select, [href]");
+  if (focusTarget) focusTarget.focus();
 }
 
 function openAuthDialogIfNeeded(status) {
@@ -686,7 +789,10 @@ function selectRequestRow(reqId) {
   state.selectedRequestId = selectedObj.id;
   state.selectedSession = selectedObj.session_id || null;
   els.requestsBody.querySelectorAll("tr[data-req-id]").forEach((tr) => {
-    tr.classList.toggle("is-selected", Number(tr.dataset.reqId) === state.selectedRequestId);
+    const isSel = Number(tr.dataset.reqId) === state.selectedRequestId;
+    tr.classList.toggle("is-selected", isSel);
+    tr.setAttribute("aria-selected", isSel ? "true" : "false");
+    tr.setAttribute("tabindex", isSel ? "0" : "-1");
   });
   renderXray(selectedObj);
 }
@@ -699,11 +805,26 @@ function bindEvents() {
   });
 
   els.requestsBody.addEventListener("keydown", (e) => {
-    if (e.key !== "Enter" && e.key !== " ") return;
     const row = e.target.closest("tr[data-req-id]");
     if (!row || !state.snapshot) return;
+    let targetRow = null;
+    if (e.key === "Enter" || e.key === " ") {
+      targetRow = row;
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
+      const rows = Array.from(els.requestsBody.querySelectorAll("tr[data-req-id]"));
+      const idx = rows.indexOf(row);
+      if (idx === -1) return;
+      if (e.key === "ArrowDown") targetRow = rows[Math.min(rows.length - 1, idx + 1)];
+      else if (e.key === "ArrowUp") targetRow = rows[Math.max(0, idx - 1)];
+      else if (e.key === "Home") targetRow = rows[0];
+      else if (e.key === "End") targetRow = rows[rows.length - 1];
+    } else {
+      return;
+    }
+    if (!targetRow) return;
     e.preventDefault();
-    selectRequestRow(Number(row.dataset.reqId));
+    targetRow.focus();
+    selectRequestRow(Number(targetRow.dataset.reqId));
   });
 
   els.simulateBtn.addEventListener("click", async () => {
@@ -711,7 +832,11 @@ function bindEvents() {
     els.simulateBtn.textContent = "Running Live Attack & Cache Sim...";
     try {
       const res = await fetch("/api/demo/simulate", { method: "POST", headers: authHeaders() });
-      if (res.ok) renderSnapshot(await res.json());
+      if (!res.ok) {
+        openAuthDialogIfNeeded(res.status);
+        return;
+      }
+      renderSnapshot(await res.json());
     } finally {
       els.simulateBtn.disabled = false;
       els.simulateBtn.textContent = "Simulate Agent Attack & Leak";
@@ -720,11 +845,14 @@ function bindEvents() {
 
   els.resetBtn.addEventListener("click", async () => {
     const res = await fetch("/api/reset", { method: "POST", headers: authHeaders() });
-    if (res.ok) {
-      renderSnapshot(await res.json());
-      await fetchSentinelAll();
-      showSentinelBanner("", "info");
+    if (!res.ok) {
+      openAuthDialogIfNeeded(res.status);
+      return;
     }
+    state.lastTrafficBannerKey = "";
+    renderSnapshot(await res.json());
+    await fetchSentinelAll();
+    showSentinelBanner("", "info");
   });
 
   if (els.sentinelSimulateBtn) {
@@ -738,6 +866,7 @@ function bindEvents() {
           headers: authHeaders(),
         });
         if (!res.ok) {
+          openAuthDialogIfNeeded(res.status);
           showSentinelBanner(`Sentinel simulation failed (HTTP ${res.status}).`, "error");
           return;
         }
@@ -769,6 +898,7 @@ function bindEvents() {
           headers: authHeaders(),
         });
         if (!res.ok) {
+          openAuthDialogIfNeeded(res.status);
           showSentinelBanner(`Verifier run failed (HTTP ${res.status}).`, "error");
           return;
         }
@@ -1043,11 +1173,20 @@ function bindEvents() {
   els.connectBtn.addEventListener("click", () => openModal(els.connectDialog, els.connectBtn));
   els.licenseBtn.addEventListener("click", () => openModal(els.licenseDialog, els.licenseBtn));
 
+  [els.connectDialog, els.licenseDialog].forEach((dialog) => {
+    if (!dialog) return;
+    dialog.addEventListener("close", () => {
+      if (state.lastTriggerEl && state.lastTriggerEl.isConnected) {
+        state.lastTriggerEl.focus();
+      }
+      state.lastTriggerEl = null;
+    });
+  });
+
   document.querySelectorAll("[data-close-dialog]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const dialog = document.getElementById(btn.dataset.closeDialog);
       if (dialog) dialog.close();
-      if (state.lastTriggerEl) state.lastTriggerEl.focus();
     });
   });
 

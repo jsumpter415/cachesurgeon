@@ -13,6 +13,7 @@
 </head>
 <body>
   <div class="shell">
+    <a href="#main-content" class="skip-link">Skip to telemetry</a>
     <header class="topbar">
       <div class="brand">
         <span class="brand-sigil" aria-hidden="true">
@@ -41,11 +42,12 @@
       </div>
     </header>
 
-    <main class="main-grid">
+    <main class="main-grid" id="main-content" tabindex="-1">
+      <div class="traffic-banner" id="traffic-banner" role="status" aria-live="polite" hidden></div>
       <!-- Top KPI Breaker Meters -->
       <section class="meter-strip" aria-label="Live Savings and Security Telemetry">
         <article class="meter-card meter-emerald">
-          <span class="meter-label">VERIFIED SPEND SAVED</span>
+          <span class="meter-label" id="kpi-saved-label">VERIFIED SPEND SAVED</span>
           <strong class="meter-value" id="kpi-saved">$0.0000</strong>
           <span class="meter-sub" id="kpi-savings-pct">0.0% bill cut • 0.0ms proxy overhead</span>
         </article>
@@ -78,19 +80,19 @@
               <button type="button" id="reset-btn" class="btn btn-ghost">Reset Ledger</button>
             </div>
             <div class="table-wrap">
-              <table class="telemetry-table">
+              <table class="telemetry-table" role="grid" aria-label="Live Agent Surgery Stream">
                 <thead>
-                  <tr>
-                    <th>Model / Route</th>
-                    <th>Cache</th>
-                    <th>Cost / Saved</th>
-                    <th>Surgery &amp; Guardrails</th>
-                    <th>TTFT / Overhead</th>
+                  <tr role="row">
+                    <th scope="col">Model / Route</th>
+                    <th scope="col">Cache</th>
+                    <th scope="col">Cost / Saved</th>
+                    <th scope="col">Surgery &amp; Guardrails</th>
+                    <th scope="col">TTFT / Overhead</th>
                   </tr>
                 </thead>
                 <tbody id="requests-body">
-                  <tr>
-                    <td colspan="5" class="empty-cell">
+                  <tr role="row">
+                    <td colspan="5" class="empty-cell" role="gridcell">
                       No proxied agent traffic yet. Click <strong>Simulate Agent Attack &amp; Leak</strong> or connect an OpenAI Chat Completions, Anthropic Messages, or <code>ollama:&lt;model&gt;</code> client to <code>http://127.0.0.1:8787</code>.
                     </td>
                   </tr>
@@ -377,13 +379,13 @@
                   <strong class="mono-num" id="bb-threats">—</strong>
                 </div>
               </div>
-              <div style="display:flex;flex-wrap:wrap;gap:0.5rem;margin-top:0.75rem;">
+              <div class="bb-actions">
                 <button type="button" id="bb-simulate-btn" class="btn btn-primary btn-table">Time Machine Replay</button>
                 <button type="button" id="bb-autopilot-btn" class="btn btn-ghost btn-table">Run Autopilot</button>
                 <button type="button" id="bb-rollback-btn" class="btn btn-ghost btn-table">Rollback Policy</button>
                 <button type="button" id="bb-verify-chain-btn" class="btn btn-ghost btn-table">Verify Merkle Chain</button>
               </div>
-              <div class="receipt-box" style="margin-top:0.75rem;">
+              <div class="receipt-box bb-receipt-box">
                 <div class="receipt-box-head">
                   <span class="xray-label">BLACKBOX TELEMETRY &amp; RECEIPT</span>
                 </div>

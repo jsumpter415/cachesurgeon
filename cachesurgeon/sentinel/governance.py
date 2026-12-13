@@ -101,9 +101,9 @@ def build_governance_attestation(
     org_name: str = "Engineering Team",
 ) -> dict[str, Any]:
     """Builds and signs a tamper-evident Ed25519 Governance & Compliance Attestation Bundle."""
-    summary = ledger.summary()
+    summary = ledger.summary(include_demo=False)
     pins = ledger.list_tool_pins()
-    findings = ledger.list_sentinel_findings(limit=500)
+    findings = ledger.list_sentinel_findings(limit=500, include_demo=False)
     verifications = ledger.list_sentinel_verifications(limit=1)
     latest_ver = verifications[0] if verifications else None
 

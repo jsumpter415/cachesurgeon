@@ -133,6 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
     receipt_p = sub.add_parser("receipt", help="Export the printable Executive ROI & Security Receipt.")
     receipt_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
     receipt_p.add_argument("--out", type=Path, default=Path("cachesurgeon-receipt.html"))
+    receipt_p.add_argument("--live-only", action="store_true", help="Exclude simulated demo traffic from the receipt.")
 
     demo_p = sub.add_parser("demo", help="Run a 5-turn runaway-agent + secret-leak simulation into the ledger.")
     demo_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
@@ -515,12 +516,16 @@ def main(argv: list[str] | None = None) -> int:
             runtime = _init_runtime(settings)
         except (OSError, sqlite3.Error, ValueError) as exc:
             return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
+        live_only = bool(getattr(args, "live_only", False))
+        org_name = runtime.license.org if runtime.license.tier != "community" else settings.org_name
         html = render_executive_receipt_html(
-            org_name=settings.org_name,
+            org_name=org_name,
             tier=runtime.license.tier,
-            summary=runtime.ledger.summary(),
-            incidents=runtime.ledger.recent_incidents(25),
+            summary=runtime.ledger.summary(include_demo=not live_only),
+            incidents=runtime.ledger.recent_incidents(25, include_demo=not live_only),
+            scope="live" if live_only else "all",
         )
+        args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(html, encoding="utf-8")
         console.print(f"[green]Executive receipt written to {args.out.resolve()}[/green]")
         return 0
@@ -537,7 +542,7 @@ def main(argv: list[str] | None = None) -> int:
         table.add_column("Value", style="bold green")
         table.add_row("Total Requests", str(s["total_requests"]))
         table.add_row("Prefix Cache Hit Rate", f"{s['cache_hit_pct']}%")
-        table.add_row("Verified Spend Saved", f"${s['total_saved_usd']:.4f} ({s['savings_pct']}%)")
+        table.add_row("Simulated Spend Saved (Demo)", f"${s['total_saved_usd']:.4f} ({s['savings_pct']}%)")
         table.add_row("Secrets / PII Blocked", str(s["secrets_redacted"]))
         table.add_row("Runaway Loops Halted", str(s["loops_halted"]))
         console.print(table)
