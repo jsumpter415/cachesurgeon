@@ -24,8 +24,8 @@
     "@type": "SoftwareApplication",
     "name": "CacheSurgeon",
     "applicationCategory": "DeveloperApplication",
-    "operatingSystem": "macOS, Linux, Docker",
-    "softwareVersion": "0.3.0",
+    "operatingSystem": "macOS, Linux, Windows, Docker",
+    "softwareVersion": "0.3.2",
     "url": "https://cachesurgeon.com/",
     "downloadUrl": "https://github.com/jsumpter415/cachesurgeon",
     "license": "https://opensource.org/licenses/MIT",
@@ -44,7 +44,8 @@
   <link rel="stylesheet" href="./styles.css?v=2">
 </head>
 <body>
-  <header class="site-header">
+  <a href="#main-content" class="skip-link">Skip to main content</a>
+  <header class="site-header" id="top">
     <div class="container header-inner">
       <a href="#top" class="wordmark">
         <span class="wordmark-cross" aria-hidden="true"><img src="./logo.png" alt="" class="wordmark-logo" width="22" height="22"></span>
@@ -52,7 +53,7 @@
       </a>
       <nav class="site-nav" aria-label="Primary navigation">
         <a href="#theater" class="nav-link">Live Scalpel</a>
-        <a href="#anatomy" class="nav-link">5-Stage Engine</a>
+        <a href="#anatomy" class="nav-link">6-Stage Engine</a>
         <a href="#calculator" class="nav-link">Bleed Calculator</a>
         <a href="#licensing" class="nav-link">Licensing</a>
         <a href="https://github.com/jsumpter415/cachesurgeon" target="_blank" rel="noopener noreferrer" class="nav-link">GitHub</a>
@@ -61,12 +62,12 @@
     </div>
   </header>
 
-  <main id="top">
+  <main id="main-content" tabindex="-1">
     <!-- Asymmetric Split Hero + Live Interactive Operating Theater -->
-    <section class="hero-band" id="theater">
+    <section class="hero-band" id="theater" tabindex="-1">
       <div class="container hero-grid">
         <div class="hero-editorial">
-          <p class="clinical-kicker">OPEN-CORE ACTIVE AGENT GATEWAY • v0.3.0</p>
+          <p class="clinical-kicker">OPEN-CORE ACTIVE AGENT GATEWAY • v0.3.2</p>
           <h1 class="hero-title">
             Your coding agents are bleeding <em>90% of their prompt cache</em> on every turn.
           </h1>
@@ -103,32 +104,37 @@
         <div class="theater-panel" aria-label="Interactive Live Surgical Operating Table">
           <div class="theater-bar">
             <span class="theater-dot" aria-hidden="true"></span>
-            <span class="theater-title">LIVE SURGICAL TABLE — INSPECT REAL PAYLOAD HEALING</span>
+            <span class="theater-title">SURGICAL TABLE — PRESET SPECIMENS &amp; LIVE BROWSER SCALPEL</span>
+            <span class="theater-mode-pill" id="theater-mode">PRESET SPECIMEN</span>
             <span class="theater-badge" id="theater-verdict">CACHE MISS PREVENTED</span>
           </div>
 
-          <div class="specimen-tabs" role="tablist" aria-label="Select broken agent specimen">
-            <button type="button" class="specimen-btn is-active" role="tab" aria-selected="true" data-specimen="prefix">
+          <div class="specimen-tabs" role="tablist" aria-label="Select broken agent specimen or test custom payload">
+            <button type="button" id="tab-prefix" class="specimen-btn is-active" role="tab" aria-selected="true" aria-controls="theater-panel-body" tabindex="0" data-specimen="prefix">
               01 Broken Prefix
             </button>
-            <button type="button" class="specimen-btn" role="tab" aria-selected="false" data-specimen="secret">
+            <button type="button" id="tab-secret" class="specimen-btn" role="tab" aria-selected="false" aria-controls="theater-panel-body" tabindex="-1" data-specimen="secret">
               02 Leaked .env
             </button>
-            <button type="button" class="specimen-btn" role="tab" aria-selected="false" data-specimen="firewall">
+            <button type="button" id="tab-firewall" class="specimen-btn" role="tab" aria-selected="false" aria-controls="theater-panel-body" tabindex="-1" data-specimen="firewall">
               03 Rogue rm -rf
             </button>
-            <button type="button" class="specimen-btn" role="tab" aria-selected="false" data-specimen="ttl">
+            <button type="button" id="tab-ttl" class="specimen-btn" role="tab" aria-selected="false" aria-controls="theater-panel-body" tabindex="-1" data-specimen="ttl">
               04 TTL Math (Demo)
+            </button>
+            <button type="button" id="tab-custom" class="specimen-btn" role="tab" aria-selected="false" aria-controls="theater-panel-body" tabindex="-1" data-specimen="custom">
+              05 Try Your Own
             </button>
           </div>
 
-          <div class="theater-compare">
+          <div class="theater-compare" role="tabpanel" id="theater-panel-body" aria-labelledby="tab-prefix">
             <div class="code-pane pane-bleed">
               <div class="pane-head">
                 <span id="raw-label">RAW AGENT PAYLOAD (0% CACHE)</span>
                 <code id="raw-hash">hash: 9f41a02c</code>
               </div>
               <pre class="code-view" id="raw-code"></pre>
+              <textarea id="custom-payload" class="code-input" rows="12" spellcheck="false" aria-label="Paste JSON payload or prompt to run local prefix surgery and secret vaulting" hidden></textarea>
             </div>
 
             <div class="code-pane pane-healed">
@@ -140,6 +146,14 @@
             </div>
           </div>
 
+          <div class="theater-controls" id="custom-controls">
+            <span class="theater-note" id="theater-note">Preset specimen shown • Switch to “05 Try Your Own” or edit this payload to run live browser-side surgery.</span>
+            <div class="theater-control-btns">
+              <button type="button" id="run-scalpel-btn" class="btn btn-teal" hidden>Run Live Scalpel</button>
+              <button type="button" id="edit-specimen-btn" class="btn btn-outline-light">Edit in Live Scalpel</button>
+            </div>
+          </div>
+
           <div class="theater-footer">
             <span class="theater-stat" id="theater-impact">Turn cost: $0.0840 → $0.0112 (-86.7%)</span>
             <span class="theater-stat" id="theater-rule">Rules: sorted_tools_canonical, relocated_volatile_timestamp</span>
@@ -148,11 +162,11 @@
       </div>
     </section>
 
-    <!-- 5-Stage Clinical Architecture Anatomy (No generic 3-col icon cards) -->
-    <section class="section-band" id="anatomy">
+    <!-- 6-Stage Clinical Architecture Anatomy (No generic 3-col icon cards) -->
+    <section class="section-band" id="anatomy" tabindex="-1">
       <div class="container">
         <div class="section-intro">
-          <p class="clinical-kicker">FIVE SURGICAL INTERVENTIONS IN &lt; 2 MILLISECONDS</p>
+          <p class="clinical-kicker">SIX SURGICAL INTERVENTIONS IN &lt; 2 MILLISECONDS</p>
           <h2 class="section-heading">Why engineers outgrow passive LLM wrappers.</h2>
         </div>
 
@@ -174,10 +188,10 @@
             <span class="anatomy-num">02</span>
             <div class="anatomy-main">
               <h3>Cache TTL Metadata Tracker</h3>
-              <p>Anthropic's default 5-minute cache TTL punishes code reviews and coffee breaks: returning at minute 6 forces a full 1.25× cache rebuild. In <code>v0.1.1</code>, the runtime <strong>observes session TTL metadata and passive 5m-vs-1h cache economics</strong>—it does not run idle eligibility checks or send background keep-alive pings, and the TTL tracker retains no prompts or upstream API keys.</p>
+              <p>Anthropic's default 5-minute cache TTL punishes code reviews and coffee breaks: returning at minute 6 forces a full 1.25× cache rebuild. The runtime <strong>observes session TTL metadata and passive 5m-vs-1h cache economics</strong>—it does not run idle eligibility checks or send background keep-alive pings, and the TTL tracker retains no prompts or upstream API keys.</p>
             </div>
             <div class="anatomy-metric">
-              <span class="metric-tag">PASSIVE v0.1.1</span>
+              <span class="metric-tag">PASSIVE TRACKER</span>
               <strong>0 pings</strong>
               <span>metadata &amp; 5m-vs-1h only</span>
             </div>
@@ -199,8 +213,8 @@
           <li class="anatomy-row">
             <span class="anatomy-num">04</span>
             <div class="anatomy-main">
-              <h3>In-Flight Tool-Call &amp; MCP Execution Firewall</h3>
-              <p>Inspects model-emitted OpenAI <code>tool_calls</code> and Anthropic <code>tool_use</code> blocks <em>before</em> they execute on developer laptops or CI runners. Neutralizes <code>rm -rf</code>, <code>DROP TABLE</code>, <code>curl | bash</code>, force-pushes to <code>main</code>, and SSH key reads at the proxy boundary.</p>
+              <h3>Streaming Tool-Call &amp; MCP Execution Firewall</h3>
+              <p>Inspects model-emitted OpenAI <code>tool_calls</code> and Anthropic <code>tool_use</code> blocks across JSON and live SSE streams <em>before</em> they execute on developer laptops or CI runners. Decodes obfuscated Unicode escapes in tool arguments and neutralizes <code>rm -rf</code>, <code>DROP TABLE</code>, <code>curl | bash</code>, force-pushes to <code>main</code>, and SSH key reads at the proxy boundary.</p>
             </div>
             <div class="anatomy-metric">
               <span class="metric-tag">PRE-EXECUTION</span>
@@ -221,12 +235,25 @@
               <span>session budget cap</span>
             </div>
           </li>
+
+          <li class="anatomy-row">
+            <span class="anatomy-num">06</span>
+            <div class="anatomy-main">
+              <h3>Sentinel Shield, MCP Rug-Pull Guard &amp; Forensics</h3>
+              <p>Pins each MCP tool individually by SHA-256 (compatible with deferred tool loading) with offline semantic-diff triage to quarantine poisoned mid-session mutations while allowing benign edits. Pairs an independently configurable encoded secret-provenance guard with BlackBox flight-recorder receipts signed offline with Ed25519.</p>
+            </div>
+            <div class="anatomy-metric">
+              <span class="metric-tag">SENTINEL v0.3.2</span>
+              <strong>Ed25519</strong>
+              <span>signed audit receipts</span>
+            </div>
+          </li>
         </ol>
       </div>
     </section>
 
     <!-- Interactive Team Bleed & ROI Calculator -->
-    <section class="section-band band-tinted" id="calculator">
+    <section class="section-band band-tinted" id="calculator" tabindex="-1">
       <div class="container calc-grid">
         <div class="calc-controls">
           <p class="clinical-kicker">FINOPS TELEMETRY SIMULATOR</p>
@@ -263,48 +290,51 @@
               <option value="claude-sonnet-4" selected>Claude Sonnet 4 ($3.00 / $0.30 cached per 1M)</option>
               <option value="claude-opus-4">Claude Opus 4 ($15.00 / $1.50 cached per 1M)</option>
               <option value="gpt-4.1">OpenAI GPT-4.1 ($2.00 / $0.50 cached per 1M)</option>
-              <option value="gpt-5">OpenAI GPT-5 ($2.50 / $0.25 cached per 1M)</option>
+              <option value="gpt-5">OpenAI GPT-5 ($1.25 / $0.125 cached per 1M)</option>
             </select>
           </label>
         </div>
 
         <aside class="receipt-card" aria-label="Projected Annual Savings Receipt">
           <div class="receipt-top">
-            <span class="clinical-kicker">PROJECTED ANNUAL RECEIPT</span>
-            <span class="receipt-pill" id="calc-payback">PAYBACK: 1.4 DAYS</span>
+            <span class="clinical-kicker">PROJECTED ESTIMATE — NOT VERIFIED TELEMETRY</span>
+            <span class="receipt-pill" id="calc-payback">PAYBACK: 4.9 DAYS</span>
           </div>
 
           <div class="receipt-hero">
             <span class="receipt-label">ESTIMATED ANNUAL SAVINGS</span>
-            <strong class="receipt-big" id="out-annual-save">$26,280</strong>
+            <strong class="receipt-big" id="out-annual-save">$22,171</strong>
           </div>
 
           <dl class="receipt-rows">
             <div class="receipt-line">
               <dt>Monthly spend (broken ~20% cache)</dt>
-              <dd id="out-raw-mo">$2,851/mo</dd>
+              <dd id="out-raw-mo">$2,338/mo</dd>
             </div>
             <div class="receipt-line">
               <dt>Monthly spend with CacheSurgeon (~92% cache)</dt>
-              <dd id="out-healed-mo">$661/mo</dd>
+              <dd id="out-healed-mo">$490/mo</dd>
             </div>
             <div class="receipt-line">
               <dt>Monthly net savings</dt>
-              <dd class="ink-teal" id="out-save-mo">$2,190/mo</dd>
+              <dd class="ink-teal" id="out-save-mo">$1,848/mo</dd>
             </div>
             <div class="receipt-line">
               <dt>Team On-Prem License ($299/mo)</dt>
-              <dd id="out-roi-mult">7.3× monthly ROI</dd>
+              <dd id="out-roi-mult">6.2× monthly ROI</dd>
             </div>
           </dl>
 
-          <a href="#quickstart" class="btn btn-ink btn-full">Generate Your Own Verified Receipt</a>
+          <div class="receipt-actions">
+            <button type="button" id="download-estimate-btn" class="btn btn-outline btn-full">Download Projected Estimate (HTML)</button>
+            <a href="#quickstart" id="verify-path-btn" class="btn btn-ink btn-full">Verify on Local Gateway → Get Live Receipt</a>
+          </div>
         </aside>
       </div>
     </section>
 
     <!-- Open-Core Licensing Table -->
-    <section class="section-band" id="licensing">
+    <section class="section-band" id="licensing" tabindex="-1">
       <div class="container">
         <div class="pricing-head">
           <div>
@@ -398,28 +428,39 @@
     </section>
 
     <!-- 30-Second Quickstart & Agent Compatibility -->
-    <section class="section-band band-obsidian" id="quickstart">
+    <section class="section-band band-obsidian" id="quickstart" tabindex="-1">
       <div class="container quickstart-grid">
         <div>
           <p class="clinical-kicker kicker-light">DROP-IN COMPATIBILITY • ONE ENV VAR</p>
-          <h2 class="section-heading heading-light">Prove the savings on your own agents in 30 seconds.</h2>
+          <h2 class="section-heading heading-light" id="quickstart-heading" tabindex="-1">Prove the savings on your own agents in 30 seconds.</h2>
           <p class="lead-light">
             Works out-of-the-box with <strong>OpenAI Chat Completions and Responses</strong> (<code>/v1/chat/completions</code>, <code>/v1/responses</code>), <strong>Anthropic Messages</strong> (<code>/v1/messages</code>, <code>/v1/messages/count_tokens</code>), and local <strong>Ollama</strong> via an OpenAI-compatible client with <code>model="ollama:&lt;tag&gt;"</code>. Zero vendor lock-in. Zero telemetry leaves your machine.
           </p>
+          <div class="quickstart-actions">
+            <button type="button" id="probe-local-btn" class="btn btn-teal">Check Local Gateway (:8787)</button>
+            <a href="http://127.0.0.1:8787" target="_blank" rel="noopener noreferrer" class="btn btn-outline-light">Open Local Cockpit</a>
+            <a href="http://127.0.0.1:8787/api/receipt?scope=live" target="_blank" rel="noopener noreferrer" class="btn btn-outline-light">Open Live Receipt</a>
+          </div>
+          <p class="probe-status" id="probe-status" role="status" aria-live="polite"></p>
         </div>
 
         <div class="quickstart-code">
-          <pre class="code-view"><code># 1. Install &amp; launch CacheSurgeon locally (or via docker compose up -d)
+          <div class="quickstart-code-head">
+            <span class="snippet-kicker" id="quickstart-model-label">TAILORED FOR CLAUDE SONNET 4</span>
+            <button type="button" id="copy-quickstart-btn" class="btn btn-outline-light">Copy Commands</button>
+          </div>
+          <pre class="code-view"><code id="quickstart-code-block"># 1. Install &amp; launch CacheSurgeon locally (or via docker compose up -d)
 pip install cachesurgeon
 cachesurgeon start --port 8787
 
-# 2. Point your OpenAI / Anthropic / Ollama (model="ollama:gpt-oss:20b") client at CacheSurgeon
-export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
+# 2. Point your Anthropic / OpenAI / Ollama client at CacheSurgeon
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
+# export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
 
-# 3. Inspect live savings &amp; export an expense-ready CTO receipt
+# 3. Inspect live savings, run a paired benchmark, &amp; export a live-only verified CTO receipt
 open http://127.0.0.1:8787
-cachesurgeon receipt --out monthly-roi.html</code></pre>
+cachesurgeon bench
+cachesurgeon receipt --live-only --out verified-roi.html</code></pre>
         </div>
       </div>
     </section>
