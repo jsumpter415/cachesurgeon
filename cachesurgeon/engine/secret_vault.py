@@ -117,12 +117,76 @@ _PATTERN_PREFILTERS: dict[str, Callable[[str], bool]] = {
     "email": _has_email_candidate,
 }
 
-_SECRET_RULES: tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...] = tuple(
-    (cat, pat, _PATTERN_PREFILTERS.get(cat)) for cat, pat in SECRET_PATTERNS
-)
-_ALL_RULES: tuple[tuple[str, re.Pattern[str], Callable[[str], bool] | None], ...] = tuple(
-    (cat, pat, _PATTERN_PREFILTERS.get(cat)) for cat, pat in (*SECRET_PATTERNS, *PII_PATTERNS)
-)
+_BUILTIN_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(SECRET_PATTERNS)
+_BUILTIN_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(PII_PATTERNS)
+_BUILTIN_PATTERN_MAP: dict[str, re.Pattern[str]] = {
+    cat: pat for cat, pat in (*_BUILTIN_SECRET_PATTERNS, *_BUILTIN_PII_PATTERNS)
+}
+
+_RuleEntry = tuple[str, re.Pattern[str], Callable[[str], bool] | None]
+_RULES_LOCK = threading.Lock()
+_RULES_SNAPSHOT: tuple[
+    tuple[tuple[str, re.Pattern[str]], ...],
+    tuple[tuple[str, re.Pattern[str]], ...],
+    tuple[_RuleEntry, ...],
+    bytes,
+    tuple[_RuleEntry, ...],
+    bytes,
+    bool,
+] | None = None
+
+
+def _compute_rules_digest(rules: tuple[_RuleEntry, ...], redact_pii: bool) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    h.update(b"\x01" if redact_pii else b"\x00")
+    for cat, pat, _ in rules:
+        h.update(cat.encode("utf-8", errors="surrogatepass"))
+        h.update(b"\x00")
+        h.update(pat.pattern.encode("utf-8", errors="surrogatepass"))
+        h.update(b"\x00")
+        h.update(pat.flags.to_bytes(4, "little", signed=False))
+        h.update(b"\x00")
+    return h.digest()
+
+
+def _resolve_rules(redact_pii: bool) -> tuple[tuple[_RuleEntry, ...], bytes, bool]:
+    """Resolves active regex/prefilter tuples and a cryptographic rule-version digest.
+
+    Automatically bypasses stale prefilters and min-length fast-paths if callers
+    customize or extend ``SECRET_PATTERNS`` / ``PII_PATTERNS`` at runtime.
+    """
+    global _RULES_SNAPSHOT
+    sec_now = tuple(SECRET_PATTERNS)
+    pii_now = tuple(PII_PATTERNS)
+    snap = _RULES_SNAPSHOT
+    if snap is None or snap[0] != sec_now or snap[1] != pii_now:
+        with _RULES_LOCK:
+            snap = _RULES_SNAPSHOT
+            if snap is None or snap[0] != sec_now or snap[1] != pii_now:
+                sec_rules = tuple(
+                    (
+                        cat,
+                        pat,
+                        _PATTERN_PREFILTERS.get(cat) if _BUILTIN_PATTERN_MAP.get(cat) == pat else None,
+                    )
+                    for cat, pat in sec_now
+                )
+                all_rules = sec_rules + tuple(
+                    (
+                        cat,
+                        pat,
+                        _PATTERN_PREFILTERS.get(cat) if _BUILTIN_PATTERN_MAP.get(cat) == pat else None,
+                    )
+                    for cat, pat in pii_now
+                )
+                sec_digest = _compute_rules_digest(sec_rules, False)
+                all_digest = _compute_rules_digest(all_rules, True)
+                use_min_len = sec_now == _BUILTIN_SECRET_PATTERNS and pii_now == _BUILTIN_PII_PATTERNS
+                snap = (sec_now, pii_now, sec_rules, sec_digest, all_rules, all_digest, use_min_len)
+                _RULES_SNAPSHOT = snap
+    if redact_pii:
+        return snap[4], snap[5], snap[6]
+    return snap[2], snap[3], snap[6]
 
 
 class SecretVault:
@@ -141,6 +205,8 @@ class SecretVault:
         # Bounded zero-plaintext BLAKE2b-128 caches of verified-clean strings for multi-turn speed.
         self._clean_digests_all: OrderedDict[bytes, None] = OrderedDict()
         self._clean_digests_secrets: OrderedDict[bytes, None] = OrderedDict()
+        self._session_gen: dict[str, int] = {}
+        self._clean_epoch: int = 0
 
     def _evict_expired_and_lru(self, now: float | None = None) -> None:
         ts = time.monotonic() if now is None else now
@@ -163,6 +229,12 @@ class SecretVault:
         self._raw_to_token.pop(session_id, None)
         self._counters.pop(session_id, None)
         self._last_seen.pop(session_id, None)
+        self._session_gen[session_id] = self._session_gen.get(session_id, 0) + 1
+        if len(self._session_gen) > _CLEAN_CACHE_MAX_ENTRIES:
+            self._clean_digests_all.clear()
+            self._clean_digests_secrets.clear()
+            self._session_gen.clear()
+            self._clean_epoch += 1
 
     def _session_salt(self, session_id: str) -> str:
         return hmac.new(self._instance_salt, session_id.encode("utf-8"), hashlib.sha256).hexdigest()[:6].upper()
@@ -188,8 +260,16 @@ class SecretVault:
             self._evict_expired_and_lru(now)
             return token
 
-    def _clean_digest(self, session_id: str, text: str) -> bytes:
+    def _clean_digest(self, session_id: str, text: str, rules_digest: bytes | None = None) -> bytes:
+        if rules_digest is None:
+            _, rules_digest, _ = _resolve_rules(True)
+        with self._lock:
+            epoch = self._clean_epoch
+            gen = self._session_gen.get(session_id, 0)
         h = hashlib.blake2b(key=self._instance_salt, digest_size=16)
+        h.update(epoch.to_bytes(8, "little", signed=False))
+        h.update(gen.to_bytes(8, "little", signed=False))
+        h.update(rules_digest)
         h.update(session_id.encode("utf-8", errors="surrogatepass"))
         h.update(b"\x00")
         h.update(text.encode("utf-8", errors="surrogatepass"))
@@ -224,17 +304,17 @@ class SecretVault:
         _tok_map: dict[str, str] | None = None,
         _counter: list[int] | None = None,
     ) -> str:
-        if len(text) < _MIN_MATCH_LEN:
+        rules, rules_digest, use_min_len = _resolve_rules(redact_pii)
+        if use_min_len and len(text) < _MIN_MATCH_LEN:
             return text
 
         is_dry_run = _raw_map is not None
         digest: bytes | None = None
         if len(text) >= _CLEAN_CACHE_MIN_LEN:
-            digest = self._clean_digest(session_id, text)
+            digest = self._clean_digest(session_id, text, rules_digest)
             if self._is_known_clean(digest, redact_pii):
                 return text
 
-        rules = _ALL_RULES if redact_pii else _SECRET_RULES
         out = text
         found_any = False
         for category, pattern, prefilter in rules:
