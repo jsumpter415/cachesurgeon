@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import hmac
 import json
@@ -11,6 +10,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -61,10 +61,132 @@ PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 _VAULT_TOKEN_RE = re.compile(r"__CS_[A-Z0-9_]+_\d+__")
 
-
 _PRESERVED_KEYS = frozenset(
     ("role", "type", "model", "name", "id", "tool_call_id", "call_id", "status", "encrypted_content", "signature")
 )
+_EMAIL_PRE_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-")
+_MIN_MATCH_LEN = 6  # Shortest possible match across all patterns (e.g. a@b.cd)
+_CLEAN_CACHE_MIN_LEN = 64
+_CLEAN_CACHE_MAX_ENTRIES = 4096
+
+
+def _has_ssn_candidate(text: str) -> bool:
+    """Fast C-level prefilter for \\b\\d{3}-\\d{2}-\\d{4}\\b (zero false negatives)."""
+    n = len(text)
+    idx = text.find("-", 3)
+    while idx != -1 and idx + 7 < n:
+        if text[idx + 3] == "-" and text[idx - 1].isdigit() and text[idx + 1].isdigit():
+            return True
+        idx = text.find("-", idx + 1)
+    return False
+
+
+def _has_email_candidate(text: str) -> bool:
+    """Fast C-level prefilter for email addresses; skips Python/JSDoc @decorators."""
+    idx = text.find("@", 1)
+    while idx != -1:
+        if text[idx - 1] in _EMAIL_PRE_CHARS:
+            return True
+        idx = text.find("@", idx + 1)
+    return False
+
+
+# Sound literal/structural prefilters that bypass Python's \b-anchored regex scans on clean text.
+_PATTERN_PREFILTERS: dict[str, Callable[[str], bool]] = {
+    "pem_private_key": lambda s: "-----BEGIN " in s,
+    "aws_access_key": lambda s: "IA" in s and ("AKIA" in s or "ASIA" in s),
+    "anthropic_key": lambda s: "sk-ant-" in s,
+    "stripe_key": lambda s: "_live_" in s or "_test_" in s or "whsec_" in s,
+    "openai_or_stripe_key": lambda s: "sk-" in s,
+    "google_api_key": lambda s: "AIza" in s,
+    "github_token": lambda s: (
+        "gh" in s and ("ghp_" in s or "gho_" in s or "ghu_" in s or "ghs_" in s or "ghr_" in s)
+    ) or "github_pat_" in s,
+    "gitlab_token": lambda s: "glpat-" in s,
+    "resend_api_key": lambda s: "re_" in s,
+    "pypi_token": lambda s: "pypi-AgEI" in s,
+    "npm_token": lambda s: "npm_" in s,
+    "huggingface_token": lambda s: "hf_" in s,
+    "sendgrid_key": lambda s: "SG." in s,
+    "jwt_token": lambda s: "eyJ" in s,
+    "database_url": lambda s: "://" in s
+    and "@" in s
+    and ("postgres" in s or "mysql" in s or "mongodb" in s or "redis" in s),
+    "slack_token": lambda s: "xox" in s,
+    "ssn": _has_ssn_candidate,
+    "email": _has_email_candidate,
+}
+
+_BUILTIN_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(SECRET_PATTERNS)
+_BUILTIN_PII_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(PII_PATTERNS)
+_BUILTIN_PATTERN_MAP: dict[str, re.Pattern[str]] = {
+    cat: pat for cat, pat in (*_BUILTIN_SECRET_PATTERNS, *_BUILTIN_PII_PATTERNS)
+}
+
+_RuleEntry = tuple[str, re.Pattern[str], Callable[[str], bool] | None]
+_RULES_LOCK = threading.Lock()
+_RULES_SNAPSHOT: tuple[
+    tuple[tuple[str, re.Pattern[str]], ...],
+    tuple[tuple[str, re.Pattern[str]], ...],
+    tuple[_RuleEntry, ...],
+    bytes,
+    tuple[_RuleEntry, ...],
+    bytes,
+    bool,
+] | None = None
+
+
+def _compute_rules_digest(rules: tuple[_RuleEntry, ...], redact_pii: bool) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    h.update(b"\x01" if redact_pii else b"\x00")
+    for cat, pat, _ in rules:
+        h.update(cat.encode("utf-8", errors="surrogatepass"))
+        h.update(b"\x00")
+        h.update(pat.pattern.encode("utf-8", errors="surrogatepass"))
+        h.update(b"\x00")
+        h.update(pat.flags.to_bytes(4, "little", signed=False))
+        h.update(b"\x00")
+    return h.digest()
+
+
+def _resolve_rules(redact_pii: bool) -> tuple[tuple[_RuleEntry, ...], bytes, bool]:
+    """Resolves active regex/prefilter tuples and a cryptographic rule-version digest.
+
+    Automatically bypasses stale prefilters and min-length fast-paths if callers
+    customize or extend ``SECRET_PATTERNS`` / ``PII_PATTERNS`` at runtime.
+    """
+    global _RULES_SNAPSHOT
+    sec_now = tuple(SECRET_PATTERNS)
+    pii_now = tuple(PII_PATTERNS)
+    snap = _RULES_SNAPSHOT
+    if snap is None or snap[0] != sec_now or snap[1] != pii_now:
+        with _RULES_LOCK:
+            snap = _RULES_SNAPSHOT
+            if snap is None or snap[0] != sec_now or snap[1] != pii_now:
+                sec_rules = tuple(
+                    (
+                        cat,
+                        pat,
+                        _PATTERN_PREFILTERS.get(cat) if _BUILTIN_PATTERN_MAP.get(cat) == pat else None,
+                    )
+                    for cat, pat in sec_now
+                )
+                all_rules = sec_rules + tuple(
+                    (
+                        cat,
+                        pat,
+                        _PATTERN_PREFILTERS.get(cat) if _BUILTIN_PATTERN_MAP.get(cat) == pat else None,
+                    )
+                    for cat, pat in pii_now
+                )
+                sec_digest = _compute_rules_digest(sec_rules, False)
+                all_digest = _compute_rules_digest(all_rules, True)
+                use_min_len = sec_now == _BUILTIN_SECRET_PATTERNS and pii_now == _BUILTIN_PII_PATTERNS
+                snap = (sec_now, pii_now, sec_rules, sec_digest, all_rules, all_digest, use_min_len)
+                _RULES_SNAPSHOT = snap
+    if redact_pii:
+        return snap[4], snap[5], snap[6]
+    return snap[2], snap[3], snap[6]
 
 
 class SecretVault:
@@ -80,6 +202,11 @@ class SecretVault:
         self._raw_to_token: OrderedDict[str, dict[str, str]] = OrderedDict()
         self._counters: dict[str, int] = {}
         self._last_seen: dict[str, float] = {}
+        # Bounded zero-plaintext BLAKE2b-128 caches of verified-clean strings for multi-turn speed.
+        self._clean_digests_all: OrderedDict[bytes, None] = OrderedDict()
+        self._clean_digests_secrets: OrderedDict[bytes, None] = OrderedDict()
+        self._session_gen: dict[str, int] = {}
+        self._clean_epoch: int = 0
 
     def _evict_expired_and_lru(self, now: float | None = None) -> None:
         ts = time.monotonic() if now is None else now
@@ -102,6 +229,12 @@ class SecretVault:
         self._raw_to_token.pop(session_id, None)
         self._counters.pop(session_id, None)
         self._last_seen.pop(session_id, None)
+        self._session_gen[session_id] = self._session_gen.get(session_id, 0) + 1
+        if len(self._session_gen) > _CLEAN_CACHE_MAX_ENTRIES:
+            self._clean_digests_all.clear()
+            self._clean_digests_secrets.clear()
+            self._session_gen.clear()
+            self._clean_epoch += 1
 
     def _session_salt(self, session_id: str) -> str:
         return hmac.new(self._instance_salt, session_id.encode("utf-8"), hashlib.sha256).hexdigest()[:6].upper()
@@ -127,6 +260,39 @@ class SecretVault:
             self._evict_expired_and_lru(now)
             return token
 
+    def _clean_digest(self, session_id: str, text: str, rules_digest: bytes | None = None) -> bytes:
+        if rules_digest is None:
+            _, rules_digest, _ = _resolve_rules(True)
+        with self._lock:
+            epoch = self._clean_epoch
+            gen = self._session_gen.get(session_id, 0)
+        h = hashlib.blake2b(key=self._instance_salt, digest_size=16)
+        h.update(epoch.to_bytes(8, "little", signed=False))
+        h.update(gen.to_bytes(8, "little", signed=False))
+        h.update(rules_digest)
+        h.update(session_id.encode("utf-8", errors="surrogatepass"))
+        h.update(b"\x00")
+        h.update(text.encode("utf-8", errors="surrogatepass"))
+        return h.digest()
+
+    def _is_known_clean(self, digest: bytes, redact_pii: bool) -> bool:
+        with self._lock:
+            if digest in self._clean_digests_all:
+                self._clean_digests_all.move_to_end(digest)
+                return True
+            if not redact_pii and digest in self._clean_digests_secrets:
+                self._clean_digests_secrets.move_to_end(digest)
+                return True
+            return False
+
+    def _remember_clean(self, digest: bytes, redact_pii: bool) -> None:
+        cache = self._clean_digests_all if redact_pii else self._clean_digests_secrets
+        with self._lock:
+            cache[digest] = None
+            cache.move_to_end(digest)
+            if len(cache) > _CLEAN_CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
+
     def scrub_text(
         self,
         text: str,
@@ -138,13 +304,29 @@ class SecretVault:
         _tok_map: dict[str, str] | None = None,
         _counter: list[int] | None = None,
     ) -> str:
-        patterns = list(SECRET_PATTERNS) + (list(PII_PATTERNS) if redact_pii else [])
+        rules, rules_digest, use_min_len = _resolve_rules(redact_pii)
+        if use_min_len and len(text) < _MIN_MATCH_LEN:
+            return text
+
+        is_dry_run = _raw_map is not None
+        digest: bytes | None = None
+        if len(text) >= _CLEAN_CACHE_MIN_LEN:
+            digest = self._clean_digest(session_id, text, rules_digest)
+            if self._is_known_clean(digest, redact_pii):
+                return text
+
         out = text
-        for category, pattern in patterns:
+        found_any = False
+        for category, pattern, prefilter in rules:
+            if prefilter is not None and not prefilter(out):
+                continue
+
             def _replace(match: re.Match[str], cat: str = category) -> str:
+                nonlocal found_any
                 raw_val = match.group(0)
                 if _VAULT_TOKEN_RE.fullmatch(raw_val):
                     return raw_val
+                found_any = True
                 if _raw_map is not None and _tok_map is not None and _counter is not None:
                     if raw_val in _raw_map:
                         token = _raw_map[raw_val]
@@ -168,6 +350,9 @@ class SecretVault:
                 return token
 
             out = pattern.sub(_replace, out)
+
+        if digest is not None and not found_any and not is_dry_run:
+            self._remember_clean(digest, redact_pii)
         return out
 
     def scrub_payload(
@@ -181,7 +366,6 @@ class SecretVault:
         if mode == "off":
             return payload, SecretRedactionReport()
 
-        out = copy.deepcopy(payload)
         findings: list[SecretFinding] = []
         raw_map = dict(self._raw_to_token.get(session_id, {})) if dry_run else None
         tok_map = dict(self._token_to_raw.get(session_id, {})) if dry_run else None
@@ -199,23 +383,42 @@ class SecretVault:
                     _counter=counter,
                 )
             if isinstance(node, list):
-                return [_walk(item) for item in node]
+                new_list: list[Any] | None = None
+                for i, item in enumerate(node):
+                    new_item = _walk(item)
+                    if new_item is not item:
+                        if new_list is None:
+                            new_list = list(node)
+                        new_list[i] = new_item
+                return new_list if new_list is not None else node
             if isinstance(node, dict):
-                return {
-                    k: (v if k in _PRESERVED_KEYS else _walk(v))
-                    for k, v in node.items()
-                }
+                new_dict: dict[Any, Any] | None = None
+                for k, v in node.items():
+                    if k in _PRESERVED_KEYS:
+                        continue
+                    new_v = _walk(v)
+                    if new_v is not v:
+                        if new_dict is None:
+                            new_dict = dict(node)
+                        new_dict[k] = new_v
+                return new_dict if new_dict is not None else node
             return node
 
+        out: dict[str, Any] | None = None
         for field_name in ("messages", "system", "input", "instructions"):
-            if field_name in out:
-                out[field_name] = _walk(out[field_name])
+            if field_name in payload:
+                orig_val = payload[field_name]
+                new_val = _walk(orig_val)
+                if new_val is not orig_val:
+                    if out is None:
+                        out = dict(payload)
+                    out[field_name] = new_val
 
         if mode == "redact" and not dry_run:
             # In permanent redaction mode, drop the reverse lookup so tokens cannot be re-hydrated
             self._token_to_raw.pop(session_id, None)
 
-        return out, SecretRedactionReport(findings=findings)
+        return (out if out is not None else dict(payload)), SecretRedactionReport(findings=findings)
 
     def rehydrate_text(self, text: str, session_id: str, *, json_escape: bool = False) -> str:
         """Restores opaque vault tokens back to original values when reversible mode is enabled."""
