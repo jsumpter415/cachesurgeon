@@ -4,7 +4,7 @@
 
 > Stop paying 10× for broken prompt caches, runaway coding-agent loops, and accidental `.env` secret leaks.
 
-![CacheSurgeon Sentinel v0.3.4 Live Demo — Per-Tool MCP Rug-Pull Guard, Encoded Exfil Block & Ed25519 Verifier](https://raw.githubusercontent.com/jsumpter415/cachesurgeon/main/docs/assets/sentinel_demo.gif)
+![CacheSurgeon Sentinel v0.4.0 Live Demo — Per-Tool MCP Rug-Pull Guard, Encoded Exfil Block & Ed25519 Verifier](https://raw.githubusercontent.com/jsumpter415/cachesurgeon/main/docs/assets/sentinel_demo.gif)
 
 ---
 
@@ -21,7 +21,7 @@ CacheSurgeon operates **in flight** in `< 2 ms`:
 | **03. Reversible Secret & PII Vault (`v0.3.4`)** | Scrubs AWS, OpenAI, Stripe, Anthropic, Google, GitHub, Slack, JWT, PEM, DB URLs, and PII into opaque tokens (`__CS_AWS_ACCESS_KEY_01__`) before cloud egress using sound C-speed prefilters, copy-on-write traversal, and bounded zero-plaintext rule-versioned clean-digest caching. | Zero raw credentials leave your VPC or touch SQLite audit logs (**5.9×–7.6×** cold / **45.8×–92.3×** multi-turn speedup). |
 | **04. Streaming Tool-Call / MCP Firewall** | Inspects model-emitted OpenAI `tool_calls` and Anthropic `tool_use` blocks *before* local execution—across both JSON and live **SSE streams** with 0ms added text TTFT—blocking `rm -rf`, `DROP TABLE`, `curl \| bash`, SSH key reads, and force-pushes to `main`. | Pre-execution CISO guardrail with structured compliance logs. |
 | **05. Loop Breaker & Safe Failover** | Fingerprints repeating failing tool loops (`warn` / autonomous `pivot` / HTTP `429` hard `trip`), enforces hard USD session budgets, and defaults to same-family safe downgrade on upstream `429`. | Eliminates OWASP LLM10 Denial-of-Wallet surprises. |
-| **06. Sentinel Shield & Forensics (`v0.3.4`)** | Per-tool SHA-256 MCP rug-pull guard with 100% offline semantic-diff triage (auto-re-pins benign edits, quarantines poisoned tools), multi-turn encoded secret-provenance guard, MCP Schema-Tax + per-seat/repo attribution, and bounded deterministic verifier minting offline Ed25519 receipts. | Stops MCP supply-chain rug pulls & base64 exfiltration with zero alert fatigue. |
+| **06. Sentinel Shield & Forensics (`v0.4.0`)** | Per-tool SHA-256 MCP rug-pull guard with 100% offline semantic-diff triage (auto-re-pins benign edits, quarantines poisoned tools), multi-turn encoded secret-provenance guard, MCP Schema-Tax + per-seat/repo attribution, and bounded deterministic verifier minting offline Ed25519 receipts. | Stops MCP supply-chain rug pulls & base64 exfiltration with zero alert fatigue. |
 
 ---
 
@@ -91,7 +91,7 @@ The JSON export includes the UTC observation time, HTTP status, outcome, recogni
 
 ### Deploy for a 20-Person Team in 5 Minutes
 
-See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.3.4/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
+See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.4.0/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
 
 ### Deploy On-Premise via Docker
 
@@ -120,8 +120,9 @@ cachesurgeon receipt --live-only --out verified-roi.html
 
 ---
 
-## Recent Releases (`v0.3.3` – `v0.3.4`)
+## Recent Releases (`v0.3.3` – `v0.4.0`)
 
+- **`v0.4.0` — Overload Failover, Context Hygiene & Cache-Write Governance:** Adds HTTP `529`/`503` overload and safeguard refusal failover (`failover_on_overload=True`), inbound `ToolResultSurgeon` structure-aware compaction and pre-compaction indirect prompt-injection inspection (default `audit` mode), SQLite-hydrated rolling cache-write velocity budget governance (`warn` mode), opt-in cache-stable MCP schema pruning (`off` by default), and `gpt-6.3-astra` pricing/fallback support across the gateway, CLI, and Cockpit UI.
 - **`v0.3.4` — SecretVault Throughput & Hardening:** Sound C-speed prefilters across all 18 secret/PII detectors, copy-on-write payload traversal, and a bounded zero-plaintext, rule-versioned clean-digest LRU cache deliver **5.9×–7.6×** cold and **45.8×–92.3×** multi-turn throughput gains on realistic coding-agent payloads (`python scripts/bench_secret_vault.py`) with byte-for-byte parity.
 - **`v0.3.3` — Live Browser Scalpel & Receipt Provenance:** Interactive Live Browser Scalpel on [cachesurgeon.com](https://cachesurgeon.com/), `--live-only` receipt export separating simulated vs. live telemetry provenance, stream disconnect durability, and Cockpit keyboard accessibility.
 

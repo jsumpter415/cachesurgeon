@@ -58,8 +58,15 @@ class AnthropicEventObserver:
                 return
             outcome = "refusal"
 
-        wire = json.loads(response.request.content)
-        model = wire.get("model")
+        try:
+            wire = json.loads(response.request.content)
+        except (ValueError, TypeError, AttributeError):
+            wire = None
+        try:
+            original = json.loads(self.original_body)
+        except (ValueError, TypeError, AttributeError):
+            original = None
+        model = wire.get("model") if isinstance(wire, dict) else None
         claims = {
             "target_kind": "anthropic_provider_event",
             "observed_at": datetime.now(timezone.utc).isoformat(),
@@ -72,9 +79,10 @@ class AnthropicEventObserver:
             "provider_message_id": self.message_id or _identifier(data.get("id"), "msg_"),
             "error_type": error_type if isinstance(error_type, str) and error_type in _ERROR_TYPES else None,
             "requested_model": model if isinstance(model, str) and re.fullmatch(
-                r"claude-(?:opus|sonnet|haiku)(?:-\d+){1,4}(?:-latest)?", model
+                r"claude-(?:(?:opus|sonnet|haiku|fable)(?:-\d+){1,4}|(?:\d+-){1,2}(?:opus|sonnet|haiku)(?:-\d+){0,2})(?:-latest)?",
+                model,
             ) else None,
-            "request_json_changed": wire != json.loads(self.original_body),
+            "request_json_changed": (wire != original) if (wire is not None and original is not None) else None,
         }
         self.recorded = True
         try:

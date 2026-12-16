@@ -23,6 +23,7 @@ _ROUTINE_HINTS = (
 # Same-family fallback map prevents silent cross-provider prompt/schema breakage
 SAME_FAMILY_FALLBACKS: dict[str, str] = {
     # OpenAI — active GPT-6 & GPT-5 families
+    "gpt-6.3-astra": "gpt-6.2-sol",
     "gpt-6.2-astra": "gpt-6.2-sol",
     "gpt-6.2-sol": "gpt-6.1-terra",
     "gpt-6-astra": "gpt-6.1-sol",

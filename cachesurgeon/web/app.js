@@ -50,15 +50,26 @@ const els = {
   licenseFeedback: document.getElementById("license-feedback"),
   policyForm: document.getElementById("policy-form"),
   policySavedTag: document.getElementById("policy-saved-tag"),
+  policyFeedback: document.getElementById("policy-feedback"),
   polSurgeon: document.getElementById("pol-surgeon"),
   polAnthropic: document.getElementById("pol-anthropic"),
   polTtl: document.getElementById("pol-ttl"),
+  polOverload: document.getElementById("pol-overload"),
   polVault: document.getElementById("pol-vault"),
   polFirewall: document.getElementById("pol-firewall"),
   polBreaker: document.getElementById("pol-breaker"),
   polRepeats: document.getElementById("pol-repeats"),
   polBudget: document.getElementById("pol-budget"),
   polCascade: document.getElementById("pol-cascade"),
+  polTrCompact: document.getElementById("pol-tr-compact"),
+  polTrMaxchars: document.getElementById("pol-tr-maxchars"),
+  polTrInject: document.getElementById("pol-tr-inject"),
+  polCwMode: document.getElementById("pol-cw-mode"),
+  polCwMax: document.getElementById("pol-cw-max"),
+  polCwWin: document.getElementById("pol-cw-win"),
+  polSchemaPrune: document.getElementById("pol-schema-prune"),
+  polAllowlist: document.getElementById("pol-allowlist"),
+  polDenylist: document.getElementById("pol-denylist"),
   // Sentinel Shield & Forensics
   sentinelReceiptPill: document.getElementById("sentinel-receipt-pill"),
   sentinelSimulateBtn: document.getElementById("sentinel-simulate-btn"),
@@ -212,12 +223,30 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
     els.polSurgeon.checked = Boolean(snap.policy.prefix_surgeon_enabled);
     els.polAnthropic.checked = Boolean(snap.policy.inject_anthropic_cache_control);
     els.polTtl.checked = Boolean(snap.policy.ttl_warmer_enabled);
+    if (els.polOverload) els.polOverload.checked = Boolean(snap.policy.failover_on_overload ?? true);
     els.polVault.value = snap.policy.secret_vault_mode;
     els.polFirewall.value = snap.policy.tool_firewall_mode || "block";
     els.polBreaker.value = snap.policy.breaker_action;
     els.polRepeats.value = String(snap.policy.loop_repeat_threshold);
     els.polBudget.value = String(snap.policy.max_session_usd);
     els.polCascade.value = snap.policy.cascade_mode;
+    if (els.polTrCompact) els.polTrCompact.value = snap.policy.tool_result_compaction_mode || "audit";
+    if (els.polTrMaxchars) els.polTrMaxchars.value = String(snap.policy.tool_result_max_chars ?? 16000);
+    if (els.polTrInject) els.polTrInject.value = snap.policy.tool_result_injection_mode || "audit";
+    if (els.polCwMode) els.polCwMode.value = snap.policy.cache_write_enforcement_mode || "warn";
+    if (els.polCwMax) els.polCwMax.value = String(snap.policy.max_cache_write_tokens_per_window ?? 2000000);
+    if (els.polCwWin) els.polCwWin.value = String(snap.policy.cache_write_window_seconds ?? 300);
+    if (els.polSchemaPrune) els.polSchemaPrune.value = snap.policy.schema_pruning_mode || "off";
+    if (els.polAllowlist) {
+      els.polAllowlist.value = Array.isArray(snap.policy.tool_allowlist)
+        ? snap.policy.tool_allowlist.join(", ")
+        : String(snap.policy.tool_allowlist || "");
+    }
+    if (els.polDenylist) {
+      els.polDenylist.value = Array.isArray(snap.policy.tool_denylist)
+        ? snap.policy.tool_denylist.join(", ")
+        : String(snap.policy.tool_denylist || "");
+    }
   }
 
   // Requests table
@@ -1134,19 +1163,102 @@ function bindEvents() {
 
   els.policyForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    const parseStrictNumber = (el) => {
+      const raw = String(el?.value ?? "").trim();
+      if (raw === "") return NaN;
+      const num = Number(raw);
+      return Number.isFinite(num) ? num : NaN;
+    };
+    const parseToolList = (el) =>
+      String(el?.value ?? "")
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+
+    const loopRepeatThreshold = parseStrictNumber(els.polRepeats);
+    const maxSessionUsd = parseStrictNumber(els.polBudget);
+    const toolResultMaxChars = els.polTrMaxchars
+      ? parseStrictNumber(els.polTrMaxchars)
+      : (state.snapshot?.policy?.tool_result_max_chars ?? 16000);
+    const maxCacheWriteTokens = els.polCwMax
+      ? parseStrictNumber(els.polCwMax)
+      : (state.snapshot?.policy?.max_cache_write_tokens_per_window ?? 2000000);
+    const cacheWriteWindowSeconds = els.polCwWin
+      ? parseStrictNumber(els.polCwWin)
+      : (state.snapshot?.policy?.cache_write_window_seconds ?? 300);
+
+    const validationErrors = [];
+    if (!Number.isInteger(loopRepeatThreshold) || loopRepeatThreshold < 2 || loopRepeatThreshold > 20) {
+      validationErrors.push("Loop Repeat Cap must be an integer between 2 and 20.");
+    }
+    if (!Number.isFinite(maxSessionUsd) || maxSessionUsd < 0.05 || maxSessionUsd > 10000) {
+      validationErrors.push("Session Cap (USD) must be between 0.05 and 10000.");
+    }
+    if (!Number.isInteger(toolResultMaxChars) || toolResultMaxChars < 500 || toolResultMaxChars > 500000) {
+      validationErrors.push("Tool-Result Max Chars must be an integer between 500 and 500000.");
+    }
+    if (!Number.isInteger(maxCacheWriteTokens) || maxCacheWriteTokens < 10000 || maxCacheWriteTokens > 500000000) {
+      validationErrors.push("Cache-Write Token Cap must be an integer >= 10000.");
+    }
+    if (!Number.isInteger(cacheWriteWindowSeconds) || cacheWriteWindowSeconds < 30 || cacheWriteWindowSeconds > 86400) {
+      validationErrors.push("Cache-Write Window (s) must be an integer between 30 and 86400.");
+    }
+    if (validationErrors.length) {
+      els.policySavedTag.textContent = "INVALID";
+      if (els.policyFeedback) {
+        els.policyFeedback.textContent = validationErrors[0];
+      }
+      return;
+    }
+
+    const basePolicy = state.snapshot?.policy || {};
+    const surgeonChanged =
+      state.snapshot?.policy == null ||
+      els.polSurgeon.checked !== Boolean(basePolicy.prefix_surgeon_enabled);
+    const vaultChanged =
+      state.snapshot?.policy == null ||
+      els.polVault.value !== basePolicy.secret_vault_mode;
+
     const policy = {
       ...(state.snapshot?.policy || {}),
       prefix_surgeon_enabled: els.polSurgeon.checked,
-      relocate_timestamps: els.polSurgeon.checked,
+      relocate_timestamps: surgeonChanged
+        ? els.polSurgeon.checked
+        : (basePolicy.relocate_timestamps ?? els.polSurgeon.checked),
       inject_anthropic_cache_control: els.polAnthropic.checked,
       ttl_warmer_enabled: els.polTtl.checked,
+      failover_on_overload: els.polOverload ? els.polOverload.checked : (basePolicy.failover_on_overload ?? true),
       secret_vault_mode: els.polVault.value,
-      redact_pii: els.polVault.value !== "off",
+      redact_pii:
+        vaultChanged || els.polVault.value === "off"
+          ? els.polVault.value !== "off"
+          : (basePolicy.redact_pii ?? els.polVault.value !== "off"),
       tool_firewall_mode: els.polFirewall.value,
       breaker_action: els.polBreaker.value,
-      loop_repeat_threshold: Number(els.polRepeats.value) || 3,
-      max_session_usd: Number(els.polBudget.value) || 5.0,
+      loop_repeat_threshold: loopRepeatThreshold,
+      max_session_usd: maxSessionUsd,
       cascade_mode: els.polCascade.value,
+      tool_result_compaction_mode: els.polTrCompact
+        ? els.polTrCompact.value
+        : (basePolicy.tool_result_compaction_mode ?? "audit"),
+      tool_result_max_chars: toolResultMaxChars,
+      tool_result_injection_mode: els.polTrInject
+        ? els.polTrInject.value
+        : (basePolicy.tool_result_injection_mode ?? "audit"),
+      cache_write_enforcement_mode: els.polCwMode
+        ? els.polCwMode.value
+        : (basePolicy.cache_write_enforcement_mode ?? "warn"),
+      max_cache_write_tokens_per_window: maxCacheWriteTokens,
+      cache_write_window_seconds: cacheWriteWindowSeconds,
+      schema_pruning_mode: els.polSchemaPrune
+        ? els.polSchemaPrune.value
+        : (basePolicy.schema_pruning_mode ?? "off"),
+      tool_allowlist: els.polAllowlist
+        ? parseToolList(els.polAllowlist)
+        : (basePolicy.tool_allowlist ?? []),
+      tool_denylist: els.polDenylist
+        ? parseToolList(els.polDenylist)
+        : (basePolicy.tool_denylist ?? []),
     };
     try {
       const res = await fetch("/api/policies", {
@@ -1156,17 +1268,27 @@ function bindEvents() {
       });
       if (!res.ok) {
         openAuthDialogIfNeeded(res.status);
+        const errPayload = await readErrorPayload(res);
         els.policySavedTag.textContent = `ERR ${res.status}`;
+        if (els.policyFeedback) {
+          els.policyFeedback.textContent = errPayload.detail || `Policy update failed (HTTP ${res.status}).`;
+        }
         return;
       }
       state.policyDirty = false;
       renderSnapshot(await res.json(), { forcePolicySync: true });
+      if (els.policyFeedback) {
+        els.policyFeedback.textContent = "";
+      }
       els.policySavedTag.textContent = "SAVED";
       setTimeout(() => {
         els.policySavedTag.textContent = "LIVE";
       }, 1400);
     } catch {
       els.policySavedTag.textContent = "ERR NET";
+      if (els.policyFeedback) {
+        els.policyFeedback.textContent = "Unable to reach /api/policies. Check proxy connection.";
+      }
     }
   });
 

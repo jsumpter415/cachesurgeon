@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import threading
+import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Any
@@ -19,6 +20,25 @@ class BreakerVerdict:
     repeat_count: int = 0
     session_spend_usd: float = 0.0
     fingerprint: str = ""
+    cache_write_tokens_window: int = 0
+    cache_write_inflight_estimate: int = 0
+    cache_write_tier: str = "normal"  # normal | elevated | warning | exceeded
+    cache_write_pct: float = 0.0
+
+
+def _classify_cache_write(effective: int, max_tokens: int) -> tuple[str, float]:
+    """Classifies rolling cache-write utilization into normal/elevated/warning/exceeded."""
+    if max_tokens <= 0:
+        return "normal", 0.0
+    eff = max(0, int(effective))
+    pct = round((eff / max_tokens) * 100.0, 2)
+    if eff >= max_tokens:
+        return "exceeded", pct
+    if eff * 100 >= max_tokens * 90:
+        return "warning", pct
+    if eff * 100 >= max_tokens * 75:
+        return "elevated", pct
+    return "normal", pct
 
 
 def _extract_latest_signature(payload: dict[str, Any]) -> tuple[str, str]:
@@ -99,10 +119,49 @@ class CircuitBreaker:
         self._lock = threading.Lock()
         self._fingerprints: OrderedDict[str, deque[str]] = OrderedDict()
         self._session_spend: OrderedDict[str, float] = OrderedDict()
+        self._cache_write_events: OrderedDict[str, deque[tuple[float, int]]] = OrderedDict()
+        self._inflight_cache_writes: dict[str, dict[str, int]] = {}
 
     def _evict_lru(self, store: OrderedDict[str, Any]) -> None:
         while len(store) > self._max_sessions:
             store.popitem(last=False)
+
+    def _prune_cache_writes_unlocked(self, session_id: str, cutoff: float) -> int:
+        dq = self._cache_write_events.get(session_id)
+        if not dq:
+            return 0
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+        if not dq:
+            self._cache_write_events.pop(session_id, None)
+            return 0
+        return sum(tokens for _, tokens in dq)
+
+    def _insert_cache_write_unlocked(self, session_id: str, ts: float, tokens: int) -> int:
+        dq = self._cache_write_events.get(session_id)
+        if dq is None:
+            dq = deque()
+            self._cache_write_events[session_id] = dq
+        if not dq or ts >= dq[-1][0]:
+            dq.append((ts, tokens))
+        else:
+            # Keep ascending timestamp order so left-pop pruning remains exact.
+            items = list(dq)
+            items.append((ts, tokens))
+            items.sort(key=lambda item: item[0])
+            dq.clear()
+            dq.extend(items)
+        self._cache_write_events.move_to_end(session_id)
+        self._evict_lru(self._cache_write_events)
+        return sum(val for _, val in dq)
+
+    def _inflight_sum_unlocked(self, session_id: str, exclude_reservation_id: str = "") -> int:
+        bucket = self._inflight_cache_writes.get(session_id)
+        if not bucket:
+            return 0
+        if exclude_reservation_id:
+            return sum(v for rid, v in bucket.items() if rid != exclude_reservation_id)
+        return sum(bucket.values())
 
     def hydrate_spend(self, totals: dict[str, float]) -> None:
         """Restores persisted session spend totals from SQLite on startup."""
@@ -113,6 +172,86 @@ class CircuitBreaker:
                     self._session_spend[session_id] = val
                     self._session_spend.move_to_end(session_id)
             self._evict_lru(self._session_spend)
+
+    def hydrate_cache_writes(
+        self,
+        events: dict[str, list[tuple[float, int]]],
+        window_seconds: int = 300,
+        now_ts: float | None = None,
+    ) -> None:
+        """Restores rolling cache-write events from SQLite on startup."""
+        now = time.time() if now_ts is None else float(now_ts)
+        cutoff = now - max(1, int(window_seconds))
+        with self._lock:
+            for session_id, entries in events.items():
+                valid = [
+                    (float(ts), int(tokens))
+                    for ts, tokens in entries
+                    if int(tokens) > 0 and float(ts) >= cutoff
+                ]
+                if not valid:
+                    continue
+                valid.sort(key=lambda item: item[0])
+                self._cache_write_events[session_id] = deque(valid)
+                self._cache_write_events.move_to_end(session_id)
+            self._evict_lru(self._cache_write_events)
+
+    def record_cache_write(
+        self,
+        session_id: str,
+        cache_write_tokens: int,
+        window_seconds: int = 300,
+        now_ts: float | None = None,
+    ) -> int:
+        """Records observed cache_creation_tokens and returns the updated rolling window total."""
+        now = time.time() if now_ts is None else float(now_ts)
+        cutoff = now - max(1, int(window_seconds))
+        tokens = int(cache_write_tokens)
+        with self._lock:
+            measured = self._prune_cache_writes_unlocked(session_id, cutoff)
+            if tokens <= 0:
+                return measured
+            return self._insert_cache_write_unlocked(session_id, now, tokens)
+
+    def reserve_inflight_cache_write(
+        self,
+        session_id: str,
+        reservation_id: str,
+        estimated_tokens: int,
+    ) -> int:
+        """Reserves estimated in-flight cache-write tokens for an active request."""
+        est = max(0, int(estimated_tokens))
+        with self._lock:
+            if reservation_id and est > 0:
+                bucket = self._inflight_cache_writes.setdefault(session_id, {})
+                bucket[reservation_id] = est
+            return self._inflight_sum_unlocked(session_id)
+
+    def release_inflight_cache_write(self, session_id: str, reservation_id: str) -> None:
+        """Releases a previously reserved in-flight cache-write estimate."""
+        with self._lock:
+            bucket = self._inflight_cache_writes.get(session_id)
+            if bucket is None:
+                return
+            bucket.pop(reservation_id, None)
+            if not bucket:
+                self._inflight_cache_writes.pop(session_id, None)
+
+    def get_cache_write_status(
+        self,
+        session_id: str,
+        max_tokens: int,
+        window_seconds: int = 300,
+        now_ts: float | None = None,
+    ) -> tuple[int, int, str, float]:
+        """Returns (measured_window_tokens, inflight_estimate, tier, pct_of_max)."""
+        now = time.time() if now_ts is None else float(now_ts)
+        cutoff = now - max(1, int(window_seconds))
+        with self._lock:
+            measured = self._prune_cache_writes_unlocked(session_id, cutoff)
+            inflight_est = self._inflight_sum_unlocked(session_id)
+        tier, pct = _classify_cache_write(measured + inflight_est, max_tokens)
+        return measured, inflight_est, tier, pct
 
     def record_spend(self, session_id: str, usd: float) -> float:
         with self._lock:
@@ -133,6 +272,8 @@ class CircuitBreaker:
         with self._lock:
             self._fingerprints.pop(session_id, None)
             self._session_spend.pop(session_id, None)
+            self._cache_write_events.pop(session_id, None)
+            self._inflight_cache_writes.pop(session_id, None)
 
     def evaluate(
         self,
@@ -144,8 +285,18 @@ class CircuitBreaker:
         max_session_usd: float = 5.0,
         persisted_spend: float = 0.0,
         loop_session_id: str | None = None,
+        max_cache_write_tokens_per_window: int = 0,
+        cache_write_window_seconds: int = 300,
+        cache_write_enforcement_mode: str = "warn",
+        estimated_request_cache_write_tokens: int = 0,
+        reservation_id: str = "",
+        now_ts: float | None = None,
     ) -> tuple[dict[str, Any], BreakerVerdict]:
         loop_key = loop_session_id or session_id
+        cw_measured = 0
+        cw_inflight = 0
+        cw_tier = "normal"
+        cw_pct = 0.0
         with self._lock:
             spend = self._session_spend.get(session_id, 0.0)
             if persisted_spend > spend:
@@ -166,29 +317,80 @@ class CircuitBreaker:
                     session_spend_usd=spend,
                 )
 
+            # 1.5 Cache-Write Velocity Breaker (rolling window + atomic in-flight reservation)
+            mode = (cache_write_enforcement_mode or "warn").strip().lower()
+            cw_active = mode != "off" and max_cache_write_tokens_per_window > 0
+            cw_est = max(0, int(estimated_request_cache_write_tokens))
+            inflight_existing = 0
+            if cw_active:
+                now = time.time() if now_ts is None else float(now_ts)
+                window_secs = max(1, int(cache_write_window_seconds))
+                cutoff = now - window_secs
+                cw_measured = self._prune_cache_writes_unlocked(session_id, cutoff)
+                inflight_existing = self._inflight_sum_unlocked(
+                    session_id, exclude_reservation_id=reservation_id
+                )
+                projected = cw_measured + inflight_existing + cw_est
+                cw_tier, cw_pct = _classify_cache_write(
+                    projected, max_cache_write_tokens_per_window
+                )
+                if projected >= max_cache_write_tokens_per_window and mode == "trip":
+                    return payload, BreakerVerdict(
+                        triggered=True,
+                        action="trip",
+                        reason=(
+                            f"Session cache-write velocity ({projected:,} tokens / {window_secs}s) "
+                            f"exceeded cap ({max_cache_write_tokens_per_window:,})."
+                        ),
+                        session_spend_usd=spend,
+                        cache_write_tokens_window=cw_measured,
+                        cache_write_inflight_estimate=inflight_existing,
+                        cache_write_tier="exceeded",
+                        cache_write_pct=cw_pct,
+                    )
+                cw_inflight = inflight_existing
+
             # 2. Sliding-window semantic loop detection (scoped by loop_key, independent of spend owner)
             sig, label = _extract_latest_signature(payload)
-            if not sig:
-                return payload, BreakerVerdict(session_spend_usd=spend)
+            repeats = 0
+            if sig:
+                if loop_key.startswith("anonymous-"):
+                    # Single-use anonymous request IDs cannot match a later turn; avoid LRU churn.
+                    repeats = 1
+                else:
+                    window = self._fingerprints.get(loop_key)
+                    if window is None:
+                        window = deque(maxlen=self._window_size)
+                        self._fingerprints[loop_key] = window
+                    self._fingerprints.move_to_end(loop_key)
+                    self._evict_lru(self._fingerprints)
+                    window.append(sig)
+                    repeats = sum(1 for item in window if item == sig)
 
-            if loop_key.startswith("anonymous-"):
-                # Single-use anonymous request IDs cannot match a later turn; avoid LRU churn.
-                repeats = 1
-            else:
-                window = self._fingerprints.get(loop_key)
-                if window is None:
-                    window = deque(maxlen=self._window_size)
-                    self._fingerprints[loop_key] = window
-                self._fingerprints.move_to_end(loop_key)
-                self._evict_lru(self._fingerprints)
-                window.append(sig)
-                repeats = sum(1 for item in window if item == sig)
+            loop_triggered = bool(sig and repeats >= repeat_threshold)
+            loop_will_trip = bool(loop_triggered and action not in ("pivot", "warn"))
+            if cw_active and not loop_will_trip and reservation_id and cw_est > 0:
+                self._inflight_cache_writes.setdefault(session_id, {})[reservation_id] = cw_est
+                cw_inflight = inflight_existing + cw_est
+
+        if not sig:
+            return payload, BreakerVerdict(
+                session_spend_usd=spend,
+                cache_write_tokens_window=cw_measured,
+                cache_write_inflight_estimate=cw_inflight,
+                cache_write_tier=cw_tier,
+                cache_write_pct=cw_pct,
+            )
 
         if repeats < repeat_threshold:
             return payload, BreakerVerdict(
                 repeat_count=repeats,
                 session_spend_usd=spend,
                 fingerprint=sig,
+                cache_write_tokens_window=cw_measured,
+                cache_write_inflight_estimate=cw_inflight,
+                cache_write_tier=cw_tier,
+                cache_write_pct=cw_pct,
             )
 
         reason = (
@@ -218,6 +420,10 @@ class CircuitBreaker:
                 repeat_count=repeats,
                 session_spend_usd=spend,
                 fingerprint=sig,
+                cache_write_tokens_window=cw_measured,
+                cache_write_inflight_estimate=cw_inflight,
+                cache_write_tier=cw_tier,
+                cache_write_pct=cw_pct,
             )
 
         return payload, BreakerVerdict(
@@ -227,4 +433,8 @@ class CircuitBreaker:
             repeat_count=repeats,
             session_spend_usd=spend,
             fingerprint=sig,
+            cache_write_tokens_window=cw_measured,
+            cache_write_inflight_estimate=cw_inflight,
+            cache_write_tier=cw_tier,
+            cache_write_pct=cw_pct,
         )

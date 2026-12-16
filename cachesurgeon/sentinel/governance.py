@@ -31,7 +31,9 @@ from cachesurgeon.config import GuardrailPolicy
 _SAFEGUARD_MARKERS_RE = re.compile(
     r"(?:safeguards?\s+flagged|flagged\s+this\s+session|\[cyber\]|content[_\s-]?filter|"
     r"usage\s+policy|acceptable\s+use\s+policy|anthropic\.com/legal/aup|"
-    r"try\s+a\s+different\s+model|policy[_\s-]?violation|safety[_\s-]?system)",
+    r"try\s+a\s+different\s+model|policy[_\s-]?violation|safety[_\s-]?system|"
+    r"general[_\s-]?harms|request\s+blocked|"
+    r"cybersecurity\s+(?:risk|request|safety|safeguard|warning|block))",
     re.IGNORECASE,
 )
 
@@ -39,6 +41,18 @@ _SCHEMA_ERROR_EXCLUSION_RE = re.compile(
     r"(?:json\s+decode|unexpected\s+token|missing\s+required\s+(?:field|parameter)|"
     r"invalid\s+api\s+key|authentication_error|credit\s+balance|context_length_exceeded|"
     r"maximum\s+context\s+length)",
+    re.IGNORECASE,
+)
+
+_AUTH_ERROR_EXCLUSION_RE = re.compile(
+    r"(?:invalid[_\s]+api[_\s]+key|authentication[_\s-]+(?:error|failed)|"
+    r"unauthorized|permission[_\s-]+error|invalid[_\s]+auth(?:entication|orization)?)",
+    re.IGNORECASE,
+)
+
+_OVERLOAD_MARKERS_RE = re.compile(
+    r"(?:overloaded_error|server_overloaded|model\s+is\s+at\s+capacity|"
+    r"capacity\s+is\s+full|temporarily\s+overloaded)",
     re.IGNORECASE,
 )
 
@@ -64,6 +78,28 @@ def is_upstream_safeguard_refusal(status_code: int, body_bytes: bytes) -> tuple[
         return False, ""
     reason = match.group(0).strip().lower().replace(" ", "_")[:48]
     return True, f"upstream_safeguard:{reason}"
+
+
+def is_upstream_overload(status_code: int, body_bytes: bytes, provider: str = "") -> tuple[bool, str]:
+    """Detects upstream HTTP 529/503 or explicit 500/502 capacity overload responses."""
+    if status_code == 529:
+        return True, "anthropic_529_overloaded"
+
+    text = (body_bytes or b"").decode("utf-8", errors="ignore")
+    if _SCHEMA_ERROR_EXCLUSION_RE.search(text) or _AUTH_ERROR_EXCLUSION_RE.search(text):
+        return False, ""
+
+    if status_code == 503:
+        return True, "upstream_503_overloaded"
+
+    if status_code in (500, 502):
+        match = _OVERLOAD_MARKERS_RE.search(text)
+        if not match:
+            return False, ""
+        reason = match.group(0).strip().lower().replace(" ", "_")[:48]
+        return True, f"upstream_{status_code}_{reason}"
+
+    return False, ""
 
 
 def compute_policy_hash(policy: GuardrailPolicy) -> str:

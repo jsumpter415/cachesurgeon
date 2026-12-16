@@ -38,6 +38,7 @@ from cachesurgeon.engine import (
     same_family_fallback,
 )
 from cachesurgeon.engine.tool_firewall import StreamToolCallGuard
+from cachesurgeon.engine.tool_result_surgeon import ToolResultSurgeon
 from cachesurgeon.licensing import DEFAULT_PUBLIC_KEY_B64, LicenseStatus, verify_license_key
 from cachesurgeon.licensing.billing import (
     fulfillment_cipher,
@@ -58,6 +59,7 @@ from cachesurgeon.sentinel import (
     export_autopsy_capsule,
     is_upstream_safeguard_refusal,
 )
+from cachesurgeon.sentinel.governance import is_upstream_overload
 from cachesurgeon.sentinel.provider_event import AnthropicEventObserver
 from cachesurgeon.sentinel.simulator import run_sentinel_simulation
 from cachesurgeon.storage import TelemetryLedger
@@ -293,6 +295,43 @@ def _passthrough_response_headers(upstream_headers: httpx.Headers) -> dict[str, 
     return out
 
 
+def _estimate_request_cache_write_tokens(
+    payload: dict[str, Any], provider: str, api_style: str
+) -> int:
+    """Estimates static cacheable prefix tokens (tools + system/instructions) for velocity gating."""
+    prefix_parts: dict[str, Any] = {}
+    tools = payload.get("tools")
+    if isinstance(tools, list) and tools:
+        prefix_parts["tools"] = tools
+    if provider == "anthropic":
+        sys_val = payload.get("system")
+        if sys_val:
+            prefix_parts["system"] = sys_val
+    elif api_style == "responses":
+        if payload.get("instructions"):
+            prefix_parts["instructions"] = payload["instructions"]
+        inp = payload.get("input")
+        if isinstance(inp, list):
+            sys_msgs = [
+                m for m in inp if isinstance(m, dict) and m.get("role") in ("system", "developer")
+            ]
+            if sys_msgs:
+                prefix_parts["system_messages"] = sys_msgs
+    else:
+        msgs = payload.get("messages")
+        if isinstance(msgs, list):
+            sys_msgs = [
+                m for m in msgs if isinstance(m, dict) and m.get("role") in ("system", "developer")
+            ]
+            if sys_msgs:
+                prefix_parts["system_messages"] = sys_msgs
+
+    if not prefix_parts:
+        return 0
+    raw_len = len(json.dumps(prefix_parts, ensure_ascii=False))
+    return raw_len // 4 if raw_len >= 64 else 0
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -303,8 +342,10 @@ class CacheSurgeonRuntime:
         self.settings = settings
         self.policy = settings.policy.model_copy(deep=True)
         self.surgeon = PrefixSurgeon()
+        self.tool_result_surgeon = ToolResultSurgeon()
         self.vault = SecretVault()
         self.breaker = CircuitBreaker()
+        self._cw_elevated_sessions: set[str] = set()
         self.router = CascadeRouter()
         self.firewall = ToolCallFirewall()
         self.ttl_warmer = TTLCacheWarmer()
@@ -321,8 +362,11 @@ class CacheSurgeonRuntime:
                         merged[k] = v
                 try:
                     self.policy = GuardrailPolicy(**merged)
-                except (ValidationError, ValueError):
-                    pass
+                except (ValidationError, ValueError) as exc:
+                    logger.warning(
+                        "Ignoring invalid persisted runtime_policy in SQLite; using defaults: %s",
+                        exc,
+                    )
         self.rug_pull_guard = ToolRugPullGuard(ledger=self.ledger)
         self.provenance_guard = SecretProvenanceGuard(self.vault)
         self.schema_tax = SchemaTaxAdvisor(ledger=self.ledger)
@@ -330,6 +374,7 @@ class CacheSurgeonRuntime:
         # Authenticated budgets read their own ledger balance at admission, including live assignments.
         if not settings.proxy_api_keys:
             self.breaker.hydrate_spend(self.ledger.session_spend_totals())
+        self._hydrate_cache_writes()
         self.public_key_b64 = (
             os.environ.get("CACHESURGEON_PUBLIC_KEY_B64", "").strip() or DEFAULT_PUBLIC_KEY_B64
         )
@@ -338,7 +383,14 @@ class CacheSurgeonRuntime:
         self._stream_telemetry_tasks: set[asyncio.Task[None]] = set()
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
+    def _hydrate_cache_writes(self) -> None:
+        self.breaker.hydrate_cache_writes(
+            self.ledger.recent_cache_write_events(self.policy.cache_write_window_seconds),
+            window_seconds=self.policy.cache_write_window_seconds,
+        )
+
     async def startup(self) -> None:
+        self._hydrate_cache_writes()
         self._client = httpx.AsyncClient(
             limits=httpx.Limits(max_keepalive_connections=20, max_connections=60),
             timeout=httpx.Timeout(connect=10.0, read=None, write=60.0, pool=10.0),
@@ -493,6 +545,404 @@ class CacheSurgeonRuntime:
         ).encode("utf-8")
         return hmac.new(self._scope_hmac_key, material, hashlib.sha256).hexdigest()[:16]
 
+    def _record_cache_write_velocity_incident(
+        self,
+        *,
+        budget_session: str,
+        session_id: str,
+        verdict: Any,
+        seat_id: str,
+        repo: str,
+    ) -> None:
+        tier = verdict.cache_write_tier
+        if tier == "normal":
+            self._cw_elevated_sessions.discard(budget_session)
+            return
+        meta = {
+            "tier": tier,
+            "pct": verdict.cache_write_pct,
+            "window_tokens": verdict.cache_write_tokens_window,
+            "inflight_estimate": verdict.cache_write_inflight_estimate,
+        }
+        if tier == "elevated":
+            if budget_session in self._cw_elevated_sessions:
+                return
+            self._cw_elevated_sessions.add(budget_session)
+            severity = "info"
+            desc = "Elevated cache-write velocity"
+        elif tier == "warning":
+            severity = "medium"
+            desc = "Cache-write velocity warning"
+        else:
+            severity = "high"
+            desc = "Cache-write velocity exceeded in warn mode"
+        self.ledger.record_incident(
+            session_id=session_id,
+            kind="cache_write_velocity",
+            severity=severity,
+            summary=(
+                f"{desc} ({verdict.cache_write_pct:.1f}% of "
+                f"{self.policy.max_cache_write_tokens_per_window:,} token / "
+                f"{self.policy.cache_write_window_seconds}s window)."
+            ),
+            meta=meta,
+            seat_id=seat_id,
+            repo=repo,
+        )
+
+    def _record_tool_result_findings(
+        self,
+        *,
+        tr_report: Any,
+        session_id: str,
+        seat_id: str,
+        repo: str,
+    ) -> None:
+        if tr_report.injections_detected <= 0:
+            return
+        action_taken = (
+            "sanitized"
+            if self.policy.tool_result_injection_mode == "sanitize"
+            else "audited"
+        )
+        for finding in tr_report.findings:
+            self.ledger.record_sentinel_finding(
+                {
+                    "session_id": session_id,
+                    "seat_id": seat_id,
+                    "repo": repo,
+                    "kind": "tool_result_injection",
+                    "severity": finding.severity,
+                    "tool_name": finding.tool_call_id,
+                    "summary": (
+                        f"{'Sanitized' if action_taken == 'sanitized' else 'Detected'} "
+                        f"indirect prompt injection in tool result '{finding.tool_call_id}' "
+                        f"(rule={finding.rule}, protocol={finding.protocol}, "
+                        f"sha256={finding.content_sha256[:12]})."
+                    ),
+                    "evidence": {
+                        "tool_call_id": finding.tool_call_id,
+                        "protocol": finding.protocol,
+                        "rule": finding.rule,
+                        "severity": finding.severity,
+                        "char_len": finding.char_len,
+                        "content_sha256": finding.content_sha256,
+                        "action_taken": action_taken,
+                    },
+                }
+            )
+
+    def _record_tool_firewall_incidents(
+        self,
+        fw_report: Any,
+        *,
+        session_id: str,
+        seat_id: str,
+        repo: str,
+        is_stream: bool = False,
+    ) -> None:
+        """Records blocked and audited ToolCallFirewall hits without conflating audit with block."""
+        stream_tag = "streaming " if is_stream else ""
+        for item in fw_report.blocked:
+            meta: dict[str, Any] = {"tool_name": item.tool_name, "rule": item.rule}
+            if is_stream:
+                meta["stream"] = True
+            self.ledger.record_incident(
+                session_id=session_id,
+                kind="tool_call_blocked",
+                severity=item.severity,
+                summary=(
+                    f"Blocked dangerous {stream_tag}tool call '{item.tool_name}' "
+                    f"(rule={item.rule}): {item.preview}"
+                ),
+                meta=meta,
+                seat_id=seat_id,
+                repo=repo,
+            )
+        for item in fw_report.audited:
+            meta = {"tool_name": item.tool_name, "rule": item.rule}
+            if is_stream:
+                meta["stream"] = True
+            self.ledger.record_incident(
+                session_id=session_id,
+                kind="tool_call_audited",
+                severity=item.severity,
+                summary=(
+                    f"Audited dangerous {stream_tag}tool call '{item.tool_name}' "
+                    f"(rule={item.rule}) without blocking."
+                ),
+                meta=meta,
+                seat_id=seat_id,
+                repo=repo,
+            )
+
+    async def _attempt_refusal_failover(
+        self,
+        *,
+        request: Request,
+        route: Any,
+        outbound: dict[str, Any],
+        upstream_url: str,
+        incoming_provider: str,
+        api_style: str,
+        session_id: str,
+        seat_id: str,
+        repo: str,
+        refusal_reason: str,
+        streaming: bool = False,
+    ) -> tuple[httpx.Response | None, Any, dict[str, str]]:
+        """Attempts safeguard-refusal failover while guarding Ollama against untranslated non-OpenAI payloads."""
+        assert self._client is not None
+        explicit_fb = (self.policy.refusal_fallback_model or "").strip()
+        fb_provider = route.target_provider
+        fb_model = explicit_fb or (same_family_fallback(route.target_model) or "")
+        if fb_model.startswith("ollama:"):
+            stateful_responses = (
+                api_style == "responses" and self._is_stateful_responses_payload(outbound)
+            )
+            if incoming_provider != "openai" or stateful_responses:
+                logger.warning(
+                    "Skipping local Ollama refusal fallback '%s' for incompatible protocol=%s api_style=%s.",
+                    fb_model,
+                    incoming_provider,
+                    api_style,
+                )
+                return None, route, {}
+            fb_provider = "ollama"
+            fb_model = fb_model.removeprefix("ollama:")
+        if not fb_model or fb_model == route.target_model:
+            return None, route, {}
+
+        fb_payload = dict(outbound, model=fb_model)
+        if fb_provider == "ollama":
+            self._apply_local_speed_mode(fb_payload, api_style)
+            fb_url = self._resolve_upstream(
+                "ollama", incoming_provider, query="", api_style=api_style
+            )
+        else:
+            fb_url = upstream_url
+        fb_headers = self._forward_headers(request, fb_provider)
+        encoded = json.dumps(fb_payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        try:
+            if streaming:
+                fb_req = self._client.build_request("POST", fb_url, content=encoded, headers=fb_headers)
+                fb_resp = await self._client.send(fb_req, stream=True)
+                if fb_resp.status_code >= 400:
+                    await fb_resp.aclose()
+                    return None, route, {}
+            else:
+                fb_resp = await self._client.post(fb_url, content=encoded, headers=fb_headers)
+                if fb_resp.status_code != 200:
+                    return None, route, {}
+        except Exception:
+            return None, route, {}
+
+        new_route = type(route)(
+            original_model=route.original_model,
+            target_model=fb_model,
+            target_provider=fb_provider,
+            reason="refusal_resilient_failover",
+            cascaded=True,
+        )
+        mode_label = "streamed " if streaming else ""
+        self.ledger.record_incident(
+            session_id=session_id,
+            kind="refusal_failover",
+            severity="medium",
+            summary=(
+                f"Upstream safeguard halt ({refusal_reason}) on {mode_label}{route.original_model}; "
+                f"gracefully failed over to {fb_provider}:{fb_model}"
+                + ("." if streaming else " without crashing session.")
+            ),
+            seat_id=seat_id,
+            repo=repo,
+        )
+        self.ledger.record_sentinel_finding(
+            {
+                "session_id": session_id,
+                "seat_id": seat_id,
+                "repo": repo,
+                "kind": "refusal_failover",
+                "severity": "medium",
+                "tool_name": "",
+                "summary": (
+                    f"Rescued {'SSE stream' if streaming else 'session'} from upstream safeguard halt "
+                    f"({refusal_reason}) on {route.original_model} -> {fb_provider}:{fb_model}."
+                ),
+                "evidence": {
+                    "original_model": route.original_model,
+                    "fallback_model": f"{fb_provider}:{fb_model}",
+                    "reason": refusal_reason,
+                    "governance_profile": self.policy.governance_profile,
+                },
+                "is_demo": False,
+            }
+        )
+        return (
+            fb_resp,
+            new_route,
+            {
+                "X-CacheSurgeon-Route": f"{fb_provider}:{fb_model}",
+                "X-CacheSurgeon-Failover": "refusal_to_fallback",
+            },
+        )
+
+    async def _attempt_cascade_failover(
+        self,
+        *,
+        request: Request,
+        route: Any,
+        outbound: dict[str, Any],
+        upstream_url: str,
+        incoming_provider: str,
+        api_style: str,
+        session_id: str,
+        seat_id: str,
+        repo: str,
+        reason_kind: str,
+        trigger_detail: str = "",
+        streaming: bool = False,
+    ) -> tuple[httpx.Response | None, Any, dict[str, str]]:
+        """Attempts at most 1 same-family fallback and at most 1 local Ollama fallback."""
+        assert self._client is not None
+
+        async def _send_candidate(
+            url: str, payload: dict[str, Any], hdrs: dict[str, str]
+        ) -> httpx.Response | None:
+            encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            try:
+                if streaming:
+                    req = self._client.build_request("POST", url, content=encoded, headers=hdrs)
+                    resp = await self._client.send(req, stream=True)
+                    if resp.status_code < 400:
+                        return resp
+                    await resp.aclose()
+                    return None
+                resp = await self._client.post(url, content=encoded, headers=hdrs)
+                return resp if resp.status_code == 200 else None
+            except Exception:
+                return None
+
+        # 1. Safe same-family downgrade (preserves prompt & tool schema semantics)
+        if self.policy.cascade_mode in ("same_family", "auto"):
+            sf_model = same_family_fallback(route.target_model)
+            if sf_model and sf_model != route.target_model:
+                sf_payload = dict(outbound, model=sf_model)
+                sf_headers = self._forward_headers(request, route.target_provider)
+                sf_resp = await _send_candidate(upstream_url, sf_payload, sf_headers)
+                if sf_resp is not None:
+                    if reason_kind == "overload":
+                        route_reason = "overload_same_family_failover"
+                        failover_hdr = "overload_same_family"
+                        summary = (
+                            f"Upstream overload ({trigger_detail}) on {route.original_model}; "
+                            f"safely downgraded within same model family to {sf_model}."
+                        )
+                        meta = {
+                            "original_model": route.original_model,
+                            "target_model": sf_model,
+                            "route_reason": route_reason,
+                            "overload_reason": trigger_detail,
+                        }
+                    else:
+                        route_reason = "429_same_family_failover"
+                        failover_hdr = "429_same_family"
+                        summary = (
+                            f"Upstream 429 on {route.original_model}; safely downgraded "
+                            f"within same model family to {sf_model}."
+                        )
+                        meta = None
+                    new_route = type(route)(
+                        original_model=route.original_model,
+                        target_model=sf_model,
+                        target_provider=route.target_provider,
+                        reason=route_reason,
+                        cascaded=True,
+                    )
+                    self.ledger.record_incident(
+                        session_id=session_id,
+                        kind="same_family_failover",
+                        severity="medium",
+                        summary=summary,
+                        meta=meta,
+                        seat_id=seat_id,
+                        repo=repo,
+                    )
+                    return (
+                        sf_resp,
+                        new_route,
+                        {
+                            "X-CacheSurgeon-Route": f"{route.target_provider}:{sf_model}",
+                            "X-CacheSurgeon-Failover": failover_hdr,
+                        },
+                    )
+
+        # 2. Explicit opt-in local Ollama failover (only for stateless OpenAI requests)
+        stateful_responses = (
+            api_style == "responses" and self._is_stateful_responses_payload(outbound)
+        )
+        if (
+            self.policy.cascade_mode in ("local_fallback", "auto")
+            and incoming_provider == "openai"
+            and not stateful_responses
+        ):
+            fallback_model = self.policy.local_fallback_model.removeprefix("ollama:")
+            fallback_payload = dict(outbound, model=fallback_model)
+            self._apply_local_speed_mode(fallback_payload, api_style)
+            fb_url = self._resolve_upstream(
+                "ollama", incoming_provider, query="", api_style=api_style
+            )
+            fb_headers = self._forward_headers(request, "ollama")
+            fb_resp = await _send_candidate(fb_url, fallback_payload, fb_headers)
+            if fb_resp is not None:
+                if reason_kind == "overload":
+                    route_reason = "overload_cloud_failover_to_local"
+                    failover_hdr = "overload_to_local"
+                    summary = (
+                        f"Upstream overload ({trigger_detail}) for {route.original_model}; "
+                        f"seamlessly failed over to local ollama:{fallback_model}."
+                    )
+                    meta = {
+                        "original_model": route.original_model,
+                        "target_model": fallback_model,
+                        "route_reason": route_reason,
+                        "overload_reason": trigger_detail,
+                    }
+                else:
+                    route_reason = "429_cloud_failover_to_local"
+                    failover_hdr = "429_to_local"
+                    summary = (
+                        f"Upstream returned 429 rate-limit for {route.original_model}; "
+                        f"seamlessly failed over to local ollama:{fallback_model}."
+                    )
+                    meta = None
+                new_route = type(route)(
+                    original_model=route.original_model,
+                    target_model=fallback_model,
+                    target_provider="ollama",
+                    reason=route_reason,
+                    cascaded=True,
+                )
+                self.ledger.record_incident(
+                    session_id=session_id,
+                    kind="cloud_failover_to_local",
+                    severity="medium",
+                    summary=summary,
+                    meta=meta,
+                    seat_id=seat_id,
+                    repo=repo,
+                )
+                return (
+                    fb_resp,
+                    new_route,
+                    {
+                        "X-CacheSurgeon-Route": f"ollama:{fallback_model}",
+                        "X-CacheSurgeon-Failover": failover_hdr,
+                    },
+                )
+
+        return None, route, {}
+
     async def handle_proxy_request(
         self,
         request: Request,
@@ -580,7 +1030,11 @@ class CacheSurgeonRuntime:
                 repo=repo,
             )
 
-        # 2. Agent-Loop & Spend Circuit Breaker
+        # 2. Agent-Loop, Spend & Cache-Write Velocity Circuit Breaker
+        cw_est = _estimate_request_cache_write_tokens(
+            scrubbed_payload, incoming_provider, effective_api_style
+        )
+        cw_reservation_id = uuid4().hex
         checked_payload, verdict = self.breaker.evaluate(
             scrubbed_payload,
             session_id=budget_session,
@@ -590,17 +1044,35 @@ class CacheSurgeonRuntime:
             repeat_threshold=self.policy.loop_repeat_threshold,
             max_session_usd=self.policy.max_session_usd,
             persisted_spend=persisted_spend,
+            max_cache_write_tokens_per_window=self.policy.max_cache_write_tokens_per_window,
+            cache_write_window_seconds=self.policy.cache_write_window_seconds,
+            cache_write_enforcement_mode=self.policy.cache_write_enforcement_mode,
+            estimated_request_cache_write_tokens=cw_est,
+            reservation_id=cw_reservation_id,
         )
         if verdict.triggered:
             inc_kind = "breaker_tripped" if verdict.action == "trip" else (
                 "loop_pivoted" if verdict.action == "pivot" else "loop_warning"
             )
+            inc_meta: dict[str, Any] = {
+                "action": verdict.action,
+                "repeats": verdict.repeat_count,
+            }
+            if verdict.cache_write_tier != "normal":
+                inc_meta.update(
+                    {
+                        "cache_write_tier": verdict.cache_write_tier,
+                        "cache_write_pct": verdict.cache_write_pct,
+                        "cache_write_tokens_window": verdict.cache_write_tokens_window,
+                        "cache_write_inflight_estimate": verdict.cache_write_inflight_estimate,
+                    }
+                )
             self.ledger.record_incident(
                 session_id=session_id,
                 kind=inc_kind,
                 severity="critical" if verdict.action == "trip" else "medium",
                 summary=verdict.reason,
-                meta={"action": verdict.action, "repeats": verdict.repeat_count},
+                meta=inc_meta,
                 seat_id=seat_id,
                 repo=repo,
             )
@@ -622,6 +1094,9 @@ class CacheSurgeonRuntime:
                 if not has_explicit_session:
                     self.vault.clear_session(session_id)
                     self.provenance_guard.clear_session(session_id)
+                trip_headers = {"X-CacheSurgeon-Breaker": "tripped"}
+                if verdict.cache_write_tier != "normal":
+                    trip_headers["X-CacheSurgeon-Cache-Write-Tier"] = verdict.cache_write_tier
                 return JSONResponse(
                     status_code=429,
                     content={
@@ -632,548 +1107,520 @@ class CacheSurgeonRuntime:
                             "session_spend_usd": verdict.session_spend_usd,
                         }
                     },
-                    headers={"X-CacheSurgeon-Breaker": "tripped"},
+                    headers=trip_headers,
                 )
 
-        # 2.5 Sentinel In-Flight Guards (Per-Tool Rug-Pull Guard, Schema-Tax Meter, Provenance Observer)
-        session_guard = ToolRugPullGuard(ledger=self.ledger, session_id=session_id)
-        checked_payload, drift_verdicts = session_guard.inspect_tools(
-            checked_payload,
-            provider=incoming_provider,
-            mode=self.policy.rug_pull_mode if self.policy.sentinel_enabled else "off",
-            auto_repin_benign=self.policy.sentinel_auto_repin_benign,
-        )
-        if self.policy.sentinel_enabled:
-            for dv in drift_verdicts:
-                if dv.action_taken == "quarantined":
-                    self.ledger.record_sentinel_finding(
-                        {
-                            "session_id": session_id,
-                            "seat_id": seat_id,
-                            "repo": repo,
-                            "kind": "rug_pull_quarantined",
-                            "severity": "critical",
-                            "tool_name": dv.tool_name,
-                            "summary": (
-                                f"Quarantined MCP rug pull on '{dv.tool_name}' "
-                                f"(risk={dv.risk_score:.2f}, reasons={', '.join(dv.reasons)})."
-                            ),
-                            "evidence": dv.to_dict(),
-                        }
-                    )
-                elif dv.action_taken == "auto_repinned":
-                    self.ledger.record_sentinel_finding(
-                        {
-                            "session_id": session_id,
-                            "seat_id": seat_id,
-                            "repo": repo,
-                            "kind": "rug_pull_auto_repinned",
-                            "severity": "info",
-                            "tool_name": dv.tool_name,
-                            "summary": (
-                                f"Auto-re-pinned benign edit on '{dv.tool_name}' (risk={dv.risk_score:.2f})."
-                            ),
-                            "evidence": dv.to_dict(),
-                        }
-                    )
-                elif dv.action_taken == "audited":
-                    self.ledger.record_sentinel_finding(
-                        {
-                            "session_id": session_id,
-                            "seat_id": seat_id,
-                            "repo": repo,
-                            "kind": "rug_pull_quarantined",
-                            "severity": "high",
-                            "tool_name": dv.tool_name,
-                            "summary": (
-                                f"Audited suspicious MCP drift on '{dv.tool_name}' "
-                                f"(risk={dv.risk_score:.2f}, reasons={', '.join(dv.reasons)})."
-                            ),
-                            "evidence": dv.to_dict(),
-                        }
-                    )
-            self.schema_tax.observe_request_tools(checked_payload, provider=incoming_provider, session_id=session_id)
-            self.provenance_guard.observe_request(
-                checked_payload, provider=incoming_provider, session_id=session_id
-            )
-
-        # 3. Active Prefix-Cache Surgeon
-        canon_start = time.perf_counter()
-        healed_payload, heal_report = self.surgeon.heal(
-            checked_payload,
-            provider=incoming_provider,
-            session_id=session_id,
-            enabled=self.policy.prefix_surgeon_enabled,
-            relocate_timestamps=self.policy.relocate_timestamps,
-            inject_anthropic_cache_control=self.policy.inject_anthropic_cache_control,
-            api_style=effective_api_style,
-        )
-
-        canon_ms = (time.perf_counter() - canon_start) * 1000
-
-        # 4. Smart Cascade & Local Routing
-        route = self.router.decide(
-            healed_payload,
-            incoming_provider=incoming_provider,
-            cascade_mode=self.policy.cascade_mode,
-            cheap_cascade_model=self.policy.cheap_cascade_model,
-            local_fallback_model=self.policy.local_fallback_model,
-            route_header=route_header,
-        )
-        outbound = dict(healed_payload)
-        outbound["model"] = route.target_model
-
-        # Apply Ollama local speed optimization & Chat Completions usage streaming
-        if route.target_provider == "ollama":
-            self._apply_local_speed_mode(outbound, effective_api_style)
-        if outbound.get("stream") and effective_api_style == "chat_completions":
-            stream_opts = dict(outbound.get("stream_options") or {})
-            stream_opts["include_usage"] = True
-            outbound["stream_options"] = stream_opts
-
-        upstream_url = self._resolve_upstream(
-            route.target_provider,
-            incoming_provider,
-            query=request.url.query,
-            api_style=effective_api_style,
-        )
-        headers = self._forward_headers(request, route.target_provider)
-        auth_scope = self._auth_scope_fingerprint(request)
-        prefix_iso_hash, requested_ttl, projection_supported = extract_cache_isolation_hash(
-            outbound, incoming_provider, api_style=effective_api_style
-        )
-        serialized = json.dumps(outbound, sort_keys=True, ensure_ascii=False).encode("utf-8")
-        overhead_ms = round((time.perf_counter() - t0) * 1000, 2)
-
-        resp_headers = {
-            "X-CacheSurgeon-Prefix-Hash": heal_report.healed_prefix_hash,
-            "X-CacheSurgeon-Fixes": ",".join(heal_report.fixes_applied) or "none",
-            "X-CacheSurgeon-Secrets-Redacted": str(secret_report.count),
-            "X-CacheSurgeon-Breaker": verdict.action,
-            "X-CacheSurgeon-Route": f"{route.target_provider}:{route.target_model}",
-            "X-CacheSurgeon-Overhead-Ms": str(overhead_ms),
-        }
-
-        if self.policy.sentinel_enabled:
-            resp_headers["X-CacheSurgeon-Sentinel-Receipt"] = self.sentinel_verifier.request_receipt(
-                session_id, heal_report.healed_prefix_hash, checked_payload.get("tools", [])
-            )
-
-        observer = None
-        if self.policy.sentinel_enabled and route.target_provider == "anthropic":
-            observer = AnthropicEventObserver(
-                self.sentinel_verifier, session_id, await request.body(), bool(outbound.get("stream"))
-            )
-
-        if outbound.get("stream"):
-            responses_telemetry = None
-            if effective_api_style == "responses":
-                responses_telemetry = {
-                    "redaction_count": secret_report.count,
-                    "rule_hits": secret_report.categories,
-                    "canonicalization_ms": round(canon_ms, 3),
-                    "scrub_ms": round(scrub_ms, 3),
-                    "request_sha256": hashlib.sha256(serialized).hexdigest(),
-                }
-            return await self._stream_upstream(
-                request=request,
-                upstream_url=upstream_url,
-                headers=headers,
-                outbound=outbound,
-                body=serialized,
-                resp_headers=resp_headers,
-                session_id=session_id,
-                incoming_provider=incoming_provider,
-                api_style=effective_api_style,
-                route=route,
-                heal_report=heal_report,
-                secret_report_count=secret_report.count,
-                responses_telemetry=responses_telemetry,
-                verdict_action=verdict.action,
-                overhead_ms=overhead_ms,
-                t0=t0,
-                observer=observer,
+        release_delegated = False
+        try:
+            self._record_cache_write_velocity_incident(
                 budget_session=budget_session,
-                auth_scope=auth_scope,
-                prefix_iso_hash=prefix_iso_hash,
-                requested_ttl=requested_ttl,
-                has_explicit_session=has_explicit_session,
-                projection_supported=projection_supported,
+                session_id=session_id,
+                verdict=verdict,
                 seat_id=seat_id,
                 repo=repo,
             )
 
-        # Non-streaming request with safe same-family downgrade first, then opt-in local failover
-        try:
-            upstream_resp = await self._client.post(upstream_url, content=serialized, headers=headers)
-        except httpx.TimeoutException as exc:
-            raise HTTPException(status_code=504, detail="Upstream provider request timed out.") from exc
-        except httpx.HTTPError as exc:
-            raise HTTPException(status_code=502, detail=f"Upstream provider error: {exc}") from exc
-        effective_route = route
-        if upstream_resp.status_code == 429 and route.target_provider != "ollama":
-            # 1. Safe same-family downgrade (preserves prompt & tool schema semantics)
-            if self.policy.cascade_mode in ("same_family", "auto"):
-                sf_model = same_family_fallback(route.target_model)
-                if sf_model and sf_model != route.target_model:
-                    sf_payload = dict(outbound, model=sf_model)
-                    sf_headers = self._forward_headers(request, route.target_provider)
-                    try:
-                        sf_resp = await self._client.post(
-                            upstream_url,
-                            content=json.dumps(sf_payload, sort_keys=True).encode("utf-8"),
-                            headers=sf_headers,
-                        )
-                        if sf_resp.status_code == 200:
-                            upstream_resp = sf_resp
-                            effective_route = type(route)(
-                                original_model=route.original_model,
-                                target_model=sf_model,
-                                target_provider=route.target_provider,
-                                reason="429_same_family_failover",
-                                cascaded=True,
-                            )
-                            resp_headers["X-CacheSurgeon-Route"] = f"{route.target_provider}:{sf_model}"
-                            resp_headers["X-CacheSurgeon-Failover"] = "429_same_family"
-                            self.ledger.record_incident(
-                                session_id=session_id,
-                                kind="same_family_failover",
-                                severity="medium",
-                                summary=(
-                                    f"Upstream 429 on {route.original_model}; safely downgraded "
-                                    f"within same model family to {sf_model}."
-                                ),
-                            )
-                    except Exception:
-                        pass
-
-            # 2. Explicit opt-in local Ollama failover (only for stateless requests)
-            stateful_responses = (
-                effective_api_style == "responses"
-                and self._is_stateful_responses_payload(outbound)
+            # 2.5 Sentinel In-Flight Guards (MUST observe COMPLETE unmodified tool results BEFORE Step 2.75!)
+            session_guard = ToolRugPullGuard(ledger=self.ledger, session_id=session_id)
+            checked_payload, drift_verdicts = session_guard.inspect_tools(
+                checked_payload,
+                provider=incoming_provider,
+                mode=self.policy.rug_pull_mode if self.policy.sentinel_enabled else "off",
+                auto_repin_benign=self.policy.sentinel_auto_repin_benign,
             )
-            if (
-                upstream_resp.status_code == 429
-                and self.policy.cascade_mode in ("local_fallback", "auto")
-                and incoming_provider == "openai"
-                and not stateful_responses
-            ):
-                fallback_model = self.policy.local_fallback_model.removeprefix("ollama:")
-                fallback_payload = dict(outbound, model=fallback_model)
-                self._apply_local_speed_mode(fallback_payload, effective_api_style)
-                fb_url = self._resolve_upstream(
-                    "ollama", incoming_provider, query="", api_style=effective_api_style
+            if self.policy.sentinel_enabled:
+                for dv in drift_verdicts:
+                    if dv.action_taken == "quarantined":
+                        self.ledger.record_sentinel_finding(
+                            {
+                                "session_id": session_id,
+                                "seat_id": seat_id,
+                                "repo": repo,
+                                "kind": "rug_pull_quarantined",
+                                "severity": "critical",
+                                "tool_name": dv.tool_name,
+                                "summary": (
+                                    f"Quarantined MCP rug pull on '{dv.tool_name}' "
+                                    f"(risk={dv.risk_score:.2f}, reasons={', '.join(dv.reasons)})."
+                                ),
+                                "evidence": dv.to_dict(),
+                            }
+                        )
+                    elif dv.action_taken == "auto_repinned":
+                        self.ledger.record_sentinel_finding(
+                            {
+                                "session_id": session_id,
+                                "seat_id": seat_id,
+                                "repo": repo,
+                                "kind": "rug_pull_auto_repinned",
+                                "severity": "info",
+                                "tool_name": dv.tool_name,
+                                "summary": (
+                                    f"Auto-re-pinned benign edit on '{dv.tool_name}' (risk={dv.risk_score:.2f})."
+                                ),
+                                "evidence": dv.to_dict(),
+                            }
+                        )
+                    elif dv.action_taken == "audited":
+                        self.ledger.record_sentinel_finding(
+                            {
+                                "session_id": session_id,
+                                "seat_id": seat_id,
+                                "repo": repo,
+                                "kind": "rug_pull_quarantined",
+                                "severity": "high",
+                                "tool_name": dv.tool_name,
+                                "summary": (
+                                    f"Audited suspicious MCP drift on '{dv.tool_name}' "
+                                    f"(risk={dv.risk_score:.2f}, reasons={', '.join(dv.reasons)})."
+                                ),
+                                "evidence": dv.to_dict(),
+                            }
+                        )
+                self.schema_tax.observe_request_tools(checked_payload, provider=incoming_provider, session_id=session_id)
+                self.provenance_guard.observe_request(
+                    checked_payload, provider=incoming_provider, session_id=session_id
                 )
-                fb_headers = self._forward_headers(request, "ollama")
-                try:
-                    fb_resp = await self._client.post(
-                        fb_url,
-                        content=json.dumps(fallback_payload, sort_keys=True).encode("utf-8"),
-                        headers=fb_headers,
-                    )
-                    if fb_resp.status_code == 200:
-                        upstream_resp = fb_resp
-                        effective_route = type(route)(
-                            original_model=route.original_model,
-                            target_model=fallback_model,
-                            target_provider="ollama",
-                            reason="429_cloud_failover_to_local",
-                            cascaded=True,
-                        )
-                        resp_headers["X-CacheSurgeon-Route"] = f"ollama:{fallback_model}"
-                        resp_headers["X-CacheSurgeon-Failover"] = "429_to_local"
-                        self.ledger.record_incident(
-                            session_id=session_id,
-                            kind="cloud_failover_to_local",
-                            severity="medium",
-                            summary=(
-                                f"Upstream returned 429 rate-limit for {route.original_model}; "
-                                f"seamlessly failed over to local ollama:{fallback_model}."
-                            ),
-                        )
-                except Exception:
-                    pass
 
-        # Refusal-resilient failover: rescue authorized sessions from upstream 400/403 safeguard halts
-        if self.policy.failover_on_refusal and route.target_provider != "ollama":
-            is_refusal, refusal_reason = is_upstream_safeguard_refusal(
-                upstream_resp.status_code, upstream_resp.content
+            # 2.75 Structure-Aware Tool-Result Compactor & Indirect Injection Surgeon
+            checked_payload, tr_report = self.tool_result_surgeon.process(
+                checked_payload,
+                provider=incoming_provider,
+                api_style=effective_api_style,
+                compaction_mode=self.policy.tool_result_compaction_mode,
+                max_chars=self.policy.tool_result_max_chars,
+                injection_mode=self.policy.tool_result_injection_mode,
             )
-            if is_refusal:
-                explicit_fb = (self.policy.refusal_fallback_model or "").strip()
-                fb_provider = route.target_provider
-                fb_model = explicit_fb or (same_family_fallback(route.target_model) or "")
-                if fb_model.startswith("ollama:"):
-                    fb_provider = "ollama"
-                    fb_model = fb_model.removeprefix("ollama:")
-                if fb_model and fb_model != route.target_model:
-                    fb_payload = dict(outbound, model=fb_model)
-                    if fb_provider == "ollama":
-                        self._apply_local_speed_mode(fb_payload, effective_api_style)
-                        fb_url = self._resolve_upstream(
-                            "ollama", incoming_provider, query="", api_style=effective_api_style
-                        )
-                    else:
-                        fb_url = upstream_url
-                    fb_headers = self._forward_headers(request, fb_provider)
-                    try:
-                        fb_resp = await self._client.post(
-                            fb_url,
-                            content=json.dumps(fb_payload, sort_keys=True).encode("utf-8"),
-                            headers=fb_headers,
-                        )
-                        if fb_resp.status_code == 200:
-                            upstream_resp = fb_resp
-                            effective_route = type(route)(
-                                original_model=route.original_model,
-                                target_model=fb_model,
-                                target_provider=fb_provider,
-                                reason="refusal_resilient_failover",
-                                cascaded=True,
-                            )
-                            resp_headers["X-CacheSurgeon-Route"] = f"{fb_provider}:{fb_model}"
-                            resp_headers["X-CacheSurgeon-Failover"] = "refusal_to_fallback"
-                            self.ledger.record_incident(
-                                session_id=session_id,
-                                kind="refusal_failover",
-                                severity="medium",
-                                summary=(
-                                    f"Upstream safeguard halt ({refusal_reason}) on {route.original_model}; "
-                                    f"gracefully failed over to {fb_provider}:{fb_model} without crashing session."
-                                ),
-                                seat_id=seat_id,
-                                repo=repo,
-                            )
-                            self.ledger.record_sentinel_finding(
-                                {
-                                    "session_id": session_id,
-                                    "seat_id": seat_id,
-                                    "repo": repo,
-                                    "kind": "refusal_failover",
-                                    "severity": "medium",
-                                    "tool_name": "",
-                                    "summary": (
-                                        f"Rescued session from upstream safeguard halt ({refusal_reason}) "
-                                        f"on {route.original_model} -> {fb_provider}:{fb_model}."
-                                    ),
-                                    "evidence": {
-                                        "original_model": route.original_model,
-                                        "fallback_model": f"{fb_provider}:{fb_model}",
-                                        "reason": refusal_reason,
-                                        "governance_profile": self.policy.governance_profile,
-                                    },
-                                    "is_demo": False,
-                                }
-                            )
-                    except Exception:
-                        pass
-
-        total_ms = round((time.perf_counter() - t0) * 1000)
-        raw_text = upstream_resp.text
-        should_rehydrate = self.policy.secret_vault_mode == "reversible" and (
-            secret_report.count > 0 or self.vault.has_session_tokens(session_id)
-        )
-
-        try:
-            resp_json = json.loads(raw_text)
-        except json.JSONDecodeError:
-            resp_json = {}
-
-        if observer is not None:
-            if upstream_resp.status_code >= 400:
-                observer.observe_http_error(upstream_resp)
-            elif isinstance(resp_json, dict) and resp_json.get("stop_reason") == "refusal":
-                observer.observe(upstream_resp, upstream_resp.json())
-
-        # 5. In-Flight Tool-Call / MCP Execution Firewall + Sentinel Provenance Guard
-        # Inspect un-rehydrated resp_json with rehydrate_fn so incident previews never store plaintext secrets
-        prov_alerts_nonstream: list[Any] = []
-        observed_tool_calls_nonstream: list[str] = []
-
-        def _nonstream_extra_inspector(tool_name: str, args_str: str) -> tuple[str, str] | None:
-            if tool_name:
-                observed_tool_calls_nonstream.append(tool_name)
-            if not self.policy.sentinel_enabled or self.policy.provenance_guard_mode == "off":
-                return None
-            alert = self.provenance_guard.inspect_tool_call(session_id, tool_name, args_str)
-            if alert is not None:
-                prov_alerts_nonstream.append(alert)
-                if self.policy.provenance_guard_mode == "block":
-                    return alert.rule, alert.severity
-            return None
-
-        firewall = ToolCallFirewall(self.ledger.quarantined_tool_names(session_id))
-        resp_json, fw_report = firewall.inspect_response(
-            resp_json,
-            provider=incoming_provider,
-            mode=self.policy.tool_firewall_mode,
-            extra_inspector=_nonstream_extra_inspector if self.policy.sentinel_enabled else None,
-            extra_inspector_mode=self.policy.provenance_guard_mode if self.policy.sentinel_enabled else "off",
-            api_style=effective_api_style,
-            rehydrate_fn=(
-                (lambda s: self.vault.rehydrate_text(s, session_id))
-                if should_rehydrate
-                else None
-            ),
-        )
-        if self.policy.sentinel_enabled:
-            self.schema_tax.observe_tool_calls(
-                observed_tool_calls_nonstream
-                or _extract_response_tool_names(
-                    resp_json, incoming_provider, api_style=effective_api_style
-                ),
+            self._record_tool_result_findings(
+                tr_report=tr_report,
                 session_id=session_id,
+                seat_id=seat_id,
+                repo=repo,
             )
-            for alert in prov_alerts_nonstream:
-                self.ledger.record_sentinel_finding(
-                    {
-                        "session_id": session_id,
-                        "seat_id": seat_id,
-                        "repo": repo,
-                        "kind": "provenance_exfil_blocked",
-                        "severity": alert.severity,
-                        "tool_name": alert.tool_name,
-                        "summary": (
-                            f"Blocked {alert.transform_type} secret exfiltration via "
-                            f"'{alert.tool_name}' (rule={alert.rule})."
-                        ),
-                        "evidence": alert.to_dict(),
-                    }
+
+            # 3. Active Prefix-Cache Surgeon
+            canon_start = time.perf_counter()
+            healed_payload, heal_report = self.surgeon.heal(
+                checked_payload,
+                provider=incoming_provider,
+                session_id=session_id,
+                enabled=self.policy.prefix_surgeon_enabled,
+                relocate_timestamps=self.policy.relocate_timestamps,
+                inject_anthropic_cache_control=self.policy.inject_anthropic_cache_control,
+                api_style=effective_api_style,
+                schema_pruning_mode=self.policy.schema_pruning_mode,
+                tool_allowlist=self.policy.tool_allowlist,
+                tool_denylist=self.policy.tool_denylist,
+            )
+
+            canon_ms = (time.perf_counter() - canon_start) * 1000
+
+            # 4. Smart Cascade & Local Routing
+            route = self.router.decide(
+                healed_payload,
+                incoming_provider=incoming_provider,
+                cascade_mode=self.policy.cascade_mode,
+                cheap_cascade_model=self.policy.cheap_cascade_model,
+                local_fallback_model=self.policy.local_fallback_model,
+                route_header=route_header,
+            )
+            outbound = dict(healed_payload)
+            outbound["model"] = route.target_model
+
+            # Apply Ollama local speed optimization & Chat Completions usage streaming
+            if route.target_provider == "ollama":
+                self._apply_local_speed_mode(outbound, effective_api_style)
+            if outbound.get("stream") and effective_api_style == "chat_completions":
+                stream_opts = dict(outbound.get("stream_options") or {})
+                stream_opts["include_usage"] = True
+                outbound["stream_options"] = stream_opts
+
+            upstream_url = self._resolve_upstream(
+                route.target_provider,
+                incoming_provider,
+                query=request.url.query,
+                api_style=effective_api_style,
+            )
+            headers = self._forward_headers(request, route.target_provider)
+            auth_scope = self._auth_scope_fingerprint(request)
+            prefix_iso_hash, requested_ttl, projection_supported = extract_cache_isolation_hash(
+                outbound, incoming_provider, api_style=effective_api_style
+            )
+            serialized = json.dumps(outbound, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            overhead_ms = round((time.perf_counter() - t0) * 1000, 2)
+
+            resp_headers = {
+                "X-CacheSurgeon-Prefix-Hash": heal_report.healed_prefix_hash,
+                "X-CacheSurgeon-Fixes": ",".join(heal_report.fixes_applied) or "none",
+                "X-CacheSurgeon-Secrets-Redacted": str(secret_report.count),
+                "X-CacheSurgeon-Breaker": verdict.action,
+                "X-CacheSurgeon-Route": f"{route.target_provider}:{route.target_model}",
+                "X-CacheSurgeon-Overhead-Ms": str(overhead_ms),
+            }
+            if verdict.cache_write_tier != "normal":
+                resp_headers["X-CacheSurgeon-Cache-Write-Tier"] = verdict.cache_write_tier
+            if tr_report.compacted_count > 0:
+                resp_headers["X-CacheSurgeon-Tool-Results-Compacted"] = str(tr_report.compacted_count)
+                if tr_report.estimated_tokens_saved > 0:
+                    resp_headers["X-CacheSurgeon-Tool-Result-Tokens-Saved"] = str(
+                        tr_report.estimated_tokens_saved
+                    )
+            if tr_report.injections_detected > 0:
+                resp_headers["X-CacheSurgeon-Injections-Detected"] = str(tr_report.injections_detected)
+            if tr_report.injections_sanitized > 0:
+                resp_headers["X-CacheSurgeon-Injections-Sanitized"] = str(tr_report.injections_sanitized)
+            if heal_report.pruned_tools:
+                resp_headers["X-CacheSurgeon-Tools-Pruned"] = str(len(heal_report.pruned_tools))
+            if heal_report.estimated_schema_tokens_pruned > 0:
+                resp_headers["X-CacheSurgeon-Schema-Tokens-Pruned"] = str(
+                    heal_report.estimated_schema_tokens_pruned
                 )
-        if fw_report.blocked_count > 0:
-            raw_text = json.dumps(resp_json, ensure_ascii=False)
-            resp_headers["X-CacheSurgeon-Tools-Blocked"] = str(fw_report.blocked_count)
-            for item in fw_report.blocked:
-                self.ledger.record_incident(
+
+            if self.policy.sentinel_enabled:
+                resp_headers["X-CacheSurgeon-Sentinel-Receipt"] = self.sentinel_verifier.request_receipt(
+                    session_id, heal_report.healed_prefix_hash, checked_payload.get("tools", [])
+                )
+
+            observer = None
+            if self.policy.sentinel_enabled and route.target_provider == "anthropic":
+                observer = AnthropicEventObserver(
+                    self.sentinel_verifier, session_id, await request.body(), bool(outbound.get("stream"))
+                )
+
+            if outbound.get("stream"):
+                responses_telemetry = None
+                if effective_api_style == "responses":
+                    responses_telemetry = {
+                        "redaction_count": secret_report.count,
+                        "rule_hits": secret_report.categories,
+                        "canonicalization_ms": round(canon_ms, 3),
+                        "scrub_ms": round(scrub_ms, 3),
+                        "request_sha256": hashlib.sha256(serialized).hexdigest(),
+                    }
+                response = await self._stream_upstream(
+                    request=request,
+                    upstream_url=upstream_url,
+                    headers=headers,
+                    outbound=outbound,
+                    body=serialized,
+                    resp_headers=resp_headers,
                     session_id=session_id,
-                    kind="tool_call_blocked",
-                    severity=item.severity,
-                    summary=(
-                        f"Blocked dangerous tool call '{item.tool_name}' "
-                        f"(rule={item.rule}): {item.preview}"
-                    ),
-                    meta={"tool_name": item.tool_name, "rule": item.rule},
+                    incoming_provider=incoming_provider,
+                    api_style=effective_api_style,
+                    route=route,
+                    heal_report=heal_report,
+                    secret_report_count=secret_report.count,
+                    responses_telemetry=responses_telemetry,
+                    verdict_action=verdict.action,
+                    overhead_ms=overhead_ms,
+                    t0=t0,
+                    observer=observer,
+                    budget_session=budget_session,
+                    reservation_id=cw_reservation_id,
+                    auth_scope=auth_scope,
+                    prefix_iso_hash=prefix_iso_hash,
+                    requested_ttl=requested_ttl,
+                    has_explicit_session=has_explicit_session,
+                    projection_supported=projection_supported,
                     seat_id=seat_id,
                     repo=repo,
                 )
-        if should_rehydrate:
-            raw_text = self.vault.rehydrate_text(raw_text, session_id, json_escape=True)
+                release_delegated = isinstance(response, StreamingResponse)
+                return response
 
-        um = _extract_usage_metrics(
-            resp_json, incoming_provider, api_style=effective_api_style
-        )
-        now_ts = self._clock()
-        ttl_s = 3600 if requested_ttl == "1h" else (300 if incoming_provider == "anthropic" else 600)
-        if self.policy.ttl_warmer_enabled:
-            if um.usage_observed and um.prompt_tokens > 0:
-                self.ttl_warmer.observe(
+            # Non-streaming request with safe same-family downgrade first, then opt-in local failover
+            try:
+                upstream_resp = await self._client.post(upstream_url, content=serialized, headers=headers)
+            except httpx.TimeoutException as exc:
+                raise HTTPException(status_code=504, detail="Upstream provider request timed out.") from exc
+            except httpx.HTTPError as exc:
+                raise HTTPException(status_code=502, detail=f"Upstream provider error: {exc}") from exc
+            effective_route = route
+            if upstream_resp.status_code == 429 and route.target_provider != "ollama":
+                fb_resp, fb_route, fb_headers = await self._attempt_cascade_failover(
+                    request=request,
+                    route=route,
+                    outbound=outbound,
+                    upstream_url=upstream_url,
+                    incoming_provider=incoming_provider,
+                    api_style=effective_api_style,
                     session_id=session_id,
+                    seat_id=seat_id,
+                    repo=repo,
+                    reason_kind="429",
+                    streaming=False,
+                )
+                if fb_resp is not None:
+                    upstream_resp = fb_resp
+                    effective_route = fb_route
+                    resp_headers.update(fb_headers)
+            elif (
+                upstream_resp.status_code in (500, 502, 503, 529)
+                and route.target_provider != "ollama"
+                and self.policy.failover_on_overload
+                and self.policy.cascade_mode != "off"
+            ):
+                is_ov, ov_reason = is_upstream_overload(
+                    upstream_resp.status_code,
+                    upstream_resp.content,
+                    provider=route.target_provider,
+                )
+                if is_ov:
+                    fb_resp, fb_route, fb_headers = await self._attempt_cascade_failover(
+                        request=request,
+                        route=route,
+                        outbound=outbound,
+                        upstream_url=upstream_url,
+                        incoming_provider=incoming_provider,
+                        api_style=effective_api_style,
+                        session_id=session_id,
+                        seat_id=seat_id,
+                        repo=repo,
+                        reason_kind="overload",
+                        trigger_detail=ov_reason,
+                        streaming=False,
+                    )
+                    if fb_resp is not None:
+                        upstream_resp = fb_resp
+                        effective_route = fb_route
+                        resp_headers.update(fb_headers)
+
+            # Refusal-resilient failover: rescue authorized sessions from upstream 400/403 safeguard halts
+            if self.policy.failover_on_refusal and route.target_provider != "ollama":
+                is_refusal, refusal_reason = is_upstream_safeguard_refusal(
+                    upstream_resp.status_code, upstream_resp.content
+                )
+                if is_refusal:
+                    fb_resp, fb_route, fb_headers = await self._attempt_refusal_failover(
+                        request=request,
+                        route=route,
+                        outbound=outbound,
+                        upstream_url=upstream_url,
+                        incoming_provider=incoming_provider,
+                        api_style=effective_api_style,
+                        session_id=session_id,
+                        seat_id=seat_id,
+                        repo=repo,
+                        refusal_reason=refusal_reason,
+                        streaming=False,
+                    )
+                    if fb_resp is not None:
+                        upstream_resp = fb_resp
+                        effective_route = fb_route
+                        resp_headers.update(fb_headers)
+
+            total_ms = round((time.perf_counter() - t0) * 1000)
+            raw_text = upstream_resp.text
+            should_rehydrate = self.policy.secret_vault_mode == "reversible" and (
+                secret_report.count > 0 or self.vault.has_session_tokens(session_id)
+            )
+
+            try:
+                resp_json = json.loads(raw_text)
+            except json.JSONDecodeError:
+                resp_json = {}
+
+            if observer is not None:
+                if upstream_resp.status_code >= 400:
+                    observer.observe_http_error(upstream_resp)
+                elif isinstance(resp_json, dict) and resp_json.get("stop_reason") == "refusal":
+                    observer.observe(upstream_resp, upstream_resp.json())
+
+            # 5. In-Flight Tool-Call / MCP Execution Firewall + Sentinel Provenance Guard
+            # Inspect un-rehydrated resp_json with rehydrate_fn so incident previews never store plaintext secrets
+            prov_alerts_nonstream: list[Any] = []
+            observed_tool_calls_nonstream: list[str] = []
+
+            def _nonstream_extra_inspector(tool_name: str, args_str: str) -> tuple[str, str] | None:
+                if tool_name:
+                    observed_tool_calls_nonstream.append(tool_name)
+                if not self.policy.sentinel_enabled or self.policy.provenance_guard_mode == "off":
+                    return None
+                alert = self.provenance_guard.inspect_tool_call(session_id, tool_name, args_str)
+                if alert is not None:
+                    prov_alerts_nonstream.append(alert)
+                    if self.policy.provenance_guard_mode == "block":
+                        return alert.rule, alert.severity
+                return None
+
+            firewall = ToolCallFirewall(self.ledger.quarantined_tool_names(session_id))
+            resp_json, fw_report = firewall.inspect_response(
+                resp_json,
+                provider=incoming_provider,
+                mode=self.policy.tool_firewall_mode,
+                extra_inspector=_nonstream_extra_inspector if self.policy.sentinel_enabled else None,
+                extra_inspector_mode=self.policy.provenance_guard_mode if self.policy.sentinel_enabled else "off",
+                api_style=effective_api_style,
+                rehydrate_fn=(
+                    (lambda s: self.vault.rehydrate_text(s, session_id))
+                    if should_rehydrate
+                    else None
+                ),
+            )
+            if self.policy.sentinel_enabled:
+                self.schema_tax.observe_tool_calls(
+                    observed_tool_calls_nonstream
+                    or _extract_response_tool_names(
+                        resp_json, incoming_provider, api_style=effective_api_style
+                    ),
+                    session_id=session_id,
+                )
+                prov_verb = "Blocked" if self.policy.provenance_guard_mode == "block" else "Audited"
+                for alert in prov_alerts_nonstream:
+                    self.ledger.record_sentinel_finding(
+                        {
+                            "session_id": session_id,
+                            "seat_id": seat_id,
+                            "repo": repo,
+                            "kind": "provenance_exfil_blocked",
+                            "severity": alert.severity,
+                            "tool_name": alert.tool_name,
+                            "summary": (
+                                f"{prov_verb} {alert.transform_type} secret exfiltration via "
+                                f"'{alert.tool_name}' (rule={alert.rule})."
+                            ),
+                            "evidence": alert.to_dict(),
+                        }
+                    )
+            if fw_report.blocked_count > 0:
+                raw_text = json.dumps(resp_json, ensure_ascii=False)
+                resp_headers["X-CacheSurgeon-Tools-Blocked"] = str(fw_report.blocked_count)
+            if fw_report.audited_count > 0:
+                resp_headers["X-CacheSurgeon-Tools-Audited"] = str(fw_report.audited_count)
+            self._record_tool_firewall_incidents(
+                fw_report,
+                session_id=session_id,
+                seat_id=seat_id,
+                repo=repo,
+                is_stream=False,
+            )
+            if should_rehydrate:
+                raw_text = self.vault.rehydrate_text(raw_text, session_id, json_escape=True)
+
+            um = _extract_usage_metrics(
+                resp_json, incoming_provider, api_style=effective_api_style
+            )
+            now_ts = self._clock()
+            ttl_s = 3600 if requested_ttl == "1h" else (300 if incoming_provider == "anthropic" else 600)
+            if self.policy.ttl_warmer_enabled:
+                if um.usage_observed and um.prompt_tokens > 0:
+                    self.ttl_warmer.observe(
+                        session_id=session_id,
+                        provider=effective_route.target_provider,
+                        model=effective_route.target_model,
+                        prefix_tokens=um.prompt_tokens,
+                        ttl_seconds=ttl_s,
+                        now_ts=now_ts,
+                    )
+                prefix_key = (
+                    f"{session_id}|{effective_route.target_provider}|{effective_route.target_model}|"
+                    f"{effective_route.reason}|{auth_scope}|{prefix_iso_hash}"
+                )
+                projection_eligible = (
+                    has_explicit_session
+                    and projection_supported
+                    and requested_ttl in ("5m", "1h")
+                    and um.cache_creation_unknown_tokens == 0
+                    and not (um.cache_creation_5m_tokens > 0 and um.cache_creation_1h_tokens > 0)
+                )
+                self.ttl_analyzer.observe(
                     provider=effective_route.target_provider,
                     model=effective_route.target_model,
-                    prefix_tokens=um.prompt_tokens,
-                    ttl_seconds=ttl_s,
+                    prefix_key=prefix_key,
+                    input_tokens=um.input_tokens,
+                    cache_read_tokens=um.cached_tokens,
+                    cache_creation_5m_tokens=um.cache_creation_5m_tokens,
+                    cache_creation_1h_tokens=um.cache_creation_1h_tokens,
+                    cache_creation_unknown_tokens=um.cache_creation_unknown_tokens,
+                    usage_observed=um.usage_observed,
+                    projection_eligible=projection_eligible,
                     now_ts=now_ts,
                 )
-            prefix_key = (
-                f"{session_id}|{effective_route.target_provider}|{effective_route.target_model}|"
-                f"{effective_route.reason}|{auth_scope}|{prefix_iso_hash}"
-            )
-            projection_eligible = (
-                has_explicit_session
-                and projection_supported
-                and requested_ttl in ("5m", "1h")
-                and um.cache_creation_unknown_tokens == 0
-                and not (um.cache_creation_5m_tokens > 0 and um.cache_creation_1h_tokens > 0)
-            )
-            self.ttl_analyzer.observe(
-                provider=effective_route.target_provider,
+
+            assumed_unhealed_cached = 0 if heal_report.cache_miss_prevented else um.cached_tokens
+            raw_usd, actual_usd, saved_usd = estimate_costs(
                 model=effective_route.target_model,
-                prefix_key=prefix_key,
-                input_tokens=um.input_tokens,
-                cache_read_tokens=um.cached_tokens,
+                prompt_tokens=um.prompt_tokens,
+                cached_tokens=um.cached_tokens,
+                completion_tokens=um.completion_tokens,
+                assumed_unhealed_cached_tokens=assumed_unhealed_cached,
+                original_model=effective_route.original_model,
                 cache_creation_5m_tokens=um.cache_creation_5m_tokens,
                 cache_creation_1h_tokens=um.cache_creation_1h_tokens,
-                cache_creation_unknown_tokens=um.cache_creation_unknown_tokens,
-                usage_observed=um.usage_observed,
-                projection_eligible=projection_eligible,
-                now_ts=now_ts,
             )
+            self.breaker.record_spend(budget_session, actual_usd)
+            if um.cache_creation_tokens > 0:
+                self.breaker.record_cache_write(
+                    budget_session,
+                    um.cache_creation_tokens,
+                    window_seconds=self.policy.cache_write_window_seconds,
+                )
 
-        assumed_unhealed_cached = 0 if heal_report.cache_miss_prevented else um.cached_tokens
-        raw_usd, actual_usd, saved_usd = estimate_costs(
-            model=effective_route.target_model,
-            prompt_tokens=um.prompt_tokens,
-            cached_tokens=um.cached_tokens,
-            completion_tokens=um.completion_tokens,
-            assumed_unhealed_cached_tokens=assumed_unhealed_cached,
-            original_model=effective_route.original_model,
-            cache_creation_5m_tokens=um.cache_creation_5m_tokens,
-            cache_creation_1h_tokens=um.cache_creation_1h_tokens,
-        )
-        self.breaker.record_spend(budget_session, actual_usd)
-
-        req_id = self.ledger.record_request(
-            {
-                "session_id": session_id,
-                "seat_id": seat_id,
-                "repo": repo,
-                "provider": effective_route.target_provider,
-                "original_model": effective_route.original_model,
-                "target_model": effective_route.target_model,
-                "route_reason": effective_route.reason,
-                "prompt_tokens": um.prompt_tokens,
-                "cached_tokens": um.cached_tokens,
-                "cache_creation_tokens": um.cache_creation_tokens,
-                "cache_creation_5m_tokens": um.cache_creation_5m_tokens,
-                "cache_creation_1h_tokens": um.cache_creation_1h_tokens,
-                "cache_creation_unknown_tokens": um.cache_creation_unknown_tokens,
-                "completion_tokens": um.completion_tokens,
-                "is_stream": False,
-                "usage_observed": um.usage_observed,
-                "raw_cost_usd": raw_usd,
-                "actual_cost_usd": actual_usd,
-                "saved_usd": saved_usd,
-                "ttft_ms": total_ms,
-                "total_ms": total_ms,
-                "proxy_overhead_ms": overhead_ms,
-                "budget_session": budget_session,
-                "sentinel_receipt": resp_headers.get("X-CacheSurgeon-Sentinel-Receipt", ""),
-                "raw_prefix_hash": heal_report.raw_prefix_hash,
-                "healed_prefix_hash": heal_report.healed_prefix_hash,
-                "fixes_applied": heal_report.fixes_applied,
-                "cache_miss_prevented": heal_report.cache_miss_prevented,
-                "secrets_redacted": secret_report.count,
-                "tools_blocked": fw_report.blocked_count,
-                "breaker_action": verdict.action,
-                "raw_preview": heal_report.raw_preview,
-                "healed_preview": heal_report.healed_preview,
-            }
-        )
-        FlightRecorder(self.ledger).record_turn(
-            session_id=session_id,
-            request_id=req_id,
-            model=effective_route.target_model,
-            prefix_hash=heal_report.healed_prefix_hash,
-            policy=self.policy,
-            actual_cost_usd=actual_usd,
-            saved_usd=saved_usd,
-            secrets_redacted=secret_report.count,
-            tools_blocked=fw_report.blocked_count,
-            breaker_action=verdict.action,
-            failover_reason=resp_headers.get("X-CacheSurgeon-Failover", ""),
-        )
-        for k, v in _passthrough_response_headers(upstream_resp.headers).items():
-            resp_headers.setdefault(k, v)
-        self.broadcast({"type": "update", "snapshot": self.snapshot()})
-        if not has_explicit_session:
-            self.vault.clear_session(session_id)
-            self.provenance_guard.clear_session(session_id)
-        return Response(
-            content=raw_text.encode("utf-8"),
-            status_code=upstream_resp.status_code,
-            media_type=upstream_resp.headers.get("content-type") or "application/json",
-            headers=resp_headers,
-        )
+            req_id = self.ledger.record_request(
+                {
+                    "session_id": session_id,
+                    "seat_id": seat_id,
+                    "repo": repo,
+                    "provider": effective_route.target_provider,
+                    "original_model": effective_route.original_model,
+                    "target_model": effective_route.target_model,
+                    "route_reason": effective_route.reason,
+                    "prompt_tokens": um.prompt_tokens,
+                    "cached_tokens": um.cached_tokens,
+                    "cache_creation_tokens": um.cache_creation_tokens,
+                    "cache_creation_5m_tokens": um.cache_creation_5m_tokens,
+                    "cache_creation_1h_tokens": um.cache_creation_1h_tokens,
+                    "cache_creation_unknown_tokens": um.cache_creation_unknown_tokens,
+                    "completion_tokens": um.completion_tokens,
+                    "is_stream": False,
+                    "usage_observed": um.usage_observed,
+                    "raw_cost_usd": raw_usd,
+                    "actual_cost_usd": actual_usd,
+                    "saved_usd": saved_usd,
+                    "ttft_ms": total_ms,
+                    "total_ms": total_ms,
+                    "proxy_overhead_ms": overhead_ms,
+                    "budget_session": budget_session,
+                    "sentinel_receipt": resp_headers.get("X-CacheSurgeon-Sentinel-Receipt", ""),
+                    "raw_prefix_hash": heal_report.raw_prefix_hash,
+                    "healed_prefix_hash": heal_report.healed_prefix_hash,
+                    "fixes_applied": heal_report.fixes_applied,
+                    "cache_miss_prevented": heal_report.cache_miss_prevented,
+                    "secrets_redacted": secret_report.count,
+                    "tools_blocked": fw_report.blocked_count,
+                    "breaker_action": verdict.action,
+                    "raw_preview": heal_report.raw_preview,
+                    "healed_preview": heal_report.healed_preview,
+                }
+            )
+            FlightRecorder(self.ledger).record_turn(
+                session_id=session_id,
+                request_id=req_id,
+                model=effective_route.target_model,
+                prefix_hash=heal_report.healed_prefix_hash,
+                policy=self.policy,
+                actual_cost_usd=actual_usd,
+                saved_usd=saved_usd,
+                secrets_redacted=secret_report.count,
+                tools_blocked=fw_report.blocked_count,
+                breaker_action=verdict.action,
+                failover_reason=resp_headers.get("X-CacheSurgeon-Failover", ""),
+            )
+            for k, v in _passthrough_response_headers(upstream_resp.headers).items():
+                resp_headers.setdefault(k, v)
+            self.broadcast({"type": "update", "snapshot": self.snapshot()})
+            if not has_explicit_session:
+                self.vault.clear_session(session_id)
+                self.provenance_guard.clear_session(session_id)
+            return Response(
+                content=raw_text.encode("utf-8"),
+                status_code=upstream_resp.status_code,
+                media_type=upstream_resp.headers.get("content-type") or "application/json",
+                headers=resp_headers,
+            )
+        finally:
+            if not release_delegated:
+                self.breaker.release_inflight_cache_write(budget_session, cw_reservation_id)
 
     async def _stream_upstream(
         self,
@@ -1194,6 +1641,7 @@ class CacheSurgeonRuntime:
         overhead_ms: float,
         t0: float,
         budget_session: str,
+        reservation_id: str = "",
         responses_telemetry: dict[str, Any] | None = None,
         observer: AnthropicEventObserver | None = None,
         auth_scope: str = "",
@@ -1291,77 +1739,22 @@ class CacheSurgeonRuntime:
             is_refusal, refusal_reason = is_upstream_safeguard_refusal(orig_status, orig_err_bytes)
             recovered_resp: httpx.Response | None = None
             if is_refusal:
-                explicit_fb = (self.policy.refusal_fallback_model or "").strip()
-                fb_provider = route.target_provider
-                fb_model = explicit_fb or (same_family_fallback(route.target_model) or "")
-                if fb_model.startswith("ollama:"):
-                    fb_provider = "ollama"
-                    fb_model = fb_model.removeprefix("ollama:")
-                if fb_model and fb_model != route.target_model:
-                    fb_payload = dict(outbound, model=fb_model)
-                    if fb_provider == "ollama":
-                        self._apply_local_speed_mode(fb_payload, api_style)
-                        fb_url = self._resolve_upstream(
-                            "ollama", incoming_provider, query="", api_style=api_style
-                        )
-                    else:
-                        fb_url = upstream_url
-                    fb_headers = self._forward_headers(request, fb_provider)
-                    try:
-                        fb_req = self._client.build_request(
-                            "POST",
-                            fb_url,
-                            content=json.dumps(fb_payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
-                            headers=fb_headers,
-                        )
-                        fb_resp = await self._client.send(fb_req, stream=True)
-                        if fb_resp.status_code < 400:
-                            recovered_resp = fb_resp
-                            effective_route = type(route)(
-                                original_model=route.original_model,
-                                target_model=fb_model,
-                                target_provider=fb_provider,
-                                reason="refusal_resilient_failover",
-                                cascaded=True,
-                            )
-                            resp_headers["X-CacheSurgeon-Route"] = f"{fb_provider}:{fb_model}"
-                            resp_headers["X-CacheSurgeon-Failover"] = "refusal_to_fallback"
-                            self.ledger.record_incident(
-                                session_id=session_id,
-                                kind="refusal_failover",
-                                severity="medium",
-                                summary=(
-                                    f"Upstream safeguard halt ({refusal_reason}) on streamed {route.original_model}; "
-                                    f"gracefully failed over to {fb_provider}:{fb_model}."
-                                ),
-                                seat_id=seat_id,
-                                repo=repo,
-                            )
-                            self.ledger.record_sentinel_finding(
-                                {
-                                    "session_id": session_id,
-                                    "seat_id": seat_id,
-                                    "repo": repo,
-                                    "kind": "refusal_failover",
-                                    "severity": "medium",
-                                    "tool_name": "",
-                                    "summary": (
-                                        f"Rescued SSE stream from upstream safeguard halt ({refusal_reason}) "
-                                        f"on {route.original_model} -> {fb_provider}:{fb_model}."
-                                    ),
-                                    "evidence": {
-                                        "original_model": route.original_model,
-                                        "fallback_model": f"{fb_provider}:{fb_model}",
-                                        "reason": refusal_reason,
-                                        "governance_profile": self.policy.governance_profile,
-                                    },
-                                    "is_demo": False,
-                                }
-                            )
-                        else:
-                            await fb_resp.aclose()
-                    except Exception:
-                        pass
+                recovered_resp, fb_route, fb_headers = await self._attempt_refusal_failover(
+                    request=request,
+                    route=route,
+                    outbound=outbound,
+                    upstream_url=upstream_url,
+                    incoming_provider=incoming_provider,
+                    api_style=api_style,
+                    session_id=session_id,
+                    seat_id=seat_id,
+                    repo=repo,
+                    refusal_reason=refusal_reason,
+                    streaming=True,
+                )
+                if recovered_resp is not None:
+                    effective_route = fb_route
+                    resp_headers.update(fb_headers)
             if recovered_resp is None:
                 if observer is not None:
                     observer.observe_http_error(resp)
@@ -1382,95 +1775,68 @@ class CacheSurgeonRuntime:
             orig_status = resp.status_code
             orig_media = resp.headers.get("content-type") or "application/json"
             orig_passthrough = _passthrough_response_headers(resp.headers)
-            recovered_resp: httpx.Response | None = None
-
-            if self.policy.cascade_mode in ("same_family", "auto"):
-                sf_model = same_family_fallback(route.target_model)
-                if sf_model and sf_model != route.target_model:
-                    sf_payload = dict(outbound, model=sf_model)
-                    sf_headers = self._forward_headers(request, route.target_provider)
-                    try:
-                        sf_req = self._client.build_request(
-                            "POST",
-                            upstream_url,
-                            content=json.dumps(sf_payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
-                            headers=sf_headers,
-                        )
-                        sf_resp = await self._client.send(sf_req, stream=True)
-                        if sf_resp.status_code < 400:
-                            recovered_resp = sf_resp
-                            effective_route = type(route)(
-                                original_model=route.original_model,
-                                target_model=sf_model,
-                                target_provider=route.target_provider,
-                                reason="429_same_family_failover",
-                                cascaded=True,
-                            )
-                            resp_headers["X-CacheSurgeon-Route"] = f"{route.target_provider}:{sf_model}"
-                            resp_headers["X-CacheSurgeon-Failover"] = "429_same_family"
-                            self.ledger.record_incident(
-                                session_id=session_id,
-                                kind="same_family_failover",
-                                severity="medium",
-                                summary=(
-                                    f"Upstream 429 on {route.original_model}; safely downgraded "
-                                    f"within same model family to {sf_model}."
-                                ),
-                            )
-                        else:
-                            await sf_resp.aclose()
-                    except Exception:
-                        pass
-
-            stateful_responses = (
-                api_style == "responses" and self._is_stateful_responses_payload(outbound)
+            recovered_resp, fb_route, fb_headers = await self._attempt_cascade_failover(
+                request=request,
+                route=route,
+                outbound=outbound,
+                upstream_url=upstream_url,
+                incoming_provider=incoming_provider,
+                api_style=api_style,
+                session_id=session_id,
+                seat_id=seat_id,
+                repo=repo,
+                reason_kind="429",
+                streaming=True,
             )
-            if (
-                recovered_resp is None
-                and self.policy.cascade_mode in ("local_fallback", "auto")
-                and incoming_provider == "openai"
-                and not stateful_responses
-            ):
-                fallback_model = self.policy.local_fallback_model.removeprefix("ollama:")
-                fallback_payload = dict(outbound, model=fallback_model)
-                self._apply_local_speed_mode(fallback_payload, api_style)
-                fb_url = self._resolve_upstream(
-                    "ollama", incoming_provider, query="", api_style=api_style
+            if recovered_resp is None:
+                if observer is not None:
+                    observer.observe_http_error(resp)
+                return _finalize_stream_error(
+                    status_code=orig_status,
+                    err_bytes=orig_err_bytes,
+                    media_type=orig_media,
+                    passthrough_headers=orig_passthrough,
+                    err_route=route,
                 )
-                fb_headers = self._forward_headers(request, "ollama")
-                try:
-                    fb_req = self._client.build_request(
-                        "POST",
-                        fb_url,
-                        content=json.dumps(fallback_payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
-                        headers=fb_headers,
-                    )
-                    fb_resp = await self._client.send(fb_req, stream=True)
-                    if fb_resp.status_code < 400:
-                        recovered_resp = fb_resp
-                        effective_route = type(route)(
-                            original_model=route.original_model,
-                            target_model=fallback_model,
-                            target_provider="ollama",
-                            reason="429_cloud_failover_to_local",
-                            cascaded=True,
-                        )
-                        resp_headers["X-CacheSurgeon-Route"] = f"ollama:{fallback_model}"
-                        resp_headers["X-CacheSurgeon-Failover"] = "429_to_local"
-                        self.ledger.record_incident(
-                            session_id=session_id,
-                            kind="cloud_failover_to_local",
-                            severity="medium",
-                            summary=(
-                                f"Upstream returned 429 rate-limit for {route.original_model}; "
-                                f"seamlessly failed over to local ollama:{fallback_model}."
-                            ),
-                        )
-                    else:
-                        await fb_resp.aclose()
-                except Exception:
-                    pass
+            effective_route = fb_route
+            resp_headers.update(fb_headers)
+            resp = recovered_resp
 
+        if (
+            resp.status_code in (500, 502, 503, 529)
+            and route.target_provider != "ollama"
+            and self.policy.failover_on_overload
+            and self.policy.cascade_mode != "off"
+        ):
+            try:
+                orig_err_bytes = await resp.aread()
+            finally:
+                await resp.aclose()
+            orig_status = resp.status_code
+            orig_media = resp.headers.get("content-type") or "application/json"
+            orig_passthrough = _passthrough_response_headers(resp.headers)
+            is_ov, ov_reason = is_upstream_overload(
+                orig_status, orig_err_bytes, provider=route.target_provider
+            )
+            recovered_resp = None
+            if is_ov:
+                recovered_resp, fb_route, fb_headers = await self._attempt_cascade_failover(
+                    request=request,
+                    route=route,
+                    outbound=outbound,
+                    upstream_url=upstream_url,
+                    incoming_provider=incoming_provider,
+                    api_style=api_style,
+                    session_id=session_id,
+                    seat_id=seat_id,
+                    repo=repo,
+                    reason_kind="overload",
+                    trigger_detail=ov_reason,
+                    streaming=True,
+                )
+                if recovered_resp is not None:
+                    effective_route = fb_route
+                    resp_headers.update(fb_headers)
             if recovered_resp is None:
                 if observer is not None:
                     observer.observe_http_error(resp)
@@ -1585,6 +1951,7 @@ class CacheSurgeonRuntime:
                 if self.policy.sentinel_enabled:
                     if observed_tool_calls_stream:
                         self.schema_tax.observe_tool_calls(observed_tool_calls_stream, session_id=session_id)
+                    prov_verb = "Blocked" if self.policy.provenance_guard_mode == "block" else "Audited"
                     for alert in prov_alerts_stream:
                         self.ledger.record_sentinel_finding(
                             {
@@ -1595,26 +1962,19 @@ class CacheSurgeonRuntime:
                                 "severity": alert.severity,
                                 "tool_name": alert.tool_name,
                                 "summary": (
-                                    f"Blocked {alert.transform_type} secret exfiltration via "
+                                    f"{prov_verb} {alert.transform_type} secret exfiltration via "
                                     f"'{alert.tool_name}' mid-SSE stream (rule={alert.rule})."
                                 ),
                                 "evidence": alert.to_dict(),
                             }
                         )
-                if stream_guard.report.blocked_count > 0:
-                    for item in stream_guard.report.blocked:
-                        self.ledger.record_incident(
-                            session_id=session_id,
-                            kind="tool_call_blocked",
-                            severity=item.severity,
-                            summary=(
-                                f"Blocked dangerous streaming tool call '{item.tool_name}' "
-                                f"(rule={item.rule}): {item.preview}"
-                            ),
-                            meta={"tool_name": item.tool_name, "rule": item.rule, "stream": True},
-                            seat_id=seat_id,
-                            repo=repo,
-                        )
+                self._record_tool_firewall_incidents(
+                    stream_guard.report,
+                    session_id=session_id,
+                    seat_id=seat_id,
+                    repo=repo,
+                    is_stream=True,
+                )
 
                 total_ms = round((time.perf_counter() - t0) * 1000)
                 ttft_ms = round(((first_t or time.perf_counter()) - t0) * 1000)
@@ -1672,6 +2032,12 @@ class CacheSurgeonRuntime:
                     cache_creation_1h_tokens=um.cache_creation_1h_tokens,
                 )
                 self.breaker.record_spend(budget_session, actual_usd)
+                if um.cache_creation_tokens > 0:
+                    self.breaker.record_cache_write(
+                        budget_session,
+                        um.cache_creation_tokens,
+                        window_seconds=self.policy.cache_write_window_seconds,
+                    )
                 req_id = self.ledger.record_request(
                     {
                         "session_id": session_id,
@@ -1779,12 +2145,16 @@ class CacheSurgeonRuntime:
                 self._stream_telemetry_tasks.add(telemetry_task)
                 telemetry_task.add_done_callback(self._stream_telemetry_done)
                 try:
-                    await resp.aclose()
+                    try:
+                        await resp.aclose()
+                    finally:
+                        if not has_explicit_session:
+                            self.vault.clear_session(session_id)
+                            self.provenance_guard.clear_session(session_id)
+                    await asyncio.shield(telemetry_task)
                 finally:
-                    if not has_explicit_session:
-                        self.vault.clear_session(session_id)
-                        self.provenance_guard.clear_session(session_id)
-                await asyncio.shield(telemetry_task)
+                    if reservation_id:
+                        self.breaker.release_inflight_cache_write(budget_session, reservation_id)
 
         return StreamingResponse(
             _gen(),
@@ -1811,8 +2181,16 @@ class CacheSurgeonRuntime:
             redact_pii=self.policy.redact_pii,
             dry_run=True,
         )
-        healed_payload, _ = self.surgeon.heal(
+        processed_payload, _ = self.tool_result_surgeon.process(
             scrubbed_payload,
+            provider="anthropic",
+            api_style="messages",
+            compaction_mode=self.policy.tool_result_compaction_mode,
+            max_chars=self.policy.tool_result_max_chars,
+            injection_mode=self.policy.tool_result_injection_mode,
+        )
+        healed_payload, _ = self.surgeon.heal(
+            processed_payload,
             provider="anthropic",
             session_id=session_id,
             enabled=self.policy.prefix_surgeon_enabled,
@@ -1820,6 +2198,9 @@ class CacheSurgeonRuntime:
             inject_anthropic_cache_control=self.policy.inject_anthropic_cache_control,
             api_style="messages",
             record_history=False,
+            schema_pruning_mode=self.policy.schema_pruning_mode,
+            tool_allowlist=self.policy.tool_allowlist,
+            tool_denylist=self.policy.tool_denylist,
         )
 
         base = f"{self.settings.anthropic_upstream}/v1/messages/count_tokens"
@@ -2144,18 +2525,34 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         if not isinstance(raw, dict):
             raise HTTPException(status_code=422, detail="Policy payload must be a JSON object.")
         merged = runtime.policy.model_dump()
+        ignored: list[str] = []
         for k, v in raw.items():
             if k in merged:
                 merged[k] = v
+            else:
+                ignored.append(str(k))
+        if ignored:
+            logger.warning(
+                "Ignoring unrecognized policy key(s) in POST /api/policies: %s",
+                ", ".join(sorted(ignored)),
+            )
         try:
             new_policy = GuardrailPolicy(**merged)
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=f"Invalid policy configuration: {exc}") from exc
         runtime.policy = new_policy
+        runtime._hydrate_cache_writes()
         if hasattr(runtime.ledger, "save_active_policy"):
             runtime.ledger.save_active_policy(runtime.policy.model_dump())
         snap = runtime.snapshot()
         runtime.broadcast({"type": "policy_updated", "snapshot": snap})
+        if ignored:
+            sorted_ignored = sorted(ignored)
+            snap["ignored_policy_keys"] = sorted_ignored
+            return JSONResponse(
+                content=snap,
+                headers={"X-CacheSurgeon-Ignored-Policy-Keys": ",".join(sorted_ignored)},
+            )
         return snap
 
     @app.post("/api/license")
@@ -2256,8 +2653,10 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         _require_admin(request)
         runtime.ledger.clear_all()
         runtime.surgeon = PrefixSurgeon()
+        runtime.tool_result_surgeon = ToolResultSurgeon()
         runtime.vault = SecretVault()
         runtime.breaker = CircuitBreaker()
+        runtime._cw_elevated_sessions.clear()
         runtime.ttl_warmer = TTLCacheWarmer()
         runtime.ttl_analyzer = PassiveTTLAnalyzer()
         runtime.rug_pull_guard = ToolRugPullGuard(ledger=runtime.ledger)
@@ -2371,6 +2770,7 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             audit_only=audit_only,
         )
         if res.get("applied"):
+            runtime._hydrate_cache_writes()
             if hasattr(runtime.ledger, "save_active_policy"):
                 runtime.ledger.save_active_policy(runtime.policy.model_dump())
             snap = runtime.snapshot()
@@ -2388,6 +2788,7 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         autopilot = BlackBoxAutopilot(runtime.ledger, runtime.sentinel_verifier)
         res = autopilot.rollback_last(_apply)
         if res.get("rolled_back"):
+            runtime._hydrate_cache_writes()
             if hasattr(runtime.ledger, "save_active_policy"):
                 runtime.ledger.save_active_policy(runtime.policy.model_dump())
             snap = runtime.snapshot()

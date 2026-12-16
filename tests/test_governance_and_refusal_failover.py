@@ -6,11 +6,13 @@ import json
 from pathlib import Path
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from cachesurgeon.config import CacheSurgeonSettings, GuardrailPolicy
 from cachesurgeon.proxy.server import create_app
 from cachesurgeon.sentinel.governance import (
+    is_upstream_overload,
     is_upstream_safeguard_refusal,
     verify_governance_attestation,
 )
@@ -150,3 +152,92 @@ def test_refusal_resilient_failover_nonstream_and_stream_plus_attestation(tmp_pa
         tampered = bundle["attestation_token"][:-4] + "AAAA"
         ok_bad, _ = verify_governance_attestation(tampered, bundle["node_public_key"])
         assert ok_bad is False
+
+
+@pytest.mark.parametrize(
+    "status_code,message",
+    [
+        (400, "Policy check failed: general_harms category"),
+        (403, "Blocked under general-harms policy"),
+        (400, "Output halted for general harms"),
+        (403, "Request blocked by upstream filter"),
+        (400, "Triggered cybersecurity risk evaluation"),
+        (400, "Cybersecurity request requires review"),
+        (403, "Blocked by cybersecurity safety policy"),
+        (400, "Anthropic cybersecurity safeguard triggered"),
+        (400, "Cybersecurity warning: unauthorized exploit pattern"),
+        (403, "Cybersecurity block enforced"),
+    ],
+)
+def test_safeguard_refusal_expanded_markers(status_code: int, message: str) -> None:
+    payload = json.dumps({"error": {"type": "invalid_request_error", "message": message}}).encode("utf-8")
+    hit, reason = is_upstream_safeguard_refusal(status_code, payload)
+    assert hit is True
+    assert reason.startswith("upstream_safeguard:")
+
+
+@pytest.mark.parametrize(
+    "status_code,body",
+    [
+        (400, '{"error": {"message": "JSON decode error near general_harms"}}'),
+        (400, '{"error": {"message": "Invalid API key; request blocked"}}'),
+        (403, '{"error": {"type": "authentication_error", "message": "cybersecurity risk check skipped"}}'),
+        (400, '{"error": {"message": "Missing required field: tools (cybersecurity safeguard)"}}'),
+        (400, '{"error": {"message": "context_length_exceeded on request blocked"}}'),
+        (500, '{"error": {"message": "general_harms"}}'),
+        (503, '{"error": {"message": "request blocked"}}'),
+    ],
+)
+def test_safeguard_refusal_exclusions_and_status_gate(status_code: int, body: str) -> None:
+    hit, reason = is_upstream_safeguard_refusal(status_code, body.encode("utf-8"))
+    assert hit is False
+    assert reason == ""
+
+
+def test_is_upstream_overload_529_503_500_502_precision() -> None:
+    # HTTP 529 -> always Anthropic overloaded
+    hit_529, reason_529 = is_upstream_overload(529, b"", provider="anthropic")
+    assert (hit_529, reason_529) == (True, "anthropic_529_overloaded")
+    assert is_upstream_overload(
+        529,
+        b'{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+    ) == (True, "anthropic_529_overloaded")
+
+    # HTTP 503 -> overloaded unless schema/auth exclusion matches
+    assert is_upstream_overload(503, b"Service Unavailable") == (True, "upstream_503_overloaded")
+    assert is_upstream_overload(503, b"") == (True, "upstream_503_overloaded")
+    for excluded_503 in (
+        b'{"error": {"type": "authentication_error", "message": "Invalid API key"}}',
+        b'{"error": {"code": "invalid_api_key"}}',
+        b"Unauthorized",
+        b"permission_error: forbidden",
+        b"context_length_exceeded",
+    ):
+        assert is_upstream_overload(503, excluded_503) == (False, "")
+
+    # HTTP 500/502 -> True ONLY when explicit provider overload markers appear
+    for marker in (
+        "overloaded_error",
+        "server_overloaded",
+        "The model is at capacity right now",
+        "Capacity is full, please retry",
+        "Upstream temporarily overloaded",
+    ):
+        for code in (500, 502):
+            hit, reason = is_upstream_overload(code, marker.encode("utf-8"))
+            assert hit is True
+            assert reason.startswith(f"upstream_{code}_")
+
+    # Generic 500/502 bugs or non-overload 4xx/other codes MUST NOT trigger
+    for code, body in (
+        (500, b'{"error": {"message": "Internal server error"}}'),
+        (500, b"Traceback (most recent call last): KeyError"),
+        (502, b"Bad Gateway"),
+        (500, b""),
+        (500, b"authentication_error: overloaded_error"),
+        (400, b'{"error": {"type": "overloaded_error"}}'),
+        (429, b'{"error": {"message": "model is at capacity"}}'),
+        (504, b"overloaded_error"),
+        (200, b"server_overloaded"),
+    ):
+        assert is_upstream_overload(code, body) == (False, "")

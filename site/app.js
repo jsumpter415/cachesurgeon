@@ -128,6 +128,8 @@ const DEFAULT_CUSTOM_PAYLOAD = JSON.stringify(
 );
 
 const MODEL_RATES = {
+  "claude-opus-5-5": { name: "Claude Opus 5.5", provider: "anthropic", input: 4.0, cached: 0.2 },
+  "gpt-6.3-astra": { name: "OpenAI GPT-6.3 Astra", provider: "openai", input: 8.0, cached: 0.4 },
   "claude-sonnet-4": { name: "Claude Sonnet 4", provider: "anthropic", input: 3.0, cached: 0.3 },
   "claude-opus-4": { name: "Claude Opus 4", provider: "anthropic", input: 15.0, cached: 1.5 },
   "gpt-4.1": { name: "OpenAI GPT-4.1", provider: "openai", input: 2.0, cached: 0.5 },
@@ -161,6 +163,15 @@ const SECRET_PATTERNS = [
     re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{24,}\b/g,
   },
   { name: "gitlab_token", tag: "GITLAB_TOKEN", re: /\bglpat-[A-Za-z0-9_-]{20,}\b/g },
+  {
+    name: "resend_api_key",
+    tag: "RESEND_API_KEY",
+    re: /\bre_(?=[A-Za-z0-9_]*[A-Z])(?=[A-Za-z0-9_]*[0-9])[A-Za-z0-9_]{24,}\b/g,
+  },
+  { name: "pypi_token", tag: "PYPI_TOKEN", re: /\bpypi-AgEI[A-Za-z0-9_-]{50,}\b/g },
+  { name: "npm_token", tag: "NPM_TOKEN", re: /\bnpm_[A-Za-z0-9]{36}\b/g },
+  { name: "huggingface_token", tag: "HUGGINGFACE_TOKEN", re: /\bhf_[A-Za-z0-9]{30,}\b/g },
+  { name: "sendgrid_key", tag: "SENDGRID_KEY", re: /\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b/g },
   {
     name: "jwt_token",
     tag: "JWT_TOKEN",
@@ -335,7 +346,7 @@ function matchDangerousTool(name, argsRaw) {
   return null;
 }
 
-function filterOpenAIToolCalls(msgObj, rules, blockedNotices) {
+function filterOpenAIToolCalls(msgObj, rules, blockedNotices, choiceObj = null) {
   if (!msgObj || typeof msgObj !== "object" || !Array.isArray(msgObj.tool_calls)) {
     return 0;
   }
@@ -361,7 +372,14 @@ function filterOpenAIToolCalls(msgObj, rules, blockedNotices) {
     }
   }
   if (blocked > 0) {
-    msgObj.tool_calls = kept;
+    if (kept.length > 0) {
+      msgObj.tool_calls = kept;
+    } else {
+      delete msgObj.tool_calls;
+      if (choiceObj && typeof choiceObj === "object") {
+        choiceObj.finish_reason = "stop";
+      }
+    }
     if (blockedNotices.length) {
       const notice = blockedNotices.join("\n");
       msgObj.content = msgObj.content ? `${msgObj.content}\n${notice}` : notice;
@@ -380,13 +398,13 @@ function inspectAndSanitizeTools(healed, rules) {
   }
   if (healed.message && typeof healed.message === "object") {
     const notices = [];
-    totalBlocked += filterOpenAIToolCalls(healed.message, rules, notices);
+    totalBlocked += filterOpenAIToolCalls(healed.message, rules, notices, healed);
   }
   if (Array.isArray(healed.choices)) {
     for (const ch of healed.choices) {
       if (ch && ch.message && typeof ch.message === "object") {
         const notices = [];
-        totalBlocked += filterOpenAIToolCalls(ch.message, rules, notices);
+        totalBlocked += filterOpenAIToolCalls(ch.message, rules, notices, ch);
       }
     }
   }

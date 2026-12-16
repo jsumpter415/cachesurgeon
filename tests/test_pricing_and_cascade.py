@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from cachesurgeon.config import (
     DEFAULT_CLOUD_PRICE,
@@ -15,6 +16,7 @@ from cachesurgeon.config import (
     MODEL_PRICING,
     CacheSurgeonSettings,
     GuardrailPolicy,
+    ModelPrice,
     estimate_costs,
     lookup_model_price,
 )
@@ -39,6 +41,7 @@ def test_every_declared_model_resolves_to_its_own_price(model_name: str, expecte
         ("gpt-5-nano-2026-01-15", "gpt-5-nano"),
         ("gpt-6-luna-2026-09-22", "gpt-6-luna"),
         ("gpt-6.2-sol-2026-11-17", "gpt-6.2-sol"),
+        ("gpt-6.3-astra-2026-12-01", "gpt-6.3-astra"),
         ("claude-sonnet-5-5-20260601", "claude-sonnet-5-5"),
         ("claude-haiku-5-5-20261007", "claude-haiku-5-5"),
         ("claude-opus-4-8-20260501", "claude-opus-4-8"),
@@ -117,6 +120,8 @@ def test_estimate_costs_mini_models_and_cascade_savings() -> None:
 
 
 def test_same_family_fallback_active_ladders_and_no_self_loops() -> None:
+    assert same_family_fallback("gpt-6.3-astra") == "gpt-6.2-sol"
+    assert same_family_fallback("gpt-6.3-astra-2026-12-01") == "gpt-6.2-sol"
     assert same_family_fallback("gpt-6.2-astra") == "gpt-6.2-sol"
     assert same_family_fallback("gpt-6.2-sol-2026-11-17") == "gpt-6.1-terra"
     assert same_family_fallback("gpt-6.1-terra") == "gpt-6-luna"
@@ -205,3 +210,77 @@ def test_proxy_json_and_sse_accounting_use_exact_mini_and_luna_prices(tmp_path: 
         )
         assert r_luna.status_code == 200
         assert app.state.runtime.breaker.get_spend("sess-luna") == pytest.approx(0.10, abs=1e-6)
+
+
+def test_gpt_6_3_astra_pricing_and_cascade_savings() -> None:
+    assert MODEL_PRICING["gpt-6.3-astra"] == ModelPrice(8.00, 0.40, 40.00)
+    raw, actual, saved = estimate_costs(
+        model="gpt-6.2-sol",
+        original_model="gpt-6.3-astra",
+        prompt_tokens=1_000_000,
+        cached_tokens=0,
+        completion_tokens=0,
+    )
+    assert raw == 8.00
+    assert actual == 2.00
+    assert saved == 6.00
+
+    raw_c, actual_c, saved_c = estimate_costs(
+        model="gpt-6.2-sol",
+        original_model="gpt-6.3-astra",
+        prompt_tokens=1_000_000,
+        cached_tokens=1_000_000,
+        assumed_unhealed_cached_tokens=1_000_000,
+        completion_tokens=0,
+    )
+    assert raw_c == 0.40
+    assert actual_c == 0.10
+    assert saved_c == 0.30
+
+
+def test_guardrail_policy_v034_defaults_and_validation() -> None:
+    p1 = GuardrailPolicy()
+    p2 = GuardrailPolicy()
+    assert p1.failover_on_overload is True
+    assert p1.tool_result_compaction_mode == "audit"
+    assert p1.tool_result_max_chars == 16_000
+    assert p1.tool_result_injection_mode == "audit"
+    assert p1.max_cache_write_tokens_per_window == 2_000_000
+    assert p1.cache_write_window_seconds == 300
+    assert p1.cache_write_enforcement_mode == "warn"
+    assert p1.schema_pruning_mode == "off"
+    assert p1.tool_allowlist == []
+    assert p1.tool_denylist == []
+    assert p1.tool_allowlist is not p2.tool_allowlist
+    assert p1.tool_denylist is not p2.tool_denylist
+
+    custom = GuardrailPolicy(
+        failover_on_overload=False,
+        tool_result_compaction_mode="compact",
+        tool_result_max_chars=500,
+        tool_result_injection_mode="sanitize",
+        max_cache_write_tokens_per_window=10_000,
+        cache_write_window_seconds=30,
+        cache_write_enforcement_mode="trip",
+        schema_pruning_mode="allowlist",
+        tool_allowlist=["read_file"],
+        tool_denylist=["bash"],
+    )
+    assert custom.tool_result_compaction_mode == "compact"
+    assert custom.cache_write_enforcement_mode == "trip"
+    assert custom.schema_pruning_mode == "allowlist"
+
+    for bad_kwargs in (
+        {"tool_result_compaction_mode": "invalid"},
+        {"tool_result_max_chars": 499},
+        {"tool_result_max_chars": 500_001},
+        {"tool_result_injection_mode": "block"},
+        {"max_cache_write_tokens_per_window": 9_999},
+        {"max_cache_write_tokens_per_window": 500_000_001},
+        {"cache_write_window_seconds": 29},
+        {"cache_write_window_seconds": 86_401},
+        {"cache_write_enforcement_mode": "block"},
+        {"schema_pruning_mode": "strict"},
+    ):
+        with pytest.raises(ValidationError):
+            GuardrailPolicy(**bad_kwargs)

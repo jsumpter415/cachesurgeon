@@ -703,7 +703,9 @@ def test_responses_stream_release_gate_matrix(
             )
     elif mode == "audit":
         assert guard.report.inspected_count == 2
-        assert guard.report.blocked_count == 1
+        assert guard.report.blocked_count == 0
+        assert guard.report.audited_count == 1
+        assert guard.report.audited[0].tool_name == blocked_name
         assert "".join(emitted) == "".join(lines)
         for view in (reconstructed, terminal_output):
             names = [it.get("name") for it in view if it.get("type") in ("function_call", "custom_tool_call")]

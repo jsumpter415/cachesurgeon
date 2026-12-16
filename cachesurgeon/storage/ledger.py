@@ -763,6 +763,51 @@ class TelemetryLedger:
                 if float(r["total_usd"] or 0.0) > 0.0
             }
 
+    def recent_cache_write_events(
+        self,
+        window_seconds: int = 300,
+        limit: int = 4096,
+    ) -> dict[str, list[tuple[float, int]]]:
+        """Returns recent non-demo cache-write (ts, tokens) events grouped by budget principal for restart hydration."""
+        window = max(1, int(window_seconds))
+        row_limit = max(1, int(limit))
+        cutoff = time.time() - window
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT budget_session, session_id, created_at, cache_creation_tokens
+                FROM requests
+                WHERE is_demo = 0
+                  AND cache_creation_tokens > 0
+                  AND ((julianday(created_at) - 2440587.5) * 86400.0) >= ?
+                ORDER BY julianday(created_at) DESC, id DESC
+                LIMIT ?
+                """,
+                (cutoff - 0.002, row_limit),
+            ).fetchall()
+
+        grouped: dict[str, list[tuple[float, int]]] = {}
+        for row in reversed(rows):
+            tokens = int(row["cache_creation_tokens"] or 0)
+            if tokens <= 0:
+                continue
+            raw_created = row["created_at"]
+            try:
+                dt = datetime.fromisoformat(str(raw_created))
+            except (TypeError, ValueError):
+                continue
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ts = dt.timestamp()
+            if ts < cutoff:
+                continue
+            principal = str(row["budget_session"] or row["session_id"] or "default")
+            grouped.setdefault(principal, []).append((ts, tokens))
+
+        for items in grouped.values():
+            items.sort(key=lambda item: item[0])
+        return grouped
+
     # --- Sentinel Persistence & Team Attribution ---
 
     def upsert_tool_pin(
@@ -1022,13 +1067,14 @@ class TelemetryLedger:
             out.append(item)
         return out
 
-    def seat_repo_attribution(self, days: int = 30) -> dict[str, Any]:
+    def seat_repo_attribution(self, days: int = 30, include_demo: bool = True) -> dict[str, Any]:
         """Aggregates spend, cache hit rate, loops, and security incidents by seat and repo."""
         window_days = max(1, int(days))
         cutoff = (datetime.now(timezone.utc) - timedelta(days=window_days)).isoformat()
+        demo_filter = "" if include_demo else " AND is_demo = 0"
         with self._lock, self._connect() as conn:
             seat_rows = conn.execute(
-                """
+                f"""
                 SELECT
                     seat_id,
                     COUNT(*) AS requests,
@@ -1038,23 +1084,23 @@ class TelemetryLedger:
                     COALESCE(SUM(saved_usd), 0.0) AS saved_usd,
                     COALESCE(SUM(CASE WHEN breaker_action IN ('pivot', 'trip') THEN 1 ELSE 0 END), 0) AS loops
                 FROM requests
-                WHERE created_at >= ?
+                WHERE created_at >= ?{demo_filter}
                 GROUP BY seat_id
                 ORDER BY actual_cost_usd DESC, requests DESC
                 """,
                 (cutoff,),
             ).fetchall()
             seat_inc_rows = conn.execute(
-                "SELECT seat_id, COUNT(*) AS c FROM incidents WHERE created_at >= ? GROUP BY seat_id",
+                f"SELECT seat_id, COUNT(*) AS c FROM incidents WHERE created_at >= ?{demo_filter} GROUP BY seat_id",
                 (cutoff,),
             ).fetchall()
             seat_find_rows = conn.execute(
-                "SELECT seat_id, COUNT(*) AS c FROM sentinel_findings WHERE created_at >= ? GROUP BY seat_id",
+                f"SELECT seat_id, COUNT(*) AS c FROM sentinel_findings WHERE created_at >= ?{demo_filter} GROUP BY seat_id",
                 (cutoff,),
             ).fetchall()
 
             repo_rows = conn.execute(
-                """
+                f"""
                 SELECT
                     repo,
                     COUNT(*) AS requests,
@@ -1064,18 +1110,18 @@ class TelemetryLedger:
                     COALESCE(SUM(saved_usd), 0.0) AS saved_usd,
                     COALESCE(SUM(CASE WHEN breaker_action IN ('pivot', 'trip') THEN 1 ELSE 0 END), 0) AS loops
                 FROM requests
-                WHERE created_at >= ?
+                WHERE created_at >= ?{demo_filter}
                 GROUP BY repo
                 ORDER BY actual_cost_usd DESC, requests DESC
                 """,
                 (cutoff,),
             ).fetchall()
             repo_inc_rows = conn.execute(
-                "SELECT repo, COUNT(*) AS c FROM incidents WHERE created_at >= ? GROUP BY repo",
+                f"SELECT repo, COUNT(*) AS c FROM incidents WHERE created_at >= ?{demo_filter} GROUP BY repo",
                 (cutoff,),
             ).fetchall()
             repo_find_rows = conn.execute(
-                "SELECT repo, COUNT(*) AS c FROM sentinel_findings WHERE created_at >= ? GROUP BY repo",
+                f"SELECT repo, COUNT(*) AS c FROM sentinel_findings WHERE created_at >= ?{demo_filter} GROUP BY repo",
                 (cutoff,),
             ).fetchall()
 

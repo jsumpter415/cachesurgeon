@@ -1,6 +1,6 @@
 # 5-Minute Rollout Guide for a 20-Person Engineering Team
 
-Deploy **CacheSurgeon `v0.3.0`** once in your VPC, Render, Fly.io, or internal Docker host—zero Postgres, zero Redis, zero external cloud phone-home—and protect your engineering team's OpenAI Chat Completions and Responses (`/v1/chat/completions`, `/v1/responses`), Anthropic Messages (`/v1/messages`), and `ollama:<model>` agent clients.
+Deploy **CacheSurgeon `v0.4.0`** once in your VPC, Render, Fly.io, or internal Docker host—zero Postgres, zero Redis, zero external cloud phone-home—and protect your engineering team's OpenAI Chat Completions and Responses (`/v1/chat/completions`, `/v1/responses`), Anthropic Messages (`/v1/messages`), and `ollama:<model>` agent clients.
 
 ---
 

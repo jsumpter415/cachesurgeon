@@ -123,7 +123,7 @@
         </section>
 
         <aside class="breaker-column" aria-label="Guardrail Breakers and Incident Audit">
-          <form class="panel breaker-form" id="policy-form">
+          <form class="panel breaker-form" id="policy-form" novalidate>
             <div class="panel-head">
               <div>
                 <h2 class="panel-title">Guardrail Breaker Panel</h2>
@@ -147,8 +147,13 @@
               <input type="checkbox" id="pol-ttl" checked>
             </label>
 
+            <label class="toggle-row">
+              <span>Failover on HTTP 529 / 503 Overload</span>
+              <input type="checkbox" id="pol-overload" checked>
+            </label>
+
             <label class="field-row">
-              <span>Secret &amp; PII Egress Vault</span>
+              <span>Secret &amp; PII Egress Vault (Vault + PII Redact)</span>
               <select id="pol-vault" class="control-input">
                 <option value="reversible">Reversible Vault (Scrub + Re-hydrate)</option>
                 <option value="redact">Strict Permanent Redaction</option>
@@ -195,6 +200,78 @@
               </select>
             </label>
 
+            <label class="field-row">
+              <span>Tool-Result Compaction</span>
+              <select id="pol-tr-compact" class="control-input">
+                <option value="off">Disabled</option>
+                <option value="audit" selected>Audit Oversized Tool Results</option>
+                <option value="compact">Compact Oversized Results</option>
+              </select>
+            </label>
+
+            <div class="two-up">
+              <label class="field-row">
+                <span>Tool-Result Max Chars</span>
+                <input type="number" id="pol-tr-maxchars" class="control-input" min="500" max="500000" value="16000">
+              </label>
+              <label class="field-row">
+                <span>Tool-Result Injection</span>
+                <select id="pol-tr-inject" class="control-input">
+                  <option value="off">Disabled</option>
+                  <option value="audit" selected>Audit Only</option>
+                  <option value="sanitize">Sanitize</option>
+                </select>
+              </label>
+            </div>
+
+            <details id="pol-advanced-details">
+              <summary class="toggle-row">
+                <span>Advanced Tool Schema Pruning &amp; Cache-Write Caps</span>
+                <span class="status-tag" aria-hidden="true">MORE</span>
+              </summary>
+              <div style="display:flex;flex-direction:column;gap:var(--space-3);margin-top:var(--space-3);">
+                <label class="field-row">
+                  <span>Cache-Write Cap Enforcement</span>
+                  <select id="pol-cw-mode" class="control-input">
+                    <option value="off">Disabled</option>
+                    <option value="warn" selected>Warn on Cap Exceeded</option>
+                    <option value="trip">Hard Trip (HTTP 429 Stop)</option>
+                  </select>
+                </label>
+
+                <div class="two-up">
+                  <label class="field-row">
+                    <span>Cache-Write Token Cap</span>
+                    <input type="number" id="pol-cw-max" class="control-input" min="10000" max="500000000" value="2000000">
+                  </label>
+                  <label class="field-row">
+                    <span>Cache-Write Window (s)</span>
+                    <input type="number" id="pol-cw-win" class="control-input" min="30" max="86400" value="300">
+                  </label>
+                </div>
+
+                <label class="field-row">
+                  <span>Tool Schema Pruning Mode</span>
+                  <select id="pol-schema-prune" class="control-input">
+                    <option value="off" selected>Disabled (Keep All Tools)</option>
+                    <option value="allowlist">Allowlist Only</option>
+                    <option value="denylist">Denylist Strip</option>
+                  </select>
+                </label>
+
+                <label class="field-row">
+                  <span>Tool Allowlist (comma-separated)</span>
+                  <input type="text" id="pol-allowlist" class="control-input" placeholder="e.g. read_file, edit_file, run_tests">
+                </label>
+
+                <label class="field-row">
+                  <span>Tool Denylist (comma-separated)</span>
+                  <input type="text" id="pol-denylist" class="control-input" placeholder="e.g. exec_shell, drop_table">
+                </label>
+              </div>
+            </details>
+
+            <p class="panel-sub" id="policy-feedback" role="status" aria-live="polite"></p>
             <button type="submit" class="btn btn-primary btn-full">Apply Breaker Policy</button>
           </form>
 
@@ -275,10 +352,10 @@
                 <table class="telemetry-table sentinel-table">
                   <thead>
                     <tr>
-                      <th>Tool &amp; Pin</th>
-                      <th>Status</th>
-                      <th>Tax &amp; Usage</th>
-                      <th>Actions</th>
+                      <th scope="col">Tool &amp; Pin</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Tax &amp; Usage</th>
+                      <th scope="col">Actions</th>
                     </tr>
                   </thead>
                   <tbody id="sentinel-pins-body">

@@ -260,3 +260,82 @@ def test_offline_agent_exposure_scanner_and_cli(tmp_path: Path, capsys) -> None:
     assert html_file.is_file()
     out_json = json.loads(capsys.readouterr().out)
     assert out_json["grade"] in ("D", "F")
+
+
+def test_blackbox_v040_downgrade_rejection_and_injection_hardening(tmp_path: Path) -> None:
+    ledger = TelemetryLedger(tmp_path / "bb_v040.db")
+    verifier = SentinelVerifier(data_dir=tmp_path, ledger=ledger)
+    tm = PolicyTimeMachine(ledger)
+    ap = BlackBoxAutopilot(ledger, verifier)
+
+    hardened = GuardrailPolicy(
+        tool_result_injection_mode="sanitize",
+        cache_write_enforcement_mode="trip",
+        failover_on_overload=True,
+    )
+    for patch in (
+        {"tool_result_injection_mode": "audit"},
+        {"tool_result_injection_mode": "off"},
+        {"cache_write_enforcement_mode": "warn"},
+        {"cache_write_enforcement_mode": "off"},
+        {"failover_on_overload": False},
+    ):
+        cand = GuardrailPolicy(**{**hardened.model_dump(), **patch})
+        diff = tm.simulate_blast_radius(hardened, cand)
+        assert diff.safe_to_auto_apply is False, f"Expected {patch} downgrade to be rejected"
+        cycle = ap.run_cycle(hardened, candidate_policy=cand, apply_callback=lambda _p: None)
+        assert cycle["applied"] is False
+        assert cycle["action"] == "rejected_safety_gate"
+
+    # Without injection findings, synthesize_candidate keeps default tool_result_injection_mode="audit"
+    idle_default = GuardrailPolicy()
+    assert ap.synthesize_candidate(idle_default).tool_result_injection_mode == "audit"
+
+    # With injection findings in ledger, autopilot evaluates and auto-hardens to "sanitize"
+    ledger.record_sentinel_finding(
+        {
+            "session_id": "s-inj",
+            "kind": "tool_result_injection_detected",
+            "severity": "high",
+            "tool_name": "call_1",
+            "summary": "Detected indirect injection",
+        }
+    )
+    applied: list[GuardrailPolicy] = []
+    inj_cycle = ap.run_cycle(idle_default, apply_callback=applied.append)
+    assert inj_cycle["applied"] is True
+    assert inj_cycle["action"] == "auto_hardened"
+    assert applied[-1].tool_result_injection_mode == "sanitize"
+
+
+def test_cli_seats_validation_and_leaf_data_dir_options(tmp_path: Path, capsys) -> None:
+    import pytest
+
+    # scan --seats < 1 must fail with parser.error (SystemExit(2))
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["scan", "--path", str(tmp_path), "--no-home", "--seats", "0"])
+    assert exc_info.value.code == 2
+
+    # spend pending / spend assign accept --data-dir on the leaf subcommand
+    data_dir = tmp_path / "cli_data"
+    TelemetryLedger(data_dir / "cachesurgeon.db")
+    assert cli_main(["spend", "pending", "--data-dir", str(data_dir)]) == 0
+    pending_out = json.loads(capsys.readouterr().out)
+    assert pending_out == []
+
+    # spend assign returns 1 cleanly when owner key env is missing, proving --data-dir parsed
+    rc_assign = cli_main(
+        [
+            "spend",
+            "assign",
+            "--data-dir",
+            str(data_dir),
+            "--session",
+            "legacy-sess",
+            "--owner-key-env",
+            "MISSING_OWNER_KEY_ENV",
+            "--request-id",
+            "1",
+        ]
+    )
+    assert rc_assign == 1

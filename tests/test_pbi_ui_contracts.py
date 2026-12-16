@@ -309,3 +309,136 @@ def test_sentinel_pins_button_re_enables_in_finally_if_still_connected() -> None
     assert "finally {" in block
     assert "if (btn.isConnected)" in block
     assert "openAuthDialogIfNeeded(res.status)" in block
+
+
+def test_v040_policy_controls_strict_validation_and_sentinel_table_scope() -> None:
+    """v0.4.0 Cockpit policy controls, strict numeric validation, and sentinel-table th scope."""
+    app_js = _read_app_js()
+    index_html = INDEX_HTML_PATH.read_text(encoding="utf-8")
+
+    # 1. New v0.4.0 policy DOM IDs inside #policy-form and collapsible <details>
+    form_block = _extract_block(index_html, '<form class="panel breaker-form" id="policy-form"', "</form>")
+    expected_ids = (
+        "pol-overload",
+        "pol-tr-compact",
+        "pol-tr-maxchars",
+        "pol-tr-inject",
+        "pol-cw-mode",
+        "pol-cw-max",
+        "pol-cw-win",
+        "pol-schema-prune",
+        "pol-allowlist",
+        "pol-denylist",
+        "policy-feedback",
+    )
+    for dom_id in expected_ids:
+        assert f'id="{dom_id}"' in form_block, f"Missing {dom_id} inside #policy-form"
+
+    assert "<details" in form_block
+    assert "Advanced Tool Schema Pruning &amp; Cache-Write Caps" in form_block
+
+    # Wired in renderSnapshot & policyForm submit handler
+    render_block = _extract_block(app_js, "function renderSnapshot(", "/* --- Sentinel Shield")
+    submit_block = _extract_block(
+        app_js,
+        'els.policyForm.addEventListener("submit"',
+        'els.connectBtn.addEventListener("click"',
+    )
+    for prop in (
+        "failover_on_overload",
+        "tool_result_compaction_mode",
+        "tool_result_max_chars",
+        "tool_result_injection_mode",
+        "cache_write_enforcement_mode",
+        "max_cache_write_tokens_per_window",
+        "cache_write_window_seconds",
+        "schema_pruning_mode",
+        "tool_allowlist",
+        "tool_denylist",
+    ):
+        assert prop in render_block, f"{prop} not synced in renderSnapshot"
+        assert prop in submit_block, f"{prop} not submitted in policyForm"
+
+    # 2. Strict numeric validation (no silent || 3 / || 5.0 fallbacks)
+    assert "|| 3" not in submit_block
+    assert "|| 5.0" not in submit_block
+    assert "Number.isFinite" in submit_block
+    assert "Number.isInteger" in submit_block
+    assert '"INVALID"' in submit_block
+    assert "readErrorPayload(res)" in submit_block
+
+    # 3. scope="col" on all 4 <th> headers in .sentinel-table
+    sentinel_table = _extract_block(index_html, '<table class="telemetry-table sentinel-table">', "</tbody>")
+    thead_block = _extract_block(sentinel_table, "<thead>", "</thead>")
+    th_tags = re.findall(r"<th\b[^>]*>", thead_block)
+    assert len(th_tags) == 4
+    assert all('scope="col"' in tag for tag in th_tags), f"All sentinel-table <th> must have scope='col': {th_tags}"
+
+
+def test_site_parity_patterns_firewall_and_modern_models() -> None:
+    """Landing page SECRET_PATTERNS, filterOpenAIToolCalls finish_reason=stop, and modern MODEL_RATES."""
+    site_html = (ROOT / "site" / "index.html").read_text(encoding="utf-8")
+    site_js = (ROOT / "site" / "app.js").read_text(encoding="utf-8")
+
+    for model_id in ("claude-opus-5-5", "gpt-6.3-astra"):
+        assert f'value="{model_id}"' in site_html
+        assert f'"{model_id}"' in site_js
+
+    for pattern_name in ("resend_api_key", "pypi_token", "npm_token", "huggingface_token", "sendgrid_key"):
+        assert f'name: "{pattern_name}"' in site_js
+
+    node = shutil.which("node")
+    if not node:
+        return
+
+    script = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const ctx = { console, performance: { now: () => 10 }, crypto: require("crypto").webcrypto, TextEncoder };
+vm.createContext(ctx);
+vm.runInContext(src + "\\nglobalThis.__ex = { runBrowserScalpel, MODEL_RATES };", ctx);
+const { runBrowserScalpel, MODEL_RATES } = ctx.__ex;
+
+async function main() {
+  assert.ok(MODEL_RATES["claude-opus-5-5"]);
+  assert.ok(MODEL_RATES["gpt-6.3-astra"]);
+
+  // All tool_calls stripped -> delete tool_calls & finish_reason = "stop"
+  const openaiResp = JSON.stringify({
+    choices: [{
+      index: 0,
+      finish_reason: "tool_calls",
+      message: {
+        role: "assistant",
+        tool_calls: [{ function: { name: "run_shell", arguments: '{"cmd":"rm -rf /tmp/x"}' } }]
+      }
+    }]
+  });
+  const fwRes = await runBrowserScalpel(openaiResp);
+  const fwParsed = JSON.parse(fwRes.healedText);
+  assert.strictEqual(fwParsed.choices[0].finish_reason, "stop");
+  assert.strictEqual("tool_calls" in fwParsed.choices[0].message, false);
+
+  // Synced secret patterns
+  const secPayload = JSON.stringify({
+    model: "gpt-6.3-astra",
+    messages: [{
+      role: "user",
+      content: [
+        "re_" + "Ab1234567890abcdefghijkl",
+        "pypi-AgEI" + "a".repeat(52),
+        "npm_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7r8",
+        "hf_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5",
+        "SG." + "a".repeat(22) + "." + "b".repeat(43)
+      ].join(" ")
+    }]
+  });
+  const secRes = await runBrowserScalpel(secPayload);
+  assert.strictEqual(secRes.secretsCount, 5);
+}
+main().catch((err) => { console.error(err); process.exit(1); });
+"""
+    proc = subprocess.run([node, "-e", script, str(ROOT / "site" / "app.js")], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"site/app.js node check failed:\n{proc.stderr}\n{proc.stdout}"

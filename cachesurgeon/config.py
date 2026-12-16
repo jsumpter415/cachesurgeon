@@ -16,6 +16,10 @@ CascadeMode = Literal["off", "same_family", "auto", "local_fallback"]
 RugPullMode = Literal["off", "audit", "quarantine"]
 ProvenanceMode = Literal["off", "audit", "block"]
 GovernanceProfile = Literal["standard", "regulated_enterprise", "authorized_security_research"]
+ToolResultCompactionMode = Literal["off", "audit", "compact"]
+ToolResultInjectionMode = Literal["off", "audit", "sanitize"]
+CacheWriteEnforcementMode = Literal["off", "warn", "trip"]
+SchemaPruningMode = Literal["off", "allowlist", "denylist"]
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,7 @@ class ModelPrice:
 
 MODEL_PRICING: dict[str, ModelPrice] = {
     # OpenAI — active GPT-6 & GPT-5 families (verified Nov 2026)
+    "gpt-6.3-astra": ModelPrice(8.00, 0.40, 40.00),
     "gpt-6.2-astra": ModelPrice(8.00, 0.40, 40.00),
     "gpt-6.2-sol": ModelPrice(2.00, 0.10, 10.00),
     "gpt-6-astra": ModelPrice(10.00, 1.00, 50.00),
@@ -223,6 +228,16 @@ class GuardrailPolicy(BaseModel):
     governance_profile: GovernanceProfile = "standard"
     failover_on_refusal: bool = True
     refusal_fallback_model: str = ""
+    failover_on_overload: bool = True
+    tool_result_compaction_mode: ToolResultCompactionMode = "audit"
+    tool_result_max_chars: int = Field(default=16_000, ge=500, le=500_000)
+    tool_result_injection_mode: ToolResultInjectionMode = "audit"
+    max_cache_write_tokens_per_window: int = Field(default=2_000_000, ge=10_000, le=500_000_000)
+    cache_write_window_seconds: int = Field(default=300, ge=30, le=86_400)
+    cache_write_enforcement_mode: CacheWriteEnforcementMode = "warn"
+    schema_pruning_mode: SchemaPruningMode = "off"
+    tool_allowlist: list[str] = Field(default_factory=list)
+    tool_denylist: list[str] = Field(default_factory=list)
     autopilot_enabled: bool = False
 
 

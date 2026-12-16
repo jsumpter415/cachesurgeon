@@ -26,11 +26,16 @@ class BlockedToolCall:
 @dataclass
 class ToolFirewallReport:
     blocked: list[BlockedToolCall] = field(default_factory=list)
+    audited: list[BlockedToolCall] = field(default_factory=list)
     inspected_count: int = 0
 
     @property
     def blocked_count(self) -> int:
         return len(self.blocked)
+
+    @property
+    def audited_count(self) -> int:
+        return len(self.audited)
 
 
 DANGEROUS_TOOL_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
@@ -109,6 +114,28 @@ def _detect_eol(lines: list[str]) -> str:
     return ""
 
 
+def _record_firewall_hit(
+    report: ToolFirewallReport,
+    *,
+    name: str,
+    rule: str,
+    severity: str,
+    args_str: str,
+    should_block: bool,
+) -> None:
+    """Records a firewall hit into blocked or audited without conflating audit observations with blocks."""
+    entry = BlockedToolCall(
+        tool_name=name,
+        rule=rule,
+        severity=severity,
+        preview=args_str[:160],
+    )
+    if should_block:
+        report.blocked.append(entry)
+    else:
+        report.audited.append(entry)
+
+
 class ToolCallFirewall:
     """Intercepts and blocks dangerous model-generated tool/MCP invocations in flight."""
 
@@ -174,8 +201,7 @@ class ToolCallFirewall:
             return response_json, ToolFirewallReport()
 
         out = copy.deepcopy(response_json)
-        blocked: list[BlockedToolCall] = []
-        inspected = 0
+        report = ToolFirewallReport()
 
         if provider == "anthropic":
             content = out.get("content")
@@ -183,20 +209,20 @@ class ToolCallFirewall:
                 new_content = []
                 for block in content:
                     if isinstance(block, dict) and block.get("type") == "tool_use":
-                        inspected += 1
+                        report.inspected_count += 1
                         name = str(block.get("name", ""))
                         args_str = json.dumps(block.get("input", {}), ensure_ascii=False)
                         inspect_args = rehydrate_fn(args_str) if rehydrate_fn is not None else args_str
                         hit = self._inspect_with_enforcement(name, inspect_args, extra_inspector=extra_inspector, mode=mode, extra_inspector_mode=extra_inspector_mode)
                         if hit:
                             rule, sev, should_block = hit
-                            blocked.append(
-                                BlockedToolCall(
-                                    tool_name=name,
-                                    rule=rule,
-                                    severity=sev,
-                                    preview=args_str[:160],
-                                )
+                            _record_firewall_hit(
+                                report,
+                                name=name,
+                                rule=rule,
+                                severity=sev,
+                                args_str=args_str,
+                                should_block=should_block,
                             )
                             if should_block:
                                 new_content.append(
@@ -207,13 +233,13 @@ class ToolCallFirewall:
                                 )
                                 continue
                     new_content.append(block)
-                if blocked:
+                if report.blocked:
                     out["content"] = new_content
                     if out.get("stop_reason") == "tool_use" and not any(
                         isinstance(b, dict) and b.get("type") == "tool_use" for b in new_content
                     ):
                         out["stop_reason"] = "end_turn"
-            return out, ToolFirewallReport(blocked=blocked, inspected_count=inspected)
+            return out, report
 
         if api_style == "responses" or ("output" in out and "choices" not in out):
             output_items = out.get("output")
@@ -221,31 +247,31 @@ class ToolCallFirewall:
                 new_output: list[Any] = []
                 for item in output_items:
                     if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
-                        inspected += 1
+                        report.inspected_count += 1
                         name = str(item.get("name", ""))
                         args_str = _extract_responses_item_args(item)
                         inspect_args = rehydrate_fn(args_str) if rehydrate_fn is not None else args_str
                         hit = self._inspect_with_enforcement(name, inspect_args, extra_inspector=extra_inspector, mode=mode, extra_inspector_mode=extra_inspector_mode)
                         if hit:
                             rule, sev, should_block = hit
-                            blocked.append(
-                                BlockedToolCall(
-                                    tool_name=name,
-                                    rule=rule,
-                                    severity=sev,
-                                    preview=args_str[:160],
-                                )
+                            _record_firewall_hit(
+                                report,
+                                name=name,
+                                rule=rule,
+                                severity=sev,
+                                args_str=args_str,
+                                should_block=should_block,
                             )
                             if should_block:
-                                item_id = str(item.get("id") or item.get("call_id") or inspected)
+                                item_id = str(item.get("id") or item.get("call_id") or report.inspected_count)
                                 new_output.append(
                                     _make_responses_blocked_message_item(item_id, name, rule, sev)
                                 )
                                 continue
                     new_output.append(item)
-                if blocked:
+                if report.blocked:
                     out["output"] = new_output
-            return out, ToolFirewallReport(blocked=blocked, inspected_count=inspected)
+            return out, report
 
         # OpenAI / Ollama / compatible schema
         choices = out.get("choices")
@@ -260,7 +286,7 @@ class ToolCallFirewall:
                 kept_calls = []
                 blocked_notices = []
                 for tc in tool_calls:
-                    inspected += 1
+                    report.inspected_count += 1
                     fn = tc.get("function", {}) if isinstance(tc, dict) else {}
                     name = str(fn.get("name", ""))
                     args_str = _normalize_args_for_inspection(str(fn.get("arguments", "")))
@@ -268,13 +294,13 @@ class ToolCallFirewall:
                     hit = self._inspect_with_enforcement(name, inspect_args, extra_inspector=extra_inspector, mode=mode, extra_inspector_mode=extra_inspector_mode)
                     if hit:
                         rule, sev, should_block = hit
-                        blocked.append(
-                            BlockedToolCall(
-                                tool_name=name,
-                                rule=rule,
-                                severity=sev,
-                                preview=args_str[:160],
-                            )
+                        _record_firewall_hit(
+                            report,
+                            name=name,
+                            rule=rule,
+                            severity=sev,
+                            args_str=args_str,
+                            should_block=should_block,
                         )
                         if should_block:
                             blocked_notices.append(_format_blocked_notice(name, rule, sev))
@@ -290,7 +316,7 @@ class ToolCallFirewall:
                     existing = str(msg.get("content") or "")
                     msg["content"] = (existing + "\n" if existing else "") + "\n".join(blocked_notices)
 
-        return out, ToolFirewallReport(blocked=blocked, inspected_count=inspected)
+        return out, report
 
 
 class StreamToolCallGuard:
@@ -331,6 +357,7 @@ class StreamToolCallGuard:
         self._anthropic_partial_json: list[str] = []
         self._anthropic_buffer: list[str] = []
         self._anthropic_blocked_any: bool = False
+        self._anthropic_allowed_any: bool = False
 
         # OpenAI Chat Completions SSE state
         self._openai_buffering: bool = False
@@ -448,6 +475,7 @@ class StreamToolCallGuard:
                 if (
                     ev_type == "message_delta"
                     and self._anthropic_blocked_any
+                    and not self._anthropic_allowed_any
                 ):
                     delta = parsed.get("delta")
                     if isinstance(delta, dict) and delta.get("stop_reason") == "tool_use":
@@ -498,18 +526,20 @@ class StreamToolCallGuard:
             extra_inspector_mode=self._extra_inspector_mode,
         )
         if hit is None:
+            self._anthropic_allowed_any = True
             return buf
 
         rule, sev, should_block = hit
-        self._report.blocked.append(
-            BlockedToolCall(
-                tool_name=name,
-                rule=rule,
-                severity=sev,
-                preview=args_str[:160],
-            )
+        _record_firewall_hit(
+            self._report,
+            name=name,
+            rule=rule,
+            severity=sev,
+            args_str=args_str,
+            should_block=should_block,
         )
         if not should_block:
+            self._anthropic_allowed_any = True
             return buf
 
         self._anthropic_blocked_any = True
@@ -649,13 +679,13 @@ class StreamToolCallGuard:
             )
             if hit is not None:
                 rule, sev, should_block = hit
-                self._report.blocked.append(
-                    BlockedToolCall(
-                        tool_name=name,
-                        rule=rule,
-                        severity=sev,
-                        preview=args_str[:160],
-                    )
+                _record_firewall_hit(
+                    self._report,
+                    name=name,
+                    rule=rule,
+                    severity=sev,
+                    args_str=args_str,
+                    should_block=should_block,
                 )
                 if should_block:
                     blocked_notices.append(_format_blocked_notice(name, rule, sev))
@@ -747,13 +777,13 @@ class StreamToolCallGuard:
         replacement: dict[str, Any] | None = None
         if hit is not None:
             rule, sev, should_block = hit
-            self._report.blocked.append(
-                BlockedToolCall(
-                    tool_name=name,
-                    rule=rule,
-                    severity=sev,
-                    preview=args_str[:160],
-                )
+            _record_firewall_hit(
+                self._report,
+                name=name,
+                rule=rule,
+                severity=sev,
+                args_str=args_str,
+                should_block=should_block,
             )
             if should_block:
                 replacement = _make_responses_blocked_message_item(item_id, name, rule, sev)

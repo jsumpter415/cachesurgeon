@@ -103,3 +103,64 @@ def test_freeform_error_fields_do_not_enter_receipt(tmp_path):
     assert report["claims"]["outcome"] == "http_error"
     for field in ("provider_request_id", "error_type", "requested_model"):
         assert report["claims"][field] is None
+
+
+@pytest.mark.parametrize(
+    "model_id",
+    [
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-3-5-sonnet",
+        "claude-3-7-sonnet",
+        "claude-3-5-haiku",
+        "claude-3-5-sonnet-20241022",
+    ],
+)
+def test_provider_event_matches_bundled_and_legacy_claude_models_and_leaf_data_dir(
+    tmp_path, capsys, model_id
+):
+    from cachesurgeon.sentinel.provider_event import AnthropicEventObserver
+    from cachesurgeon.sentinel.verifier import SentinelVerifier
+    from cachesurgeon.storage.ledger import TelemetryLedger
+
+    ledger = TelemetryLedger(tmp_path / "cachesurgeon.db")
+    verifier = SentinelVerifier(data_dir=tmp_path, ledger=ledger)
+    body = json.dumps({"model": model_id, "messages": []}).encode("utf-8")
+    req = httpx.Request("POST", "https://api.anthropic.com/v1/messages", content=body)
+    resp = httpx.Response(
+        429,
+        headers={"request-id": "req_model_check"},
+        json={"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}},
+        request=req,
+    )
+    observer = AnthropicEventObserver(verifier=verifier, session_id="s-m", original_body=body, streamed=False)
+    observer.observe_http_error(resp)
+
+    assert cli.main(["sentinel", "provider-event", "--data-dir", str(tmp_path), "--request-id", "req_model_check"]) == 0
+    exported = json.loads(capsys.readouterr().out)
+    assert exported["claims"]["requested_model"] == model_id
+    assert exported["claims"]["request_json_changed"] is False
+
+
+def test_provider_event_handles_malformed_request_json_gracefully(tmp_path):
+    from cachesurgeon.sentinel.provider_event import AnthropicEventObserver
+    from cachesurgeon.sentinel.verifier import SentinelVerifier
+    from cachesurgeon.storage.ledger import TelemetryLedger
+
+    ledger = TelemetryLedger(tmp_path / "cachesurgeon.db")
+    verifier = SentinelVerifier(data_dir=tmp_path, ledger=ledger)
+    req = httpx.Request("POST", "https://api.anthropic.com/v1/messages", content=b"{bad-json")
+    resp = httpx.Response(
+        400,
+        headers={"request-id": "req_malformed"},
+        json={"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}},
+        request=req,
+    )
+    observer = AnthropicEventObserver(verifier=verifier, session_id="s-bad", original_body=b"{also-bad", streamed=False)
+    observer.observe_http_error(resp)
+
+    latest = ledger.latest_provider_event(tmp_path / "cachesurgeon.db", "req_malformed")
+    assert latest is not None
+    assert latest["claims"]["outcome"] == "http_error"
+    assert latest["claims"]["requested_model"] is None
+    assert latest["claims"]["request_json_changed"] is None

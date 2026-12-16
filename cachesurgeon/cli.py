@@ -155,8 +155,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     spend_p = sub.add_parser("spend", help="Reconcile legacy gateway spend locally.")
     spend_sub = spend_p.add_subparsers(dest="spend_cmd", required=True)
-    spend_sub.add_parser("pending", help="List unresolved charged request IDs as JSON.")
+    pending_p = spend_sub.add_parser("pending", help="List unresolved charged request IDs as JSON.")
+    pending_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
     assign_p = spend_sub.add_parser("assign", help="Assign verified request IDs to a configured proxy key.")
+    assign_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
     assign_p.add_argument("--session", required=True, help="Legacy session label from spend pending.")
     assign_p.add_argument("--owner-key-env", required=True, help="Environment variable holding the owner's proxy key.")
     assign_p.add_argument("--request-id", type=int, required=True, nargs="+", help="One or more charged request IDs.")
@@ -165,6 +167,7 @@ def build_parser() -> argparse.ArgumentParser:
     sent_sub = sent_p.add_subparsers(dest="sentinel_cmd")
 
     event_p = sent_sub.add_parser("provider-event", help="Export one signed Anthropic error or refusal observation.")
+    event_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
     event_p.add_argument("--request-id", help="Provider request ID. Defaults to the most recent observation.")
 
     audit_p = sent_sub.add_parser("audit", help="Print MCP Schema-Tax, Tool Pins, Attribution, and Fix Cards.")
@@ -224,12 +227,14 @@ def main(argv: list[str] | None = None) -> int:
         return run_benchmark(args)
 
     if args.command == "scan":
+        if int(args.seats) < 1:
+            parser.error("--seats must be >= 1")
         from cachesurgeon.sentinel.scanner import AgentExposureScanner
 
         report = AgentExposureScanner().scan(
             args.path,
             include_home=not args.no_home,
-            seats=max(1, int(args.seats)),
+            seats=int(args.seats),
         )
         if args.sarif is not None:
             args.sarif.parent.mkdir(parents=True, exist_ok=True)

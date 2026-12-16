@@ -367,9 +367,13 @@ class SecretVault:
             return payload, SecretRedactionReport()
 
         findings: list[SecretFinding] = []
-        raw_map = dict(self._raw_to_token.get(session_id, {})) if dry_run else None
-        tok_map = dict(self._token_to_raw.get(session_id, {})) if dry_run else None
-        counter = [self._counters.get(session_id, 0)] if dry_run else None
+        if dry_run:
+            with self._lock:
+                raw_map = dict(self._raw_to_token.get(session_id, {}))
+                tok_map = dict(self._token_to_raw.get(session_id, {}))
+                counter = [self._counters.get(session_id, 0)]
+        else:
+            raw_map = tok_map = counter = None
 
         def _walk(node: Any) -> Any:
             if isinstance(node, str):
@@ -416,14 +420,19 @@ class SecretVault:
 
         if mode == "redact" and not dry_run:
             # In permanent redaction mode, drop the reverse lookup so tokens cannot be re-hydrated
-            self._token_to_raw.pop(session_id, None)
+            with self._lock:
+                self._token_to_raw.pop(session_id, None)
 
         return (out if out is not None else dict(payload)), SecretRedactionReport(findings=findings)
 
     def rehydrate_text(self, text: str, session_id: str, *, json_escape: bool = False) -> str:
         """Restores opaque vault tokens back to original values when reversible mode is enabled."""
-        mapping = self._token_to_raw.get(session_id)
-        if not mapping or "__CS_" not in text:
+        if "__CS_" not in text:
+            return text
+        with self._lock:
+            raw_mapping = self._token_to_raw.get(session_id)
+            mapping = dict(raw_mapping) if raw_mapping else None
+        if not mapping:
             return text
 
         def _sub(match: re.Match[str]) -> str:
@@ -439,10 +448,11 @@ class SecretVault:
 
     def get_session_secrets(self, session_id: str) -> dict[str, str]:
         """Returns in-memory {token: raw_secret} map for Sentinel provenance inspection (never persisted)."""
-        raw_map = self._raw_to_token.get(session_id)
-        if not raw_map:
-            return {}
-        return {token: raw for raw, token in raw_map.items()}
+        with self._lock:
+            raw_map = self._raw_to_token.get(session_id)
+            if not raw_map:
+                return {}
+            return {token: raw for raw, token in raw_map.items()}
 
     def has_session_tokens(self, session_id: str) -> bool:
         """Returns True if the session has active reversible tokens in the vault."""

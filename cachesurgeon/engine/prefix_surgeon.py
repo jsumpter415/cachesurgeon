@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import copy
+import fnmatch
 import hashlib
 import json
 import re
 from collections import OrderedDict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,6 +30,95 @@ def _canonicalize(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_canonicalize(v) for v in obj]
     return obj
+
+
+def _extract_tool_name(tool: Any) -> str:
+    """Extracts the declared tool name across OpenAI Chat, Responses, and Anthropic schemas."""
+    if isinstance(tool, dict):
+        fn = tool.get("function")
+        if isinstance(fn, dict) and fn.get("name"):
+            return str(fn["name"]).strip()
+        if tool.get("name"):
+            return str(tool["name"]).strip()
+    return ""
+
+
+def _extract_protected_tool_names(
+    payload: dict[str, Any], provider: str, api_style: str | None = None
+) -> set[str]:
+    """Collects tool names referenced by tool_choice or active conversation history."""
+    protected: set[str] = set()
+    if not isinstance(payload, dict):
+        return protected
+
+    tool_choice = payload.get("tool_choice")
+    if isinstance(tool_choice, dict):
+        tc_type = tool_choice.get("type")
+        if tc_type in ("tool", "custom"):
+            name = str(tool_choice.get("name") or "").strip()
+            if name:
+                protected.add(name)
+        elif tc_type == "function":
+            fn = tool_choice.get("function")
+            if isinstance(fn, dict):
+                name = str(fn.get("name") or "").strip()
+                if name:
+                    protected.add(name)
+            name = str(tool_choice.get("name") or "").strip()
+            if name:
+                protected.add(name)
+        elif tc_type == "allowed_tools":
+            allowed = tool_choice.get("tools")
+            if isinstance(allowed, list):
+                for entry in allowed:
+                    if not isinstance(entry, dict):
+                        continue
+                    name = str(entry.get("name") or "").strip()
+                    if name:
+                        protected.add(name)
+                    fn = entry.get("function")
+                    if isinstance(fn, dict):
+                        fn_name = str(fn.get("name") or "").strip()
+                        if fn_name:
+                            protected.add(fn_name)
+
+    messages = payload.get("messages")
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            tool_calls = msg.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        name = str(fn.get("name") or "").strip()
+                        if name:
+                            protected.add(name)
+                    else:
+                        name = str(tc.get("name") or "").strip()
+                        if name:
+                            protected.add(name)
+            content = msg.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "tool_use":
+                        name = str(part.get("name") or "").strip()
+                        if name:
+                            protected.add(name)
+
+    if _is_responses_payload(payload, provider, api_style=api_style) or isinstance(payload.get("input"), list):
+        inp = payload.get("input")
+        if isinstance(inp, list):
+            for item in inp:
+                if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+                    name = str(item.get("name") or "").strip()
+                    if name:
+                        protected.add(name)
+
+    return protected
 
 
 def _tool_sort_key(tool: Any) -> str:
@@ -228,12 +319,19 @@ def _strip_volatile(text: str) -> tuple[str, list[str]]:
     return cleaned, relocated
 
 
+def _format_relocated_note(relocated: list[str]) -> str:
+    summary = "; ".join(relocated[:6])
+    if len(relocated) > 6:
+        summary += f"; ... (+{len(relocated) - 6} more relocated snippets)"
+    return f"\n[CacheSurgeon relocated dynamic metadata: {summary}]"
+
+
 def _append_relocated_to_last_user(
     messages: list[Any], relocated: list[str], *, content_part_type: str = "text"
 ) -> bool:
     if not relocated or not messages:
         return False
-    note = "\n[CacheSurgeon relocated dynamic metadata: " + "; ".join(relocated[:6]) + "]"
+    note = _format_relocated_note(relocated)
     for idx in range(len(messages) - 1, -1, -1):
         msg = messages[idx]
         if isinstance(msg, dict) and msg.get("role") == "user":
@@ -251,7 +349,7 @@ def _relocate_responses_input_tail(out: dict[str, Any], relocated: list[str]) ->
     """Relocates dynamic metadata only at the tail of Responses `input` to avoid mid-prefix cache busts."""
     if not relocated or "input" not in out:
         return False
-    note = "\n[CacheSurgeon relocated dynamic metadata: " + "; ".join(relocated[:6]) + "]"
+    note = _format_relocated_note(relocated)
     inp = out.get("input")
     if isinstance(inp, str):
         out["input"] = inp + note
@@ -275,6 +373,8 @@ class PrefixHealReport:
     cache_miss_prevented: bool = False
     raw_preview: str = ""
     healed_preview: str = ""
+    pruned_tools: list[str] = field(default_factory=list)
+    estimated_schema_tokens_pruned: int = 0
 
 
 def _count_anthropic_cache_breakpoints(payload: dict[str, Any]) -> int:
@@ -334,6 +434,9 @@ class PrefixSurgeon:
         inject_anthropic_cache_control: bool = True,
         api_style: str | None = None,
         record_history: bool = True,
+        schema_pruning_mode: str = "off",
+        tool_allowlist: Sequence[str] = (),
+        tool_denylist: Sequence[str] = (),
     ) -> tuple[dict[str, Any], PrefixHealReport]:
         is_responses = _is_responses_payload(payload, provider, api_style=api_style)
         raw_prefix = _extract_prefix_slice(payload, provider, api_style=api_style)
@@ -357,6 +460,49 @@ class PrefixSurgeon:
         out = copy.deepcopy(payload)
         fixes: list[str] = []
         relocated_all: list[str] = []
+        pruned_tools: list[str] = []
+        estimated_schema_tokens_pruned = 0
+
+        # 0. Optional MCP tool schema pruning (allowlist / denylist) with tool_choice & history protection
+        pruning_mode = (schema_pruning_mode or "off").strip().lower()
+        if pruning_mode in ("allowlist", "denylist") and isinstance(out.get("tools"), list) and out["tools"]:
+            allow_patterns = [str(p).strip() for p in (tool_allowlist or ()) if str(p).strip()]
+            deny_patterns = [str(p).strip() for p in (tool_denylist or ()) if str(p).strip()]
+            run_pruning = (pruning_mode == "allowlist" and bool(allow_patterns)) or (
+                pruning_mode == "denylist" and bool(deny_patterns)
+            )
+            if run_pruning:
+                protected = _extract_protected_tool_names(out, provider, api_style=api_style)
+                kept: list[Any] = []
+                dropped: list[Any] = []
+                dropped_names: list[str] = []
+                for tool in out["tools"]:
+                    name = _extract_tool_name(tool)
+                    is_protected = bool(name and name in protected)
+                    if pruning_mode == "allowlist":
+                        keep = is_protected or any(
+                            fnmatch.fnmatchcase(name, pat) for pat in allow_patterns
+                        )
+                    else:
+                        is_denied = any(fnmatch.fnmatchcase(name, pat) for pat in deny_patterns)
+                        keep = is_protected or not is_denied
+                    if keep:
+                        kept.append(tool)
+                    else:
+                        dropped.append(tool)
+                        if name:
+                            dropped_names.append(name)
+
+                if dropped:
+                    estimated_schema_tokens_pruned = sum(
+                        max(1, len(json.dumps(t, ensure_ascii=False)) // 4) for t in dropped
+                    )
+                    pruned_tools = sorted(dropped_names)
+                    fixes.append("pruned_mcp_tool_schemas")
+                    if kept:
+                        out["tools"] = kept
+                    else:
+                        out.pop("tools", None)
 
         # 1. Deterministic tool sorting + recursive schema key canonicalization
         tools = out.get("tools")
@@ -454,10 +600,11 @@ class PrefixSurgeon:
                     else:
                         fixes.append("stabilized_volatile_system_metadata")
                 else:
-                    fixes.append("relocated_volatile_system_metadata")
                     msgs = out.get("messages")
-                    if isinstance(msgs, list):
-                        _append_relocated_to_last_user(msgs, relocated_all)
+                    if isinstance(msgs, list) and _append_relocated_to_last_user(msgs, relocated_all):
+                        fixes.append("relocated_volatile_system_metadata")
+                    else:
+                        fixes.append("stabilized_volatile_system_metadata")
 
         # 3. Auto-inject Anthropic ephemeral cache_control breakpoints if missing (capped at 4 total)
         if provider == "anthropic" and inject_anthropic_cache_control:
@@ -517,4 +664,6 @@ class PrefixSurgeon:
             cache_miss_prevented=cache_miss_prevented,
             raw_preview=raw_json[:320],
             healed_preview=healed_json[:320],
+            pruned_tools=pruned_tools,
+            estimated_schema_tokens_pruned=estimated_schema_tokens_pruned,
         )

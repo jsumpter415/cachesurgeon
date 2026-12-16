@@ -34,12 +34,22 @@ _SECURITY_MODE_RANKS: dict[str, dict[str, int]] = {
     "provenance_guard_mode": {"off": 0, "audit": 1, "block": 2},
     "secret_vault_mode": {"off": 0, "redact": 1, "reversible": 1},
     "breaker_action": {"warn": 0, "pivot": 1, "trip": 2},
+    "tool_result_injection_mode": {"off": 0, "audit": 1, "sanitize": 2},
+    "cache_write_enforcement_mode": {"off": 0, "warn": 1, "trip": 2},
 }
 _SECURITY_BOOL_CONTROLS: tuple[str, ...] = (
     "sentinel_enabled",
     "circuit_breaker_enabled",
     "redact_pii",
     "failover_on_refusal",
+    "failover_on_overload",
+)
+_INJECTION_FINDING_KINDS: frozenset[str] = frozenset(
+    {
+        "tool_result_injection",
+        "tool_result_injection_detected",
+        "tool_result_injection_sanitized",
+    }
 )
 
 
@@ -289,6 +299,21 @@ class PolicyTimeMachine:
             threats_would_block += 1
             reasons.append("Enables refusal-resilient failover to prevent subagent crashes on upstream 400 halts.")
 
+        if not current_policy.failover_on_overload and candidate_policy.failover_on_overload:
+            threats_would_block += 1
+            reasons.append("Enables overload-resilient failover to prevent subagent crashes on upstream 529/503 overloads.")
+
+        if (
+            current_policy.tool_result_injection_mode != "sanitize"
+            and candidate_policy.tool_result_injection_mode == "sanitize"
+        ):
+            inj_events = sum(
+                1 for f in findings if str(f.get("kind") or "") in _INJECTION_FINDING_KINDS
+            )
+            if inj_events > 0:
+                threats_would_block += inj_events
+                reasons.append(f"Sanitizes {inj_events} indirect prompt injection findings in tool results.")
+
         # Turning off benign auto-repin on observed benign edits creates developer friction
         if current_policy.sentinel_auto_repin_benign and not candidate_policy.sentinel_auto_repin_benign:
             auto_repins = sum(1 for f in findings if str(f.get("kind") or "") == "rug_pull_auto_repinned")
@@ -351,8 +376,14 @@ class BlackBoxAutopilot:
             data["provenance_guard_mode"] = "block"
         if not data.get("failover_on_refusal"):
             data["failover_on_refusal"] = True
+        if not data.get("failover_on_overload"):
+            data["failover_on_overload"] = True
         if data.get("breaker_action") == "warn":
             data["breaker_action"] = "pivot"
+        if data.get("tool_result_injection_mode") != "sanitize":
+            findings = self._ledger.list_sentinel_findings(limit=500, include_demo=False)
+            if any(str(f.get("kind") or "") in _INJECTION_FINDING_KINDS for f in findings):
+                data["tool_result_injection_mode"] = "sanitize"
         return GuardrailPolicy(**data)
 
     def run_cycle(
