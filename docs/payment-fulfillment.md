@@ -13,6 +13,25 @@ the existing skip behavior. Renewal invoices retain subscription metadata parsin
 including the newer `parent.subscription_details.metadata` shape. Stripe must
 deliver snapshot events, not thin `v1.*` notifications, to this handler.
 
+A paid `subscription_update` invoice with explicit zeros for `total`,
+`amount_due` and `amount_paid` is an adjustment. It gets HTTP 200 without
+a new key or email. This includes a free mid-cycle tier switch. Review any
+required entitlement change separately. Paid plan changes, updates funded
+by account credit with a nonzero total, and fully discounted
+`subscription_cycle` renewals remain eligible.
+
+Set `tier`, `seats` and `valid_days` on the Checkout Session and subscription.
+For example, monthly Team uses `team`, `25` and `35`. Stripe subscription
+checkouts and renewal invoices with missing, conflicting or invalid plan
+metadata return HTTP 422 before issuance. Pro allows one seat and Team
+allows up to 25. Enterprise supports a custom positive seat count. Reconcile the paid order against the purchase record.
+Correcting a Payment Link does not rewrite a past event snapshot.
+
+Live Stripe orders require a buyer email and a production sender. An owner-only
+route or Resend test sender returns HTTP 503. Sandbox events can still use an
+owner alert. The optional owner BCC on a production sender includes the buyer's
+full key. Leave `CACHESURGEON_OWNER_EMAIL` empty when no copy is required.
+
 Before delivery, SQLite atomically retains one issued-license audit row and an
 encrypted fulfillment payload. It snapshots the license and non-secret delivery
 settings so a retry after a restart sends the same content. The vendor signing key
@@ -32,6 +51,13 @@ queue service. Simply removing an event claim on failure would lose the original
 license and would not address a crash after provider acceptance.
 
 ## Recovery limits
+
+- Before upgrading, review outstanding deliveries against Stripe. Reconcile
+  previously queued zero-total adjustments and owner-only live deliveries.
+  The new handler ignores those adjustments on replay, and a frozen owner-only
+  payload cannot be retried as a buyer delivery. A live retry with a different
+  buyer, tier, seat count or lifetime returns HTTP 503 for reconciliation.
+  Preserve the audit history.
 
 - Resend retains idempotency keys for 24 hours. After an uncertain delivery older
   than that, reconcile Resend records before resending. Automatic retries after
@@ -147,8 +173,12 @@ configuration changes. Subscribe the destination to
 `checkout.session.async_payment_succeeded` before enabling delayed payment methods.
 Check that Payment Links set metadata on both Checkout Sessions and subscriptions;
 Payment Link metadata alone does not establish renewal metadata propagation.
-Production delivery and renewals remain unverified here. The connected test covered
-the Pro monthly plan; the other plan combinations remain automated-test evidence.
+The connected Pro test above used the monthly plan. A separate December 21,
+2026 Team sandbox check observed a $299 checkout and one accelerated, manually
+paid $299 renewal. Disposable licenses received via a test email adapter
+activated for 25 seats and 35 days. This check did not exercise automatic
+collection or production Resend delivery. The end-of-period cancellation was
+scheduled. Offline keys retain their signed expiry independently of billing.
 
 References:
 

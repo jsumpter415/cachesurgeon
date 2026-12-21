@@ -41,7 +41,10 @@ from cachesurgeon.engine.tool_firewall import StreamToolCallGuard
 from cachesurgeon.engine.tool_result_surgeon import ToolResultSurgeon
 from cachesurgeon.licensing import DEFAULT_PUBLIC_KEY_B64, LicenseStatus, verify_license_key
 from cachesurgeon.licensing.billing import (
+    SubscriptionMetadataError,
+    can_deliver_to_buyer,
     fulfillment_cipher,
+    is_live_stripe_order,
     provision_from_webhook,
     send_license_email,
     verify_hmac_signature,
@@ -2590,9 +2593,15 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object.")
         event_id = str(event.get("id") or "").strip()
         event_type = str(event.get("type") or "").strip()
-        result = provision_from_webhook(event, cfg.vendor_private_key_b64)
+        try:
+            result = provision_from_webhook(event, cfg.vendor_private_key_b64)
+        except SubscriptionMetadataError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if result.get("ignored") or not result.get("provisioned"):
             return result
+        live_stripe = is_live_stripe_order(event)
+        if live_stripe and not can_deliver_to_buyer(cfg.email_from, result["customer_email"]):
+            raise HTTPException(status_code=503, detail="Live license delivery requires a buyer and production sender.")
         if (not cfg.resend_api_key
                 or ("onboarding@resend.dev" in cfg.email_from.lower() and not cfg.owner_email)
                 or not (result["customer_email"] or cfg.owner_email)):
@@ -2633,6 +2642,15 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         sent = False
         try:
             stored = json.loads(cipher.decrypt(record["payload_encrypted"].encode()))
+            # Never substitute a new key or send a stale one to a different live buyer.
+            if live_stripe:
+                queued = stored["result"]
+                sender = stored["delivery_settings"]["email_from"]
+                fields = ("customer_email", "tier", "seats", "valid_days")
+                if not can_deliver_to_buyer(sender, queued["customer_email"]) or any(
+                    queued[field] != result[field] for field in fields
+                ):
+                    raise HTTPException(status_code=503, detail="Stored live delivery requires reconciliation.")
             result = stored["result"]
             result["email_delivery"] = await send_license_email(
                 result, resend_api_key=cfg.resend_api_key,

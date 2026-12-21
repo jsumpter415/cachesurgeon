@@ -209,6 +209,11 @@ def test_captured_stripe_test_checkout_to_license_activation(billing, monkeypatc
         assert result["valid_days"] == 35
         assert sent_payloads[0]["to"] == ["cachesurgeon-test@example.com"]
         assert result["license_key"] in sent_payloads[0]["text"]
+        for part in ("text", "html"):
+            assert "License / Pro" in sent_payloads[0][part]
+            assert "Activate License Key" in sent_payloads[0][part]
+            assert "CACHESURGEON_LICENSE_KEY" in sent_payloads[0][part]
+            assert "running gateway only" in sent_payloads[0][part]
         activated = client.post("/api/license", json={"license_key": result["license_key"], "public_key_b64": public},
                                 headers={"Authorization": "Bearer test_admin"})
         assert activated.status_code == 200 and activated.json()["license"]["tier"] == "pro"
@@ -398,3 +403,111 @@ def test_invoice_delivery_requires_more_than_a_free_adjustment(
     with sqlite3.connect(cfg.db_path) as db:
         for table in ("issued_licenses", "billing_fulfillments"):
             assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == int(want_delivery)
+
+
+@pytest.mark.parametrize("event_kind", ["checkout", "renewal"])
+@pytest.mark.parametrize("field,bad_value", [
+    ("tier", ""), ("tier", "unknown"), ("valid_days", None), ("valid_days", "0"),
+    ("seats", "-1"), ("seats", "many"), ("seats", "26"), ("valid_days", "2147483647"),
+])
+def test_subscription_never_guesses_a_paid_entitlement(billing, monkeypatch, event_kind, field, bad_value):
+    cfg, _ = billing
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Incomplete plan metadata must not trigger delivery")
+
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", unexpected)
+    event = checkout(tier="team", seats="25")
+    metadata = event["data"]["object"]["metadata"]
+    if bad_value is None:
+        del metadata[field]
+    else:
+        metadata[field] = bad_value
+    if event_kind == "renewal":
+        event["type"] = "invoice.paid"
+        event["data"]["object"] = {
+            "id": "in_missing_metadata", "billing_reason": "subscription_cycle",
+            "customer_email": "buyer@example.com",
+            "parent": {"subscription_details": {"metadata": metadata}},
+        }
+    with TestClient(create_app(cfg)) as client:
+        response = post(client, cfg, event)
+        assert response.status_code == 422
+        assert "metadata" in response.json()["detail"]
+    with sqlite3.connect(cfg.db_path) as db:
+        assert db.execute("SELECT COUNT(*) FROM issued_licenses").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM billing_fulfillments").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("problem", ["sender", "buyer"])
+def test_live_checkout_requires_direct_delivery_before_queuing(billing, monkeypatch, problem):
+    cfg, _ = billing
+    cfg.owner_email = "operator@example.com"
+    event = checkout()
+    event["livemode"] = True
+    sender = cfg.email_from
+    if problem == "sender":
+        cfg.email_from = "CacheSurgeon <onboarding@resend.dev>"
+    else:
+        event["data"]["object"].pop("customer_details")
+        event["data"]["object"]["metadata"]["email"] = cfg.owner_email
+
+    deliveries = []
+
+    async def delivered(result, **kwargs):
+        deliveries.append(result["customer_email"])
+        return {"sent": True, "mode": "direct_buyer"}
+
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivered)
+    with TestClient(create_app(cfg)) as client:
+        assert post(client, cfg, event).status_code == 503
+        assert deliveries == []
+        with sqlite3.connect(cfg.db_path) as db:
+            assert db.execute("SELECT COUNT(*) FROM billing_fulfillments").fetchone()[0] == 0
+        cfg.email_from = sender
+        event["data"]["object"]["customer_details"] = {"email": "buyer@example.com"}
+        assert post(client, cfg, event).status_code == 200
+        assert post(client, cfg, event).json()["duplicate"] is True
+        assert deliveries == ["buyer@example.com"]
+
+
+@pytest.mark.parametrize("conflict", [
+    {"tier": "pro"}, {"seats": "26"}, {"valid_days": "2147483647"}, {},
+])
+def test_subscription_invoice_does_not_mix_or_guess_plan_fields(billing, monkeypatch, conflict):
+    cfg, _ = billing
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("Never issue a guessed subscription plan")
+
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", unexpected)
+    original = {"tier": "team", "seats": "25", "valid_days": "35"}
+    # Even without billing_reason, the subscription parent identifies the source.
+    details = {"metadata": original if conflict else {}, "subscription": "sub_example"}
+    event = {"id": "evt_invoice", "type": "invoice.paid", "data": {"object": {
+        "id": "in_test", "billing_reason": None, "customer_email": "buyer@example.com",
+        "metadata": conflict, "parent": {"subscription_details": details},
+    }}}
+    with TestClient(create_app(cfg)) as client:
+        assert post(client, cfg, event).status_code == 422
+
+
+def test_frozen_live_delivery_requires_reconciliation_on_buyer_change(billing, monkeypatch):
+    cfg, _ = billing
+    attempts = []
+
+    async def delivery(result, **kwargs):
+        attempts.append(result["customer_email"])
+        return {"sent": len(attempts) > 1, "mode": "direct_buyer"}
+
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivery)
+    event = checkout()
+    event["livemode"] = True
+    with TestClient(create_app(cfg)) as client:
+        assert post(client, cfg, event).status_code == 503
+        event["data"]["object"]["customer_details"]["email"] = "changed@example.com"
+        assert post(client, cfg, event).status_code == 503
+        assert attempts == ["buyer@example.com"]
+        event["data"]["object"]["customer_details"]["email"] = "buyer@example.com"
+        assert post(client, cfg, event).status_code == 200
+        assert attempts == ["buyer@example.com"] * 2
