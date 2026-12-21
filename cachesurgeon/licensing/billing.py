@@ -135,6 +135,22 @@ def provision_from_webhook(
             "reason": "Initial invoice already fulfilled by checkout.session.completed.",
         }
 
+    # A mid-cycle trial adjustment can generate a paid zero-total invoice.
+    # Keep discounted subscription cycles and paid plan changes eligible.
+    if (
+        event_type == "invoice.paid"
+        and data_obj.get("billing_reason") == "subscription_update"
+        and data_obj.get("amount_paid") == 0
+        and data_obj.get("amount_due") == 0
+        and data_obj.get("total") == 0
+    ):
+        return {
+            "provisioned": False,
+            "ignored": True,
+            "event_type": event_type,
+            "reason": "Zero-total subscription adjustment does not renew a license.",
+        }
+
     meta = _extract_metadata(event, data_obj)
 
     tier = str(meta.get("tier") or data_obj.get("tier") or "pro").strip().lower()

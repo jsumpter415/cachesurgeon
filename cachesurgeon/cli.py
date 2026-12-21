@@ -522,10 +522,11 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, sqlite3.Error, ValueError) as exc:
             return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
         live_only = bool(getattr(args, "live_only", False))
-        org_name = runtime.license.org if runtime.license.tier != "community" else settings.org_name
+        license_status = runtime.license
+        org_name = license_status.org if license_status.tier != "community" else settings.org_name
         html = render_executive_receipt_html(
             org_name=org_name,
-            tier=runtime.license.tier,
+            tier=license_status.tier,
             summary=runtime.ledger.summary(include_demo=not live_only),
             incidents=runtime.ledger.recent_incidents(25, include_demo=not live_only),
             scope="live" if live_only else "all",

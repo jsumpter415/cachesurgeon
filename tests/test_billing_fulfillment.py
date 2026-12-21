@@ -167,13 +167,16 @@ def test_resend_timeout_retries_with_identical_body_and_idempotency_key(billing,
     assert requests[0].headers["Idempotency-Key"] == requests[1].headers["Idempotency-Key"]
 
 
-def test_no_payment_required_checkout_is_preserved(billing, monkeypatch):
+@pytest.mark.parametrize("tier,seats", [("pro", "1"), ("team", "25")])
+def test_no_payment_required_checkout_is_preserved(billing, monkeypatch, tier, seats):
     cfg, _ = billing
     async def delivered(*args, **kwargs):
         return {"sent": True}
     monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivered)
     with TestClient(create_app(cfg)) as client:
-        assert post(client, cfg, checkout("no_payment_required")).status_code == 200
+        response = post(client, cfg, checkout("no_payment_required", tier=tier, seats=seats))
+        assert response.status_code == 200
+        assert response.json()["provisioned"] and response.json()["tier"] == tier
 
 
 def test_missing_email_config_is_retryable_without_claiming_event(billing):
@@ -347,3 +350,51 @@ def test_webhook_rejects_stale_timestamp_and_malformed_json_cleanly(billing) -> 
             headers={"Stripe-Signature": f"t={fresh_ts},v1={list_sig}"},
         )
         assert r_list.status_code == 400
+
+
+@pytest.mark.parametrize("reason,total,due,paid,want_delivery", [
+    ("subscription_update", 0, 0, 0, False),
+    ("subscription_update", 29900, 29900, 29900, True),
+    ("subscription_cycle", 29900, 29900, 29900, True),
+    ("subscription_cycle", 0, 0, 0, True),  # Fully discounted renewal.
+    ("subscription_update", 29900, 0, 0, True),  # Covered by account credit.
+    ("subscription_update", 0, 50, 50, True),  # Outstanding balance collected.
+    ("subscription_update", None, 0, 0, True),
+    ("subscription_update", 0, None, 0, True),
+    ("subscription_update", 0, 0, None, True),
+])
+def test_invoice_delivery_requires_more_than_a_free_adjustment(
+    billing, monkeypatch, reason, total, due, paid, want_delivery
+):
+    """Ignore only adjustment invoices with three explicit zeros, including on retry."""
+    cfg, _ = billing
+    deliveries = []
+
+    async def record_delivery(result, **kwargs):
+        deliveries.append(result["tier"])
+        return {"sent": True, "mode": "direct_buyer"}
+
+    monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", record_delivery)
+    amounts = {"amount_paid": paid, "amount_due": due, "total": total}
+    invoice = {
+        "id": "in_adjustment",
+        "billing_reason": reason,
+        "status": "paid",
+        "currency": "usd",
+        **{key: value for key, value in amounts.items() if value is not None},
+        "customer_email": "test@example.invalid",
+        "parent": {"subscription_details": {"metadata": {
+            "tier": "team", "seats": "25", "valid_days": "35",
+        }}},
+    }
+    event = {"id": "evt_adjustment", "type": "invoice.paid", "livemode": False, "data": {"object": invoice}}
+    with TestClient(create_app(cfg)) as client:
+        first = post(client, cfg, event)
+        repeat = post(client, cfg, event)
+        assert first.status_code == repeat.status_code == 200
+        assert deliveries == (["team"] if want_delivery else [])
+        assert first.json()["provisioned"] is want_delivery
+        assert repeat.json()["duplicate" if want_delivery else "ignored"]
+    with sqlite3.connect(cfg.db_path) as db:
+        for table in ("issued_licenses", "billing_fulfillments"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == int(want_delivery)
