@@ -137,14 +137,14 @@ def test_api_receipt_labels_simulated_mixed_and_live_scope(tmp_path: Path) -> No
         sim_receipt = client.get("/api/receipt")
         assert sim_receipt.status_code == 200
         assert "SIMULATED / DEMO DATA" in sim_receipt.text
-        assert "Simulated Spend Saved (Demo)" in sim_receipt.text
+        assert "Simulated Savings (Demo)" in sim_receipt.text
         assert "Print / Save Demo PDF (Not for Expense Approval)" in sim_receipt.text
         assert ">SIMULATED<" in sim_receipt.text
 
         live_empty_receipt = client.get("/api/receipt?scope=live")
         assert live_empty_receipt.status_code == 200
         assert "NO PROXIED TRAFFIC RECORDED YET" in live_empty_receipt.text
-        assert "No live non-demo traffic recorded yet." in live_empty_receipt.text
+        assert "No non-demo gateway traffic recorded yet." in live_empty_receipt.text
 
         _record_turn(app.state.runtime.ledger, is_demo=False, saved_usd=0.25)
         app.state.runtime.ledger.record_incident(
@@ -154,14 +154,22 @@ def test_api_receipt_labels_simulated_mixed_and_live_scope(tmp_path: Path) -> No
         mixed_receipt = client.get("/api/receipt")
         assert mixed_receipt.status_code == 200
         assert "MIXED TRAFFIC — INCLUDES SIMULATED DATA" in mixed_receipt.text
-        assert "Combined Spend Saved (Includes Demo)" in mixed_receipt.text
+        assert "Modeled Savings (Includes Demo)" in mixed_receipt.text
+        assert "Reconcile modeled USD amounts with provider invoices" in mixed_receipt.text
 
         live_receipt = client.get("/api/receipt?scope=live")
         assert live_receipt.status_code == 200
-        assert "VERIFIED LIVE PROXY TRAFFIC" in live_receipt.text
-        assert "Verified Spend Saved" in live_receipt.text
+        assert "RECORDED NON-DEMO GATEWAY TRAFFIC" in live_receipt.text
+        assert "Modeled Savings (USD)" in live_receipt.text
+        assert "local tests and mock providers" in live_receipt.text
+        assert "Reconcile modeled USD amounts with provider invoices" in live_receipt.text
+        assert ">Non-demo<" in live_receipt.text
         assert "Live tool firewall block" in live_receipt.text
         assert "SIMULATED / DEMO DATA" not in live_receipt.text
+        for receipt in (sim_receipt, live_empty_receipt, mixed_receipt, live_receipt):
+            assert "VERIFIED LIVE PROXY" not in receipt.text
+            assert "Verified Spend Saved" not in receipt.text
+            assert "current run-rate" not in receipt.text
 
 
 def test_prometheus_and_governance_attestation_exclude_demo_rows(tmp_path: Path) -> None:
@@ -203,7 +211,7 @@ def test_receipt_fallback_handles_demo_requests_without_traffic_source() -> None
         incidents=[],
     )
     assert "SIMULATED / DEMO DATA" in html
-    assert "Simulated Spend Saved (Demo)" in html
+    assert "Simulated Savings (Demo)" in html
     assert "print-color-adjust: exact" in html
 
 
@@ -221,7 +229,7 @@ def test_cli_receipt_live_only_and_nested_output_dir(tmp_path: Path) -> None:
     all_html = out_all.read_text(encoding="utf-8")
     live_html = out_live.read_text(encoding="utf-8")
     assert "MIXED TRAFFIC — INCLUDES SIMULATED DATA" in all_html
-    assert "VERIFIED LIVE PROXY TRAFFIC" in live_html
+    assert "RECORDED NON-DEMO GATEWAY TRAFFIC" in live_html
     assert "$0.1100" in live_html
 
 
@@ -239,8 +247,8 @@ def test_landing_page_parity_and_node_scalpel_behavior() -> None:
     assert f"(${gpt5.input_per_m:.2f} / ${gpt5.cached_input_per_m:.3f} cached per 1M)" in site_html
     # Pre-JS static calculator values match default formula (12 seats, 80 turns, 45K ctx, Sonnet 4)
     assert "$22,171" in site_html
-    assert "PAYBACK: 4.9 DAYS" in site_html
-    assert "6.2× monthly ROI" in site_html
+    assert "Monthly difference before fees" in site_html
+    assert 'id="out-team-fee" aria-live="polite">$299/mo' in site_html
 
     assert 'class="skip-link"' in site_html
     assert 'role="tablist"' in site_html
@@ -325,3 +333,59 @@ main().catch((err) => { console.error(err); process.exit(1); });
 """
     proc = subprocess.run([node, "-e", node_script, str(ROOT / "site" / "app.js")], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"site/app.js behavioral check failed:\n{proc.stderr}\n{proc.stdout}"
+
+
+def test_landing_estimate_seat_limit_export_and_quickstart() -> None:
+    """The cache scenarios do not measure paid uplift. Copied setup never runs a benchmark."""
+    html = (ROOT / "site" / "index.html").read_text(encoding="utf-8")
+    assert "eight billable Anthropic requests" in html
+    assert "ANTHROPIC_API_KEY" in html
+    for block in ("install-cmd", "gateway-code-block", "quickstart-code-block"):
+        snippet = html.split(f'id="{block}">', 1)[1].split("</code>", 1)[0]
+        assert "cachesurgeon bench" not in snippet
+    assert "monthly ROI" not in html
+    assert "Monthly net savings" not in html
+
+    node = shutil.which("node")
+    if not node:
+        return
+    script = """
+const assert = require("assert");
+const vm = require("vm");
+const src = require("fs").readFileSync(process.argv[1], "utf8");
+let report;
+const ctx = {
+  Blob: class { constructor(parts) { report = parts.join(""); } },
+  URL: { createObjectURL() { return "blob:fixture"; } },
+  setTimeout() {},
+};
+vm.createContext(ctx);
+vm.runInContext(src, ctx);
+const inputs = { "rng-seats": 12, "rng-turns": 80, "rng-ctx": 45, "sel-model": "claude-sonnet-4" };
+const elements = {};
+ctx.document = {
+  getElementById(id) { return elements[id] ??= { value: inputs[id] }; },
+  createElement() { return { click() {}, remove() {} }; },
+  body: { appendChild() {} },
+};
+function checkEstimate(seats, model, provider, expectedFee) {
+  ctx.document.getElementById("rng-seats").value = seats;
+  ctx.document.getElementById("sel-model").value = model;
+  ctx.updateCalculator();
+  ctx.downloadProjectedEstimate();
+  const snippet = elements["quickstart-code-block"].textContent;
+  assert(snippet.startsWith("export " + provider + "_BASE_URL="));
+  assert(!snippet.includes("cachesurgeon bench"));
+  assert.strictEqual(elements["out-team-fee"].textContent, expectedFee);
+  assert(report.includes(expectedFee));
+  assert(report.includes(elements["out-save-mo"].textContent));
+  assert(!/payback|monthly ROI|net savings|cachesurgeon bench/i.test(report));
+  if (seats > 25) assert(!report.includes("$299/mo"));
+}
+checkEstimate(12, "claude-sonnet-4", "ANTHROPIC", "$299/mo");
+assert.strictEqual(elements["out-save-mo"].textContent, "$1,848/mo");
+assert.strictEqual(elements["out-annual-save"].textContent, "$22,171");
+checkEstimate(26, "gpt-4.1", "OPENAI", "Over 25 seats");
+checkEstimate(25, "gpt-4.1", "OPENAI", "$299/mo");
+"""
+    subprocess.run([node, "-e", script, str(ROOT / "site" / "app.js")], check=True)
