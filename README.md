@@ -112,11 +112,13 @@ Each command makes eight billable requests by default. Both routes answer the sa
 
 The copy-ready report includes cold start, estimated USD per correct answer, median time to first visible text, and provider-reported cache reads and writes. Each route gets its own cache namespace. A wrong answer, missing usage, or interrupted stream makes the run incomplete (exit 1). The optional CI threshold compares the two routes within that run and returns exit 2 if the gateway exceeds the allowed percentage. JSON includes each paired measurement. Costs use the bundled model prices. Account discounts and invoice adjustments can differ.
 
-### Export Expense-Ready Executive ROI Receipt
+### Export a receipt for non-demo gateway traffic
 
 ```bash
-cachesurgeon receipt --live-only --out verified-roi.html
+cachesurgeon receipt --live-only --out gateway-receipt.html
 ```
+
+The live filter excludes built-in demo rows. Local mocks and other test traffic can still appear. Reconcile modeled amounts against provider invoices before using them in a budget.
 
 ---
 
@@ -133,6 +135,10 @@ cachesurgeon receipt --live-only --out verified-roi.html
 The static marketing & interactive surgical operating theater site lives in `site/` (zero build step, zero framework bloat) and ships with `.github/workflows/pages.yml` for 1-click **GitHub Pages** deployment (or drop straight onto Cloudflare Pages / Netlify).
 
 ## Offline Ed25519 Licensing (Air-Gapped Friendly)
+
+In the Cockpit, choose **License / Pro**, paste your key, then select **Activate License Key**. This changes the current process. To survive a restart, set `CACHESURGEON_LICENSE_KEY` in your gateway environment and restart the process or recreate the container. Replace that value when you receive a renewal. A running gateway checks expiry locally, including when you view a receipt.
+
+For vendors running a separate issuer with their own trusted verification key:
 
 ```bash
 # Vendor: generate signing keypair once

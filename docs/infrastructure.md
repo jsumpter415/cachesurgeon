@@ -1,6 +1,8 @@
 # CacheSurgeon — Infrastructure, Domain & Billing Reference
 
-_Snapshot captured on 2026-11-29 from live GitHub, Cloudflare, Render, and Stripe accounts. Contains no secrets._
+_Historical snapshot captured on 2026-11-29. The configuration and version numbers below describe that snapshot unless dated otherwise._
+
+**Version check on 2026-12-21.** [GitHub releases](https://github.com/jsumpter415/cachesurgeon/releases) and [PyPI](https://pypi.org/project/cachesurgeon/) listed 0.4.0. The [hosted gateway](https://api.cachesurgeon.com/api/health) reported 0.3.2. Check the deployed version separately before relying on billing fixes. A published package does not establish which version serves a webhook.
 
 ---
 

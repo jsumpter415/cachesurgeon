@@ -91,6 +91,22 @@ class LicenseStatus:
     features: list[str] = field(default_factory=lambda: list(TIER_FEATURES["community"]))
     error: str = ""
 
+    def current(self) -> LicenseStatus:
+        """Recheck expiry of a previously verified status without keeping the submitted key."""
+        if not self.valid or (self.tier == "community" and self.expires_at is None):
+            return self
+        try:
+            return _expired_status(self.expires_at or "", self.org) or self
+        except ValueError:
+            return LicenseStatus(valid=False, error="Invalid license expiry.")
+
+
+def _expired_status(exp_str: str, org: str) -> LicenseStatus | None:
+    exp_dt = datetime.strptime(exp_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) > exp_dt:
+        return LicenseStatus(valid=False, org=org, expires_at=exp_str, error="License key has expired.")
+    return None
+
 
 def generate_keypair() -> tuple[str, str]:
     """Generates a fresh Ed25519 (private_b64, public_b64) vendor signing keypair."""
@@ -151,15 +167,9 @@ def verify_license_key(license_key: str, public_key_b64: str = "") -> LicenseSta
 
         data = json.loads(payload_bytes.decode("utf-8"))
         exp_str = str(data.get("exp", ""))
-        exp_dt = datetime.strptime(exp_str, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-        if datetime.now(timezone.utc) > exp_dt:
-            return LicenseStatus(
-                valid=False,
-                tier="community",
-                org=str(data.get("org", "")),
-                expires_at=exp_str,
-                error="License key has expired.",
-            )
+        expired = _expired_status(exp_str, str(data.get("org", "")))
+        if expired is not None:
+            return expired
 
         tier = str(data.get("tier", "community")).lower()
         return LicenseStatus(

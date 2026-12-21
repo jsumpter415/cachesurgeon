@@ -2,7 +2,7 @@
 """Pre-publish installed-artifact smoke gate for CacheSurgeon wheel and sdist distributions.
 
 Verifies outside the repository checkout in fresh isolated venvs with read-only site-packages:
-1. Wheel and sdist file-tree / SHA-256 parity and PyPI link integrity.
+1. Wheel and sdist package parity, sdist test inputs, and PyPI link integrity.
 2. Clean pip installation + `pip check`.
 3. CLI commands (`--help`, `start --help`, `sentinel audit --json`, `sentinel verify --json`,
    `demo`, `receipt`) using writable `CACHESURGEON_DATA_DIR` while `site-packages` is read-only.
@@ -43,6 +43,20 @@ DASHBOARD_FILES: dict[str, str] = {
     "cachesurgeon/web/styles.css": "/static/styles.css",
     "cachesurgeon/web/tokens.css": "/static/tokens.css",
     "cachesurgeon/web/logo.png": "/static/logo.png",
+}
+
+# These files live outside the runtime package and are only needed in the sdist.
+SDIST_TEST_INPUTS = {
+    "tests/fixtures/legacy_requests.sql",
+    "tests/fixtures/stripe_checkout_completed.json",
+    "site/index.html",
+    "site/app.js",
+    "site/styles.css",
+    "site/tokens.css",
+    "scripts/verify_release_version.py",
+    ".github/workflows/publish.yml",
+    ".github/workflows/ci.yml",
+    ".dockerignore",
 }
 
 
@@ -318,6 +332,7 @@ def _verify_archive_parity(
 
     sdist_files: dict[str, bytes] = {}
     sdist_pkg_info = ""
+    missing_inputs = SDIST_TEST_INPUTS.copy()
     with tarfile.open(sdist_path, "r:gz") as tf:
         for member in tf.getmembers():
             if not member.isfile():
@@ -326,6 +341,7 @@ def _verify_archive_parity(
             if len(parts) != 2:
                 continue
             rel = parts[1]
+            missing_inputs.discard(rel)
             if rel == "PKG-INFO":
                 fobj = tf.extractfile(member)
                 assert fobj is not None
@@ -335,6 +351,8 @@ def _verify_archive_parity(
                 assert fobj is not None
                 sdist_files[rel] = fobj.read()
 
+    if missing_inputs:
+        raise RuntimeError(f"Missing test inputs in sdist: {sorted(missing_inputs)}")
     if not sdist_pkg_info:
         raise RuntimeError("Missing PKG-INFO in sdist")
     sdist_msg = Parser().parsestr(sdist_pkg_info)

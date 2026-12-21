@@ -41,7 +41,10 @@ from cachesurgeon.engine.tool_firewall import StreamToolCallGuard
 from cachesurgeon.engine.tool_result_surgeon import ToolResultSurgeon
 from cachesurgeon.licensing import DEFAULT_PUBLIC_KEY_B64, LicenseStatus, verify_license_key
 from cachesurgeon.licensing.billing import (
+    SubscriptionMetadataError,
+    can_deliver_to_buyer,
     fulfillment_cipher,
+    is_live_stripe_order,
     provision_from_webhook,
     send_license_email,
     verify_hmac_signature,
@@ -378,7 +381,7 @@ class CacheSurgeonRuntime:
         self.public_key_b64 = (
             os.environ.get("CACHESURGEON_PUBLIC_KEY_B64", "").strip() or DEFAULT_PUBLIC_KEY_B64
         )
-        self.license: LicenseStatus = verify_license_key(settings.license_key, self.public_key_b64)
+        self._license: LicenseStatus = verify_license_key(settings.license_key, self.public_key_b64)
         self._client: httpx.AsyncClient | None = None
         self._stream_telemetry_tasks: set[asyncio.Task[None]] = set()
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
@@ -432,18 +435,23 @@ class CacheSurgeonRuntime:
             "node_public_key": self.sentinel_verifier.public_key_b64,
         }
 
+    @property
+    def license(self) -> LicenseStatus:
+        return self._license.current()
+
     def snapshot(self) -> dict[str, Any]:
+        status = self.license
         return {
             "version": __version__,
             "org_name": self.settings.org_name,
             "license": {
-                "valid": self.license.valid,
-                "tier": self.license.tier,
-                "org": self.license.org,
-                "seats": self.license.seats,
-                "expires_at": self.license.expires_at,
-                "features": self.license.features,
-                "error": self.license.error,
+                "valid": status.valid,
+                "tier": status.tier,
+                "org": status.org,
+                "seats": status.seats,
+                "expires_at": status.expires_at,
+                "features": status.features,
+                "error": status.error,
             },
             "policy": self.policy.model_dump(),
             "summary": self.ledger.summary(),
@@ -458,7 +466,7 @@ class CacheSurgeonRuntime:
         pub = (public_key_b64 or self.public_key_b64).strip()
         if pub:
             self.public_key_b64 = pub
-        self.license = verify_license_key(key, self.public_key_b64)
+        self._license = verify_license_key(key, self.public_key_b64)
         self.broadcast({"type": "license_updated", "snapshot": self.snapshot()})
         return self.license
 
@@ -2585,9 +2593,15 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail="Webhook payload must be a JSON object.")
         event_id = str(event.get("id") or "").strip()
         event_type = str(event.get("type") or "").strip()
-        result = provision_from_webhook(event, cfg.vendor_private_key_b64)
+        try:
+            result = provision_from_webhook(event, cfg.vendor_private_key_b64)
+        except SubscriptionMetadataError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         if result.get("ignored") or not result.get("provisioned"):
             return result
+        live_stripe = is_live_stripe_order(event)
+        if live_stripe and not can_deliver_to_buyer(cfg.email_from, result["customer_email"]):
+            raise HTTPException(status_code=503, detail="Live license delivery requires a buyer and production sender.")
         if (not cfg.resend_api_key
                 or ("onboarding@resend.dev" in cfg.email_from.lower() and not cfg.owner_email)
                 or not (result["customer_email"] or cfg.owner_email)):
@@ -2628,6 +2642,15 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         sent = False
         try:
             stored = json.loads(cipher.decrypt(record["payload_encrypted"].encode()))
+            # Never substitute a new key or send a stale one to a different live buyer.
+            if live_stripe:
+                queued = stored["result"]
+                sender = stored["delivery_settings"]["email_from"]
+                fields = ("customer_email", "tier", "seats", "valid_days")
+                if not can_deliver_to_buyer(sender, queued["customer_email"]) or any(
+                    queued[field] != result[field] for field in fields
+                ):
+                    raise HTTPException(status_code=503, detail="Stored live delivery requires reconciliation.")
             result = stored["result"]
             result["email_delivery"] = await send_license_email(
                 result, resend_api_key=cfg.resend_api_key,
@@ -2824,9 +2847,10 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
     async def executive_receipt(request: Request, scope: str = "all") -> HTMLResponse:
         _require_admin(request)
         live_only = scope.strip().lower() == "live"
+        license_status = runtime.license
         html = render_executive_receipt_html(
-            org_name=runtime.license.org if runtime.license.tier != "community" else cfg.org_name,
-            tier=runtime.license.tier,
+            org_name=license_status.org if license_status.tier != "community" else cfg.org_name,
+            tier=license_status.tier,
             summary=runtime.ledger.summary(include_demo=not live_only),
             incidents=runtime.ledger.recent_incidents(20, include_demo=not live_only),
             scope="live" if live_only else "all",

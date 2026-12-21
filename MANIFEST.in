@@ -1,0 +1,5 @@
+# Files read by the tests that setuptools includes in the source distribution.
+include tests/fixtures/legacy_requests.sql tests/fixtures/stripe_checkout_completed.json
+include site/index.html site/app.js site/styles.css site/tokens.css
+include scripts/verify_release_version.py
+include .github/workflows/publish.yml .github/workflows/ci.yml .dockerignore

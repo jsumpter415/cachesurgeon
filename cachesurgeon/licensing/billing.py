@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import html
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -78,17 +79,34 @@ def verify_hmac_signature(
     return hmac.compare_digest(expected, cleaned)
 
 
-def _extract_metadata(event: dict[str, Any], data_obj: dict[str, Any]) -> dict[str, Any]:
-    """Pulls custom tier/org/seats metadata across Checkout Session, Invoice renewal, and LemonSqueezy shapes."""
-    candidates: list[Any] = [
+class SubscriptionMetadataError(ValueError):
+    """A subscription lacks the information needed to issue the purchased license."""
+
+
+def _is_subscription(event_type: str, obj: dict[str, Any]) -> bool:
+    if event_type.startswith("checkout.session."):
+        return obj.get("mode") == "subscription"
+    if event_type != "invoice.paid":
+        return False
+    parent = obj.get("parent")
+    return (
+        str(obj.get("billing_reason") or "").startswith("subscription")
+        or bool(obj.get("subscription"))
+        or isinstance(obj.get("subscription_details"), dict)
+        or (isinstance(parent, dict) and isinstance(parent.get("subscription_details"), dict))
+    )
+
+
+def _extract_metadata(event: dict[str, Any], data_obj: dict[str, Any], *, subscription: bool) -> dict[str, Any]:
+    """Resolve legacy and current invoice metadata without mixing conflicting entitlements."""
+    parent = data_obj.get("parent")
+    details = parent.get("subscription_details") if isinstance(parent, dict) else None
+    legacy = data_obj.get("subscription_details")
+    candidates = [
         data_obj.get("metadata"),
-        (data_obj.get("subscription_details") or {}).get("metadata")
-        if isinstance(data_obj.get("subscription_details"), dict)
-        else None,
-        ((data_obj.get("parent") or {}).get("subscription_details") or {}).get("metadata")
-        if isinstance(data_obj.get("parent"), dict)
-        else None,
-        event.get("meta", {}).get("custom_data") if isinstance(event.get("meta"), dict) else None,
+        legacy.get("metadata") if isinstance(legacy, dict) else None,
+        details.get("metadata") if isinstance(details, dict) else None,
+        event["meta"].get("custom_data") if isinstance(event.get("meta"), dict) else None,
     ]
     lines = data_obj.get("lines")
     if isinstance(lines, dict) and isinstance(lines.get("data"), list) and lines["data"]:
@@ -98,9 +116,34 @@ def _extract_metadata(event: dict[str, Any], data_obj: dict[str, Any]) -> dict[s
 
     merged: dict[str, Any] = {}
     for cand in reversed(candidates):
-        if isinstance(cand, dict):
-            merged.update({k: v for k, v in cand.items() if v not in (None, "")})
+        if not isinstance(cand, dict):
+            continue
+        for key, value in cand.items():
+            if value in (None, ""):
+                continue
+            if subscription and key in {"tier", "seats", "valid_days"} and key in merged:
+                if str(merged[key]).strip().lower() != str(value).strip().lower():
+                    raise SubscriptionMetadataError("Conflicting subscription plan metadata.")
+            merged[key] = value
     return merged
+
+
+def _subscription_terms(tier: str, raw_seats: Any, raw_days: Any) -> tuple[int, int]:
+    """Require explicit subscription terms instead of falling back to a year of Pro."""
+    if tier not in {"pro", "team", "enterprise"}:
+        raise SubscriptionMetadataError("Missing or invalid subscription tier metadata.")
+    try:
+        seats = int(str(raw_seats))
+        days = int(str(raw_days))
+    except ValueError as exc:
+        raise SubscriptionMetadataError("Invalid seats or valid_days in subscription metadata.") from exc
+    max_seats = {"pro": 1, "team": 25, "enterprise": 2**63 - 1}  # SQLite INTEGER range.
+    if not 1 <= seats <= max_seats[tier]:
+        raise SubscriptionMetadataError("Seat count outside the plan limits in subscription metadata.")
+    remaining_days = (datetime.max.date() - datetime.now(timezone.utc).date()).days
+    if not 1 <= days <= remaining_days:
+        raise SubscriptionMetadataError("Invalid license lifetime in subscription metadata.")
+    return seats, days
 
 
 def provision_from_webhook(
@@ -135,27 +178,51 @@ def provision_from_webhook(
             "reason": "Initial invoice already fulfilled by checkout.session.completed.",
         }
 
-    meta = _extract_metadata(event, data_obj)
+    # A mid-cycle trial adjustment can generate a paid zero-total invoice.
+    # Keep discounted subscription cycles and paid plan changes eligible.
+    if (
+        event_type == "invoice.paid"
+        and data_obj.get("billing_reason") == "subscription_update"
+        and data_obj.get("amount_paid") == 0
+        and data_obj.get("amount_due") == 0
+        and data_obj.get("total") == 0
+    ):
+        return {
+            "provisioned": False,
+            "ignored": True,
+            "event_type": event_type,
+            "reason": "Zero-total subscription adjustment does not renew a license.",
+        }
 
-    tier = str(meta.get("tier") or data_obj.get("tier") or "pro").strip().lower()
-    if tier not in ("pro", "team", "enterprise"):
-        tier = "pro"
+    subscription = _is_subscription(event_type, data_obj)
+    meta = _extract_metadata(event, data_obj, subscription=subscription)
+    tier = str(meta.get("tier") or data_obj.get("tier") or "").strip().lower()
+    raw_seats = meta.get("seats", data_obj.get("seats"))
+    raw_days = meta.get("valid_days", data_obj.get("valid_days"))
+    if subscription:
+        seats, valid_days = _subscription_terms(tier, raw_seats, raw_days)
+    else:
+        # Preserve legacy defaults for one-off orders and generic webhooks.
+        if tier not in ("pro", "team", "enterprise"):
+            tier = "pro"
+        seats = int(raw_seats or (25 if tier == "team" else 1))
+        valid_days = int(raw_days or 365)
 
-    customer_email = str(
-        (data_obj.get("customer_details") or {}).get("email")
-        or data_obj.get("user_email")
-        or data_obj.get("customer_email")
-        or meta.get("email")
-        or ""
-    ).strip()
+    details = data_obj.get("customer_details")
+    email = details.get("email") if isinstance(details, dict) else None
+    if is_live_stripe_order(event):
+        # Never route a live license to an address supplied by arbitrary metadata.
+        customer_email = str(email or data_obj.get("customer_email") or "").strip()
+    else:
+        customer_email = str(
+            email or data_obj.get("user_email") or data_obj.get("customer_email") or meta.get("email") or ""
+        ).strip()
     org = str(
         meta.get("org")
         or data_obj.get("org")
         or (data_obj.get("customer_name") or "").strip()
         or (customer_email.split("@")[-1] if "@" in customer_email else "Licensed Customer")
     ).strip()
-    seats = int(meta.get("seats") or data_obj.get("seats") or (25 if tier == "team" else 1))
-    valid_days = int(meta.get("valid_days") or data_obj.get("valid_days") or 365)
 
     license_key = issue_license_key(
         private_key_b64=vendor_private_key_b64,
@@ -184,6 +251,16 @@ def fulfillment_cipher(vendor_private_key_b64: str) -> Fernet:
 
 def _is_resend_sandbox(email_from: str) -> bool:
     return "onboarding@resend.dev" in (email_from or "").lower()
+
+
+def is_live_stripe_order(event: dict[str, Any]) -> bool:
+    kind = str(event.get("type") or "").strip()
+    return event.get("livemode") is True and (kind.startswith("checkout.session.") or kind == "invoice.paid")
+
+
+def can_deliver_to_buyer(email_from: str, customer_email: str) -> bool:
+    """Live orders cannot use the Resend test sender or owner-only routing."""
+    return bool(email_from.strip() and customer_email.strip() and not _is_resend_sandbox(email_from))
 
 
 def _build_license_email(
@@ -236,9 +313,10 @@ def _build_license_email(
     text = (
         f"Thank you for choosing CacheSurgeon ({tier_upper} — {org}, {seats} seat(s), valid {valid_days} days).\n\n"
         f"Your offline Ed25519 license key:\n\n{key}\n\n"
-        "Activate in 10 seconds:\n"
-        "  1. Open your CacheSurgeon Cockpit (http://127.0.0.1:8787) -> Activate License -> paste key.\n"
-        "  2. Or set CACHESURGEON_LICENSE_KEY in your Docker / .env configuration.\n\n"
+        "Open the Cockpit (http://127.0.0.1:8787), select License / Pro, paste the key and "
+        "choose Activate License Key. This applies to the running gateway only.\n"
+        "For persistent activation or renewal, update CACHESURGEON_LICENSE_KEY in the gateway "
+        "environment and restart the process or recreate the container.\n\n"
         "Zero phone-home DRM: CacheSurgeon verifies your key 100% locally.\n"
         f"{portal_text}"
         "Docs & upgrades: https://cachesurgeon.com\n"
@@ -249,10 +327,12 @@ def _build_license_email(
         f"<p style=\"margin:0 0 14px;\">Organization: <strong>{html.escape(org)}</strong> · "
         f"Seats: <strong>{seats}</strong> · Validity: <strong>{valid_days} days</strong></p>"
         f"<pre style=\"background:#0f172a;color:#34d399;padding:16px;border-radius:8px;overflow-x:auto;font-size:13px;\">{html.escape(key)}</pre>"
-        "<h3 style=\"margin:18px 0 8px;font-size:15px;\">Activate in 10 seconds</h3>"
+        "<h3 style=\"margin:18px 0 8px;font-size:15px;\">Activate your license</h3>"
         "<ol style=\"margin:0 0 16px;padding-left:20px;\">"
-        "<li>Open your CacheSurgeon Cockpit (<code>http://127.0.0.1:8787</code>), click <strong>Activate License</strong>, and paste the key above.</li>"
-        "<li>Or export <code>CACHESURGEON_LICENSE_KEY</code> in your Docker / <code>.env</code> deployment.</li>"
+        "<li>Open the Cockpit (<code>http://127.0.0.1:8787</code>), select <strong>License / Pro</strong>, "
+        "paste the key and choose <strong>Activate License Key</strong>. This applies to the running gateway only.</li>"
+        "<li>For persistent activation or renewal, update <code>CACHESURGEON_LICENSE_KEY</code> in the gateway "
+        "environment and restart the process or recreate the container.</li>"
         "</ol>"
         "<p style=\"color:#475569;font-size:13px;\">100% offline Ed25519 verification — no telemetry or phone-home DRM required.</p>"
         f"{portal_html}"

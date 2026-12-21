@@ -703,31 +703,18 @@ function selectSpecimen(key, { focusTab = false } = {}) {
   document.getElementById("theater-rule").textContent = s.rule;
 }
 
-function updateQuickstartSnippet(modelKey) {
-  const rate = MODEL_RATES[modelKey] || MODEL_RATES["claude-sonnet-4"];
+function updateQuickstartSnippet(rate) {
   const labelEl = document.getElementById("quickstart-model-label");
   const codeEl = document.getElementById("quickstart-code-block");
   if (!codeEl) return;
 
   if (labelEl) {
-    labelEl.textContent = `TAILORED FOR ${rate.name.toUpperCase()}`;
+    labelEl.textContent = `TERMINAL 2 · ${rate.name.toUpperCase()}`;
   }
-  const envBlock =
+  codeEl.textContent =
     rate.provider === "anthropic"
       ? `export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"\n# export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"`
       : `export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"\n# export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"`;
-
-  codeEl.textContent = `# 1. Install & launch CacheSurgeon locally (or via docker compose up -d)
-pip install cachesurgeon
-cachesurgeon start --port 8787
-
-# 2. Point your ${rate.name} client at CacheSurgeon
-${envBlock}
-
-# 3. Inspect live savings, run a paired benchmark, & export a live-only verified CTO receipt
-open http://127.0.0.1:8787
-cachesurgeon bench
-cachesurgeon receipt --live-only --out verified-roi.html`;
 }
 
 function updateCalculator() {
@@ -741,25 +728,21 @@ function updateCalculator() {
   document.getElementById("val-turns").textContent = String(turns);
   document.getElementById("val-ctx").textContent = `${ctxK}K tokens`;
 
-  // 22 engineering workdays/month; compare unhealed 20% cache hit vs healed 92% cache hit
+  // Both hypothetical cache hit rates use the same volume and input prices.
   const monthlyTokensM = (seats * turns * 22 * ctxK) / 1000;
   const rawMonthly = monthlyTokensM * (0.8 * rate.input + 0.2 * rate.cached);
   const healedMonthly = monthlyTokensM * (0.08 * rate.input + 0.92 * rate.cached);
   const savedMonthly = Math.max(0, rawMonthly - healedMonthly);
   const savedAnnual = savedMonthly * 12;
 
-  const teamLicense = 299;
-  const paybackDays = savedMonthly > 0 ? Math.max(0.1, (teamLicense / savedMonthly) * 30) : 99;
-  const roiMult = savedMonthly / teamLicense;
-
-  const fmt = (n) => `$${Math.round(n).toLocaleString()}`;
+  // A change in cache hit rate does not establish incremental value over Community.
+  const teamFee = seats <= 25 ? "$299/mo" : "Over 25 seats";
+  const fmt = (n) => `$${Math.round(n).toLocaleString("en-US")}`;
   document.getElementById("out-annual-save").textContent = fmt(savedAnnual);
   document.getElementById("out-raw-mo").textContent = `${fmt(rawMonthly)}/mo`;
   document.getElementById("out-healed-mo").textContent = `${fmt(healedMonthly)}/mo`;
   document.getElementById("out-save-mo").textContent = `${fmt(savedMonthly)}/mo`;
-  document.getElementById("calc-payback").textContent =
-    paybackDays < 1 ? "PAYBACK: < 1 DAY" : `PAYBACK: ${paybackDays.toFixed(1)} DAYS`;
-  document.getElementById("out-roi-mult").textContent = `${roiMult.toFixed(1)}× monthly ROI`;
+  document.getElementById("out-team-fee").textContent = teamFee;
 
   latestEstimate = {
     seats,
@@ -771,10 +754,9 @@ function updateCalculator() {
     healedMonthly: fmt(healedMonthly),
     savedMonthly: fmt(savedMonthly),
     savedAnnual: fmt(savedAnnual),
-    payback: paybackDays < 1 ? "< 1 DAY" : `${paybackDays.toFixed(1)} DAYS`,
-    roiMult: `${roiMult.toFixed(1)}×`,
+    teamFee,
   };
-  updateQuickstartSnippet(modelKey);
+  updateQuickstartSnippet(rate);
 }
 
 function escHtml(val) {
@@ -814,27 +796,31 @@ function downloadProjectedEstimate() {
 </head>
 <body>
   <main class="sheet">
-    <h1>CacheSurgeon — Projected Bleed &amp; Savings Estimate</h1>
+    <h1>CacheSurgeon — Projected input costs</h1>
     <p class="meta">Generated: ${escHtml(generated)} • Model: ${escHtml(est.modelName)} • ${escHtml(est.seats)} seats • ${escHtml(est.turns)} turns/day • ${escHtml(est.ctxK)}K ctx</p>
     <div class="banner">
       <strong>PROJECTED ESTIMATE — NOT VERIFIED PROXY TELEMETRY.</strong>
-      Numbers below are modeled from calculator assumptions (20% unhealed vs. 92% healed cache hit over 22 workdays/month). Run the local CacheSurgeon gateway to generate an actual verified receipt.
+      The model assumes 22 workdays per month and two hypothetical cache hit rates. Neither rate is guaranteed. Figures exclude cache writes, output tokens, hosting, labor and license fees.
     </div>
     <table>
       <thead><tr><th>Metric</th><th>Projected Value</th></tr></thead>
       <tbody>
-        <tr><td>Estimated Annual Savings</td><td><strong>${escHtml(est.savedAnnual)}/yr</strong></td></tr>
-        <tr><td>Monthly Spend (Broken ~20% Cache)</td><td>${escHtml(est.rawMonthly)}/mo</td></tr>
-        <tr><td>Monthly Spend (Healed ~92% Cache)</td><td>${escHtml(est.healedMonthly)}/mo</td></tr>
-        <tr><td>Monthly Net Savings</td><td>${escHtml(est.savedMonthly)}/mo</td></tr>
-        <tr><td>Team License Payback ($299/mo)</td><td>${escHtml(est.payback)} (${escHtml(est.roiMult)} monthly ROI)</td></tr>
+        <tr><td>Annual difference before fees</td><td><strong>${escHtml(est.savedAnnual)}/yr</strong></td></tr>
+        <tr><td>Input cost at 20% cache hits</td><td>${escHtml(est.rawMonthly)}/mo</td></tr>
+        <tr><td>Input cost at 92% cache hits</td><td>${escHtml(est.healedMonthly)}/mo</td></tr>
+        <tr><td>Monthly difference before fees</td><td>${escHtml(est.savedMonthly)}/mo</td></tr>
+        <tr><td>Team monthly fee (up to 25 engineers)</td><td>${escHtml(est.teamFee)}</td></tr>
       </tbody>
     </table>
-    <h2>Generate a Live Verified Receipt</h2>
+    <p>Both Community and Team can reuse cached inputs. Compare cost per completed task, including retries and all fees, before buying.</p>
+    <h2>Check your own usage</h2>
+    <p>Start the gateway and leave it running in the first terminal.</p>
     <pre>pip install cachesurgeon
-cachesurgeon start --port 8787
-${escHtml(envExport)}
-cachesurgeon receipt --live-only --out verified-roi.html</pre>
+cachesurgeon start --port 8787</pre>
+    <p>Set the base URL in a second terminal before starting your client. Cloud requests can incur provider charges.</p>
+    <pre>${escHtml(envExport)}</pre>
+    <p>After routing requests, export the local cost estimate and compare it with your provider invoice.</p>
+    <pre>cachesurgeon receipt --live-only --out usage.html</pre>
   </main>
 </body>
 </html>`;
@@ -913,33 +899,24 @@ if (typeof document !== "undefined" && document.getElementById("theater-verdict"
     });
   });
 
-  const copyBtn = document.getElementById("copy-install-btn");
-  copyBtn.addEventListener("click", async () => {
-    const cmd = document.getElementById("install-cmd").textContent.trim();
-    try {
-      await navigator.clipboard.writeText(cmd);
-      copyBtn.textContent = "Copied";
-      setTimeout(() => {
-        copyBtn.textContent = "Copy";
-      }, 1500);
-    } catch {
-      copyBtn.textContent = "Select & Copy";
-    }
-  });
+  function bindCopyButton(buttonId, sourceId) {
+    const button = document.getElementById(buttonId);
+    const label = button.textContent;
+    button.addEventListener("click", async () => {
+      const cmd = document.getElementById(sourceId).textContent.trim();
+      try {
+        await navigator.clipboard.writeText(cmd);
+        button.textContent = "Copied";
+        setTimeout(() => { button.textContent = label; }, 1500);
+      } catch {
+        button.textContent = "Select & Copy";
+      }
+    });
+  }
 
-  const copyQuickstartBtn = document.getElementById("copy-quickstart-btn");
-  copyQuickstartBtn?.addEventListener("click", async () => {
-    const cmd = document.getElementById("quickstart-code-block")?.textContent.trim() || "";
-    try {
-      await navigator.clipboard.writeText(cmd);
-      copyQuickstartBtn.textContent = "Copied";
-      setTimeout(() => {
-        copyQuickstartBtn.textContent = "Copy Commands";
-      }, 1500);
-    } catch {
-      copyQuickstartBtn.textContent = "Select & Copy";
-    }
-  });
+  bindCopyButton("copy-install-btn", "install-cmd");
+  bindCopyButton("copy-gateway-btn", "gateway-code-block");
+  bindCopyButton("copy-quickstart-btn", "quickstart-code-block");
 
   document.getElementById("probe-local-btn")?.addEventListener("click", async () => {
     const statusEl = document.getElementById("probe-status");

@@ -54,7 +54,7 @@
       <section class="legal-section">
         <h2>3. Billing &amp; License Delivery Data</h2>
         <p>
-          If you purchase a commercial license, payment processing is handled by <strong>Stripe</strong>. When Stripe confirms a checkout or subscription renewal, our billing webhook receives your email address, organization name (if provided), and plan metadata solely to mint your offline Ed25519 license key and deliver it via <strong>Resend</strong>. We do not store credit card numbers or bank details.
+          If you purchase a commercial license, payment processing is handled by <strong>Stripe</strong>. When Stripe confirms a checkout or subscription renewal, our billing webhook receives your email address, organization name (if provided), and plan metadata to issue and deliver your offline Ed25519 license key via <strong>Resend</strong>. The billing service keeps an issuance record with your billing email, organization, plan, seat count, event reference, key fingerprint and timestamp. An encrypted delivery record lets us retry failed email without issuing another key. A configured billing operator can receive a copy of the license email. We do not store credit card numbers or bank details.
         </p>
       </section>
 

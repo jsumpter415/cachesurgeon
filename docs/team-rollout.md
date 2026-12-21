@@ -6,27 +6,34 @@ Deploy **CacheSurgeon `v0.4.0`** once in your VPC, Render, Fly.io, or internal D
 
 ## 1. Start One Shared Container (2 Minutes)
 
-Create a `.env` file on your internal gateway host:
+Generate one admin token and one independent proxy key per caller. Run
+`openssl rand -hex 32` separately for each value in a secure terminal, or use
+your secret manager. Compose reads literal values from `.env`. It does not run
+shell commands there.
 
-```bash
+In the checkout, create a private `.env` file (mode `600`). Replace the
+placeholders before starting. Keep this file out of version control.
+
+```dotenv
 CACHESURGEON_ORG_NAME="Acme Engineering"
-CACHESURGEON_DATA_DIR=/data
-
-# Required for shared deployments: protects /api/* controls & Cockpit
-CACHESURGEON_ADMIN_TOKEN="$(openssl rand -hex 24)"
-
-# Comma-separated gateway keys handed to developers (optional if VPC-isolated)
-CACHESURGEON_PROXY_API_KEYS="cs-team-key-01,cs-team-key-02"
-
-# Offline Ed25519 Team / On-Prem license key (25 seats, zero DRM phone-home)
-CACHESURGEON_LICENSE_KEY="CS-TEAM-..."
+CACHESURGEON_ADMIN_TOKEN=<admin-token>
+CACHESURGEON_PROXY_API_KEYS=<first-proxy-key>,<second-proxy-key>
+CACHESURGEON_LICENSE_KEY=<signed-team-key>
 ```
 
-Start the gateway:
+Allow access to port 8787 only from the intended private network. The admin
+token protects control operations and metrics. Distribute only the assigned
+proxy key to each caller.
 
 ```bash
 docker compose up -d
 ```
+
+For renewal, replace `CACHESURGEON_LICENSE_KEY` and run `docker compose up -d`
+again to recreate the service with the new environment. Check the tier, seats
+and expiry in **License / Pro**. Pasting a key in the Cockpit alone only
+changes the current process. At expiry, a running gateway reports Community
+until a valid renewal is applied.
 
 Verify health:
 
@@ -40,7 +47,7 @@ Put your internal reverse proxy (Caddy, Nginx, ALB, or Tailscale/Cloudflare Acce
 
 ## 2. Connect Each Developer in 30 Seconds
 
-Each engineer adds 2 lines to `~/.zshrc` (or `~/.bashrc`):
+Each engineer configures the base URL for their client and sends their gateway key in `X-CacheSurgeon-Key` alongside the provider credentials. Set the base URLs in the client environment.
 
 ```bash
 # Anthropic Messages SDK / clients (POST /v1/messages and /v1/messages/count_tokens)
@@ -103,7 +110,7 @@ To slice 30-day spend, cache hit rate, MCP Schema-Tax, and Sentinel security fin
 
 ## 3. What Runs Automatically for All 20 Seats
 
-1. **Prefix-Cache Surgeon (`<2ms`):** Deterministically canonicalizes tool schemas, relocates volatile timestamps, and injects Anthropic `cache_control` breakpoints—cutting multi-turn coding-agent bills **40–87%**.
+1. **Prefix-Cache Surgeon (`<2ms`):** Canonicalizes tool schemas, relocates volatile timestamps and adds Anthropic `cache_control` breakpoints. Measure the effect on completed tasks with your own traffic.
 2. **SSE Streaming Tool-Call & Secret-Provenance Firewall:** Inspects both JSON and live streamed `tool_use` / `tool_calls` blocks (0ms added text TTFT), blocking destructive commands (`rm -rf`, `DROP TABLE`, `curl | bash`) and multi-turn/base64-encoded credential exfiltration.
 3. **Per-Tool MCP Rug-Pull Guard:** Pins each MCP tool's SHA-256 fingerprint across all 20 seats. Harmless description tweaks are auto-re-pinned silently (zero alert fatigue); hidden prompt-injection overrides or cross-tool shadowing are quarantined and stripped before reaching the LLM.
 4. **Zero-Plaintext Compliance:** Raw secrets are never written to SQLite. Run weekly audits and offline cryptographic verification right from the host:

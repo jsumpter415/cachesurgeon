@@ -252,13 +252,13 @@
       </div>
     </section>
 
-    <!-- Interactive Team Bleed & ROI Calculator -->
+    <!-- Model two cache hit rates on the same input workload. -->
     <section class="section-band band-tinted" id="calculator" tabindex="-1">
       <div class="container calc-grid">
-        <div class="calc-controls">
-          <p class="clinical-kicker">FINOPS TELEMETRY SIMULATOR</p>
-          <h2 class="section-heading">Calculate your team's silent cache bleed.</h2>
-          <p class="calc-lead">Estimate what unhealed prompt caches cost your engineering org every year.</p>
+        <div class="calc-controls" style="min-width: 0">
+          <p class="clinical-kicker">INPUT COST CALCULATOR</p>
+          <h2 class="section-heading">How much does cache reuse matter?</h2>
+          <p class="calc-lead">Compare two assumed cache hit rates over 22 workdays a month. Neither rate is guaranteed. The estimate excludes cache writes, output tokens, hosting, labor and license fees.</p>
 
           <label class="slider-field">
             <div class="slider-head">
@@ -297,39 +297,40 @@
           </label>
         </div>
 
-        <aside class="receipt-card" aria-label="Projected Annual Savings Receipt">
+        <aside class="receipt-card" aria-label="Projected input cost comparison">
           <div class="receipt-top">
             <span class="clinical-kicker">PROJECTED ESTIMATE — NOT VERIFIED TELEMETRY</span>
-            <span class="receipt-pill" id="calc-payback">PAYBACK: 4.9 DAYS</span>
+            <span class="receipt-pill">INPUT TOKENS ONLY</span>
           </div>
 
           <div class="receipt-hero">
-            <span class="receipt-label">ESTIMATED ANNUAL SAVINGS</span>
+            <span class="receipt-label">ANNUAL DIFFERENCE BEFORE FEES</span>
             <strong class="receipt-big" id="out-annual-save">$22,171</strong>
           </div>
 
           <dl class="receipt-rows">
             <div class="receipt-line">
-              <dt>Monthly spend (broken ~20% cache)</dt>
+              <dt>Input cost at 20% cache hits</dt>
               <dd id="out-raw-mo">$2,338/mo</dd>
             </div>
             <div class="receipt-line">
-              <dt>Monthly spend with CacheSurgeon (~92% cache)</dt>
+              <dt>Input cost at 92% cache hits</dt>
               <dd id="out-healed-mo">$490/mo</dd>
             </div>
             <div class="receipt-line">
-              <dt>Monthly net savings</dt>
+              <dt>Monthly difference before fees</dt>
               <dd class="ink-teal" id="out-save-mo">$1,848/mo</dd>
             </div>
             <div class="receipt-line">
-              <dt>Team On-Prem License ($299/mo)</dt>
-              <dd id="out-roi-mult">6.2× monthly ROI</dd>
+              <dt>Team monthly fee (up to 25 engineers)</dt>
+              <dd id="out-team-fee" aria-live="polite">$299/mo</dd>
             </div>
           </dl>
 
+          <p class="calc-lead">Community and Team can both reuse cached inputs. Compare their costs per completed task, including retries and all fees, before buying.</p>
           <div class="receipt-actions">
             <button type="button" id="download-estimate-btn" class="btn btn-outline btn-full">Download Projected Estimate (HTML)</button>
-            <a href="#quickstart" id="verify-path-btn" class="btn btn-ink btn-full">Verify on Local Gateway → Get Live Receipt</a>
+            <a href="#quickstart" id="verify-path-btn" class="btn btn-ink btn-full">Check your local gateway</a>
           </div>
         </aside>
       </div>
@@ -341,7 +342,7 @@
         <div class="pricing-head">
           <div>
             <p class="clinical-kicker">AIR-GAPPED ED25519 LICENSING • ZERO TOKEN MARKUP</p>
-            <h2 class="section-heading">Keep 100% of your savings. Pay flat, not per token.</h2>
+            <h2 class="section-heading">Choose a license for your deployment.</h2>
           </div>
           <div class="billing-toggle" role="group" aria-label="Billing interval">
             <button type="button" class="toggle-btn is-active" data-billing="monthly" aria-pressed="true">Monthly</button>
@@ -378,11 +379,10 @@
               >per month • offline Ed25519 key</span>
             </div>
             <ul class="tier-features">
-              <li>Everything in Community</li>
-              <li>Cache TTL Session Metadata Tracking</li>
-              <li>Reversible Secret Vault re-hydration</li>
-              <li>Autonomous Loop Pivot &amp; Hard Trip Breaker</li>
-              <li>Printable Executive ROI &amp; Audit Receipt</li>
+              <li>Commercial license for one engineer</li>
+              <li>Signed key with offline verification</li>
+              <li>Local or self-hosted deployment</li>
+              <li>Tier and expiry visible in the Cockpit</li>
             </ul>
             <a
               href="https://buy.stripe.com/7sYfZa8ZcfcRbQFcd08bS00"
@@ -406,11 +406,10 @@
               >per month • up to 25 engineers</span>
             </div>
             <ul class="tier-features">
-              <li>Everything in Pro</li>
-              <li>In-Flight Tool-Call &amp; MCP Execution Firewall</li>
-              <li>Multi-workspace USD budgets &amp; DLP rules</li>
-              <li>100% air-gapped VPC / Docker verification</li>
-              <li>Priority engineering &amp; custom model tables</li>
+              <li>Commercial license for up to 25 engineers</li>
+              <li>Signed key with offline verification</li>
+              <li>Shared gateway on your infrastructure</li>
+              <li>Seat count and expiry visible in the Cockpit</li>
             </ul>
             <a
               href="https://buy.stripe.com/3cI5kwejw7KpbQF6SG8bS02"
@@ -423,20 +422,28 @@
           </article>
         </div>
         <p class="billing-portal-note">
+          Community also supports repository and seat reporting, session budgets and receipt exports. Reporting labels do not isolate clients. Review the
+          <a href="https://github.com/jsumpter415/cachesurgeon/blob/main/docs/team-rollout.md">shared gateway guide</a> and
+          <a href="./terms.html">subscription terms</a> before buying. Provider charges are separate.
+        </p>
+        <p class="billing-portal-note">
           Already subscribed? Manage invoices, payment methods, or renewals anytime in the
           <a href="https://billing.stripe.com/p/login/7sYfZa8ZcfcRbQFcd08bS00" target="_blank" rel="noopener noreferrer">Stripe Customer Portal</a>.
         </p>
       </div>
     </section>
 
-    <!-- 30-Second Quickstart & Agent Compatibility -->
+    <!-- Quickstart & Agent Compatibility -->
     <section class="section-band band-obsidian" id="quickstart" tabindex="-1">
       <div class="container quickstart-grid">
         <div>
-          <p class="clinical-kicker kicker-light">DROP-IN COMPATIBILITY • ONE ENV VAR</p>
-          <h2 class="section-heading heading-light" id="quickstart-heading" tabindex="-1">Prove the savings on your own agents in 30 seconds.</h2>
+          <p class="clinical-kicker kicker-light">LOCAL QUICKSTART</p>
+          <h2 class="section-heading heading-light" id="quickstart-heading" tabindex="-1">Run the gateway on your machine.</h2>
           <p class="lead-light">
-            Works out-of-the-box with <strong>OpenAI Chat Completions and Responses</strong> (<code>/v1/chat/completions</code>, <code>/v1/responses</code>), <strong>Anthropic Messages</strong> (<code>/v1/messages</code>, <code>/v1/messages/count_tokens</code>), and local <strong>Ollama</strong> via an OpenAI-compatible client with <code>model="ollama:&lt;tag&gt;"</code>. Zero vendor lock-in. Zero telemetry leaves your machine.
+            Leave the gateway running in the first terminal. In a second terminal, set your client’s base URL and start the client. Use the OpenAI URL for local Ollama with <code>model="ollama:&lt;tag&gt;"</code>. Cloud requests can incur provider charges.
+          </p>
+          <p class="lead-light">
+            The optional <code>cachesurgeon bench</code> command makes eight billable Anthropic requests by default and requires <code>ANTHROPIC_API_KEY</code>. It compares direct and gateway routing on synthetic tasks in a separate ledger. It does not compare plans.
           </p>
           <div class="quickstart-actions">
             <button type="button" id="probe-local-btn" class="btn btn-teal">Check Local Gateway (:8787)</button>
@@ -448,21 +455,18 @@
 
         <div class="quickstart-code">
           <div class="quickstart-code-head">
-            <span class="snippet-kicker" id="quickstart-model-label">TAILORED FOR CLAUDE SONNET 4</span>
-            <button type="button" id="copy-quickstart-btn" class="btn btn-outline-light">Copy Commands</button>
+            <span class="snippet-kicker">TERMINAL 1 · GATEWAY</span>
+            <button type="button" id="copy-gateway-btn" class="btn btn-outline-light">Copy setup</button>
           </div>
-          <pre class="code-view"><code id="quickstart-code-block"># 1. Install &amp; launch CacheSurgeon locally (or via docker compose up -d)
-pip install cachesurgeon
-cachesurgeon start --port 8787
-
-# 2. Point your Anthropic / OpenAI / Ollama client at CacheSurgeon
-export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
-# export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"
-
-# 3. Inspect live savings, run a paired benchmark, &amp; export a live-only verified CTO receipt
-open http://127.0.0.1:8787
-cachesurgeon bench
-cachesurgeon receipt --live-only --out verified-roi.html</code></pre>
+          <pre class="code-view"><code id="gateway-code-block">pip install cachesurgeon
+cachesurgeon start --port 8787</code></pre>
+          <div class="quickstart-code-head">
+            <span class="snippet-kicker" id="quickstart-model-label">TERMINAL 2 · CLAUDE SONNET 4</span>
+            <button type="button" id="copy-quickstart-btn" class="btn btn-outline-light">Copy client setup</button>
+          </div>
+          <pre class="code-view"><code id="quickstart-code-block">export ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
+# export OPENAI_BASE_URL="http://127.0.0.1:8787/v1"</code></pre>
+          <p class="lead-light">After routing requests, open the live receipt to inspect estimated costs. Compare with your provider invoice to verify actual spending.</p>
         </div>
       </div>
     </section>

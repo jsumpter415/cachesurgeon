@@ -17,7 +17,6 @@ def render_executive_receipt_html(
 ) -> str:
     """Produces a self-contained, print-to-PDF Executive Savings & Security Receipt."""
     generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    monthly_projected = round(float(summary.get("total_saved_usd", 0.0)) * 30.0, 2)
     live_requests = int(summary.get("live_requests", 0))
     demo_requests = int(summary.get("demo_requests", 0))
     total_requests = int(summary.get("total_requests", 0))
@@ -39,47 +38,50 @@ def render_executive_receipt_html(
         sim_turns = demo_requests or total_requests
         title_suffix = " (SIMULATED DEMO DATA)"
         header_source = f"Source: SIMULATED DEMO ({sim_turns} simulated turns)"
-        saved_label = "Simulated Spend Saved (Demo)"
+        saved_label = "Simulated Savings (Demo)"
         banner_class = "provenance-banner provenance-simulated"
         banner_badge = "SIMULATED / DEMO DATA"
         banner_copy = (
             f"This receipt reflects simulated demo traffic only ({sim_turns} simulated turns, "
-            "0 live proxied turns). Do not submit simulated numbers for expense or compliance approval. "
-            "Reset the ledger and proxy live agent traffic to generate a verified receipt."
+            "0 non-demo turns). Do not submit simulated numbers for expense or compliance approval."
         )
         print_btn_label = "Print / Save Demo PDF (Not for Expense Approval)"
     elif traffic_source == "mixed":
         title_suffix = " (INCLUDES SIMULATED DATA)"
-        header_source = f"Source: MIXED ({live_requests} live / {demo_requests} simulated)"
-        saved_label = "Combined Spend Saved (Includes Demo)"
+        header_source = f"Source: MIXED ({live_requests} non-demo / {demo_requests} simulated)"
+        saved_label = "Modeled Savings (Includes Demo)"
         banner_class = "provenance-banner provenance-mixed"
         banner_badge = "MIXED TRAFFIC — INCLUDES SIMULATED DATA"
         banner_copy = (
-            f"This receipt combines {live_requests} live proxied turns and {demo_requests} simulated demo turns. "
-            "Export with ?scope=live or `cachesurgeon receipt --live-only` for a live-only compliance receipt."
+            f"This receipt combines {live_requests} non-demo gateway turns and {demo_requests} simulated demo turns. "
+            "Use ?scope=live or `cachesurgeon receipt --live-only` to exclude demo records. "
+            "Non-demo traffic can include local tests. Reconcile modeled USD amounts with provider invoices."
         )
         print_btn_label = "Print / Save PDF (Includes Simulated Data)"
     elif traffic_source == "live":
         live_turns = live_requests or total_requests
         title_suffix = ""
-        header_source = f"Source: VERIFIED LIVE PROXY ({live_turns} turns)"
-        saved_label = "Verified Spend Saved"
+        header_source = f"Source: GATEWAY ({live_turns} non-demo turns)"
+        saved_label = "Modeled Savings (USD)"
         banner_class = "provenance-banner provenance-live"
-        banner_badge = "VERIFIED LIVE PROXY TRAFFIC"
-        banner_copy = f"{live_turns} live proxied turns • 0 simulated demo turns."
-        print_btn_label = "Print / Save PDF for Expense Approval"
+        banner_badge = "RECORDED NON-DEMO GATEWAY TRAFFIC"
+        banner_copy = (
+            "Non-demo traffic can include local tests and mock providers. "
+            "Reconcile modeled USD amounts with provider invoices before reporting savings."
+        )
+        print_btn_label = "Print / Save PDF"
     else:
         title_suffix = ""
         header_source = "Source: NO TRAFFIC RECORDED"
-        saved_label = "Verified Spend Saved"
+        saved_label = "Modeled Savings (USD)"
         banner_class = "provenance-banner provenance-empty"
         banner_badge = "NO PROXIED TRAFFIC RECORDED YET"
         banner_copy = (
-            "No live non-demo traffic recorded yet."
+            "No non-demo gateway traffic recorded yet."
             if scope == "live"
-            else "Point an OpenAI, Anthropic, or Ollama client at CacheSurgeon to record verified savings."
+            else "Point an OpenAI, Anthropic, or Ollama client at CacheSurgeon to record gateway traffic."
         )
-        print_btn_label = "Print / Save PDF for Expense Approval"
+        print_btn_label = "Print / Save PDF"
 
     incident_rows = "".join(
         f"""
@@ -87,7 +89,7 @@ def render_executive_receipt_html(
           <td>{escape(str(inc.get('created_at', ''))[:19].replace('T', ' '))}</td>
           <td><code>{escape(str(inc.get('kind', '')))}</code></td>
           <td>{escape(str(inc.get('severity', '')))}</td>
-          <td><span class="source-pill {'source-sim' if inc.get('is_demo') else 'source-live'}">{'SIMULATED' if inc.get('is_demo') else 'Live'}</span></td>
+          <td><span class="source-pill {'source-sim' if inc.get('is_demo') else 'source-live'}">{'SIMULATED' if inc.get('is_demo') else 'Non-demo'}</span></td>
           <td>{escape(str(inc.get('summary', '')))}</td>
         </tr>
         """
@@ -250,7 +252,7 @@ def render_executive_receipt_html(
       <div class="metric">
         <div class="metric-label">{escape(saved_label)}</div>
         <div class="metric-val emerald">${summary.get('total_saved_usd', 0.0):.4f}</div>
-        <div class="meta">{summary.get('savings_pct', 0.0)}% reduction • Est. ${monthly_projected:,.2f}/mo at current run-rate</div>
+        <div class="meta">{summary.get('savings_pct', 0.0)}% modeled reduction for these turns</div>
       </div>
       <div class="metric">
         <div class="metric-label">KV Prefix Cache Hit</div>
