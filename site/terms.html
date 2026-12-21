@@ -40,7 +40,7 @@
       <section class="legal-section">
         <h2>1. Open-Core &amp; Commercial Licensing</h2>
         <p>
-          The CacheSurgeon open-source repository is distributed under the MIT License. Purchasing a <strong>Pro Solo</strong> (1 engineer) or <strong>Team / On-Prem</strong> (up to 25 engineers) subscription grants a non-exclusive, non-transferable license to use commercial features unlocked by your signed Ed25519 license key during your active subscription period.
+          The CacheSurgeon open-source repository is distributed under the MIT License. Purchasing a <strong>Pro Solo</strong> (1 engineer) or <strong>Team / On-Prem</strong> (up to 25 engineers) subscription grants a non-exclusive, non-transferable license to use commercial features during your active subscription period. Your signed Ed25519 key records the plan, organization, seat count and expiry. The MIT License continues to cover features available in Community.
         </p>
       </section>
 
@@ -48,7 +48,7 @@
         <h2>2. Billing, Renewals &amp; Cancellation</h2>
         <p>
           Subscriptions renew automatically on a monthly or annual cycle via Stripe unless canceled before the end of the current billing period. On each successful renewal, an updated offline Ed25519 license key is automatically emailed to the billing address on file. You may cancel or update payment methods at any time via the
-          <a href="https://billing.stripe.com/p/login/7sYfZa8ZcfcRbQFcd08bS00" target="_blank" rel="noopener noreferrer">Stripe Customer Portal</a>.
+          <a href="https://billing.stripe.com/p/login/7sYfZa8ZcfcRbQFcd08bS00" target="_blank" rel="noopener noreferrer">Stripe Customer Portal</a>. The gateway checks the signed key offline. Its technical expiry can fall after the end of a billing period. For a renewal, replace the configured key and restart the gateway or recreate its container.
         </p>
       </section>
 
