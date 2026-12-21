@@ -9,6 +9,8 @@ const state = {
   adminToken: sessionStorage.getItem("cachesurgeon_admin_token") || "",
   eventSource: null,
   sentinelRefreshTimer: null,
+  licenseWatch: null,
+  gatewayClockOffset: 0,
 };
 
 const els = {
@@ -137,16 +139,72 @@ function renderXray(req) {
   els.xrayHealed.textContent = fmtPreview(req.healed_preview);
 }
 
+function syncGatewayClock(response) {
+  const serverTime = Date.parse(response.headers.get("Date"));
+  if (Number.isFinite(serverTime)) state.gatewayClockOffset = serverTime - Date.now();
+  return serverTime;
+}
+
+function renderLicense(lic, orgName) {
+  els.tierPill.textContent = `${(lic.tier || "community").toUpperCase()} EDITION`;
+  els.licenseSummary.textContent = `Active Tier: ${(lic.tier || "community").toUpperCase()} • Org: ${
+    lic.org || orgName
+  } • Seats: ${lic.seats || 1}${lic.expires_at ? ` • Expires: ${lic.expires_at}` : ""}`;
+  if (!lic.valid && lic.error) els.licenseFeedback.textContent = lic.error;
+
+  const expiry = lic.valid && lic.tier && lic.tier !== "community" && Date.parse(lic.expires_at);
+  if (state.licenseWatch?.expiry === expiry) return;
+  clearTimeout(state.licenseWatch?.timer);
+  state.licenseWatch = Number.isFinite(expiry) ? { expiry } : null;
+  scheduleLicenseRefresh();
+}
+
+function scheduleLicenseRefresh() {
+  const watch = state.licenseWatch;
+  if (!watch || watch.checked) return;
+  clearTimeout(watch.timer);
+  // The Date header has second precision. The gateway still accepts the exact expiry instant.
+  const delay = watch.expiry + 1000 - (Date.now() + state.gatewayClockOffset);
+  if (delay > 0) {
+    // A monthly or annual term can exceed the browser's signed 32-bit timer limit.
+    watch.timer = setTimeout(scheduleLicenseRefresh, Math.min(delay, 2_147_483_647));
+  } else if (!document.hidden) {
+    watch.checked = true;
+    refreshLicense(watch);
+  }
+}
+
+async function refreshLicense(watch) {
+  try {
+    const res = await fetch("/api/metrics", { headers: authHeaders(), cache: "no-store" });
+    if (watch !== state.licenseWatch) return;
+    if (!res.ok) {
+      openAuthDialogIfNeeded(res.status);
+      throw new Error("License status unavailable");
+    }
+    const { license } = await res.json();
+    if (watch !== state.licenseWatch) return; // A renewal or newer snapshot won the race.
+    const serverTime = syncGatewayClock(res);
+    state.snapshot.license = license;
+    renderLicense(license, state.snapshot.org_name);
+    // Allow one correction if the local clock jumped forward. Never poll an unchanged license.
+    if (watch === state.licenseWatch && serverTime < watch.expiry && !watch.corrected) {
+      watch.corrected = true;
+      watch.checked = false;
+      scheduleLicenseRefresh();
+    }
+  } catch {
+    if (watch !== state.licenseWatch) return;
+    els.tierPill.textContent = "STATUS UNKNOWN";
+    els.licenseSummary.textContent = "Unable to confirm the license. Refresh the page to try again.";
+  }
+}
+
 function renderSnapshot(snap, { forcePolicySync = false } = {}) {
   if (!snap) return;
   state.snapshot = snap;
   const s = snap.summary || {};
-  const lic = snap.license || {};
-
-  els.tierPill.textContent = `${(lic.tier || "community").toUpperCase()} EDITION`;
-  els.licenseSummary.textContent = `Active Tier: ${(lic.tier || "community").toUpperCase()} • Org: ${
-    lic.org || snap.org_name
-  } • Seats: ${lic.seats || 1}${lic.expires_at ? ` • Expires: ${lic.expires_at}` : ""}`;
+  renderLicense(snap.license || {}, snap.org_name);
 
   const ttl = snap.ttl_warmer || {};
   const totalThreats = (s.secrets_redacted || 0) + (s.tools_blocked || 0);
@@ -154,20 +212,20 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
 
   if (els.kpiSavedLabel) {
     if (trafficSource === "simulated") {
-      els.kpiSavedLabel.textContent = "SIMULATED SPEND SAVED (DEMO)";
+      els.kpiSavedLabel.textContent = "SIMULATED SAVINGS (DEMO)";
     } else if (trafficSource === "mixed") {
-      els.kpiSavedLabel.textContent = "SPEND SAVED (INCLUDES DEMO)";
+      els.kpiSavedLabel.textContent = "MODELED SAVINGS (INCLUDES DEMO)";
     } else {
-      els.kpiSavedLabel.textContent = "VERIFIED SPEND SAVED";
+      els.kpiSavedLabel.textContent = "MODELED SAVINGS (USD)";
     }
   }
   if (els.receiptLink) {
     if (trafficSource === "simulated") {
       els.receiptLink.textContent = "Export Demo Receipt (Simulated)";
     } else if (trafficSource === "mixed") {
-      els.receiptLink.textContent = "Export ROI Receipt (Mixed)";
+      els.receiptLink.textContent = "Export Savings Receipt (Mixed)";
     } else {
-      els.receiptLink.textContent = "Export ROI Receipt";
+      els.receiptLink.textContent = "Export Savings Receipt";
     }
   }
   if (els.trafficBanner) {
@@ -177,7 +235,7 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
       if (state.lastTrafficBannerKey !== key) {
         state.lastTrafficBannerKey = key;
         els.trafficBanner.dataset.tone = "simulated";
-        els.trafficBanner.innerHTML = `<strong>SIMULATED DEMO TELEMETRY</strong> — Showing ${esc(simCount)} simulated turns (0 live proxied requests). Exported receipts are stamped <code>SIMULATED / DEMO DATA</code>. Click <strong>Reset Ledger</strong> and point an agent at <code>http://127.0.0.1:8787</code> for a verified receipt.`;
+        els.trafficBanner.innerHTML = `<strong>SIMULATED DEMO TELEMETRY</strong> — Showing ${esc(simCount)} simulated turns (0 non-demo requests). Exported receipts are stamped <code>SIMULATED / DEMO DATA</code>. Connect an agent to <code>http://127.0.0.1:8787</code> to record non-demo traffic.`;
       }
       els.trafficBanner.hidden = false;
     } else if (trafficSource === "mixed") {
@@ -188,7 +246,7 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
       if (state.lastTrafficBannerKey !== key) {
         state.lastTrafficBannerKey = key;
         els.trafficBanner.dataset.tone = "mixed";
-        els.trafficBanner.innerHTML = `<strong>MIXED TRAFFIC</strong> — Ledger holds ${esc(s.live_requests || 0)} live proxied turns + ${esc(s.demo_requests || 0)} simulated turns. <a href="${esc(liveHref)}" target="_blank" rel="noopener noreferrer">Export Live-Only Receipt</a>`;
+        els.trafficBanner.innerHTML = `<strong>MIXED TRAFFIC</strong> — Ledger holds ${esc(s.live_requests || 0)} non-demo gateway turns + ${esc(s.demo_requests || 0)} simulated turns. <a href="${esc(liveHref)}" target="_blank" rel="noopener noreferrer">Export Non-Demo Receipt</a>`;
       }
       els.trafficBanner.hidden = false;
     } else if (state.lastTrafficBannerKey !== "403") {
@@ -199,7 +257,7 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
   }
 
   els.kpiSaved.textContent = `$${Number(s.total_saved_usd || 0).toFixed(4)}`;
-  els.kpiSavingsPct.textContent = `${s.savings_pct || 0}% bill cut • ${Number(
+  els.kpiSavingsPct.textContent = `${s.savings_pct || 0}% modeled reduction • ${Number(
     s.avg_overhead_ms || 0
   ).toFixed(1)}ms proxy overhead`;
   els.kpiCache.textContent = `${s.cache_hit_pct || 0}%`;
@@ -779,6 +837,7 @@ async function fetchInitial() {
     return false;
   }
   if (res.ok) {
+    syncGatewayClock(res);
     renderSnapshot(await res.json());
     await fetchSentinelAll();
     connectEvents();
@@ -827,6 +886,9 @@ function selectRequestRow(reqId) {
 }
 
 function bindEvents() {
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) scheduleLicenseRefresh();
+  });
   els.requestsBody.addEventListener("click", (e) => {
     const row = e.target.closest("tr[data-req-id]");
     if (!row || !state.snapshot) return;
@@ -1331,9 +1393,10 @@ function bindEvents() {
         return;
       }
       const data = await res.json();
+      syncGatewayClock(res);
+      if (data.snapshot) renderSnapshot(data.snapshot);
       if (data.license?.valid) {
         els.licenseFeedback.textContent = `Activated ${data.license.tier.toUpperCase()} license for ${data.license.org}.`;
-        if (data.snapshot) renderSnapshot(data.snapshot);
       } else {
         els.licenseFeedback.textContent = data.license?.error || "License verification failed.";
       }

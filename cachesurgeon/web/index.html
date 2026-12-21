@@ -31,7 +31,7 @@
           Simulate Agent Attack &amp; Leak
         </button>
         <a id="receipt-link" href="/api/receipt" target="_blank" rel="noopener noreferrer" class="btn btn-emerald">
-          Export ROI Receipt
+          Export Savings Receipt
         </a>
         <button type="button" id="connect-btn" class="btn btn-secondary">
           Connect Agents
@@ -45,11 +45,11 @@
     <main class="main-grid" id="main-content" tabindex="-1">
       <div class="traffic-banner" id="traffic-banner" role="status" aria-live="polite" hidden></div>
       <!-- Top KPI Breaker Meters -->
-      <section class="meter-strip" aria-label="Live Savings and Security Telemetry">
-        <article class="meter-card meter-emerald">
-          <span class="meter-label" id="kpi-saved-label">VERIFIED SPEND SAVED</span>
+      <section class="meter-strip" aria-label="Modeled Savings and Security Telemetry">
+        <article class="meter-card meter-emerald" title="Non-demo traffic may include local tests. Check modeled amounts against provider invoices.">
+          <span class="meter-label" id="kpi-saved-label">MODELED SAVINGS (USD)</span>
           <strong class="meter-value" id="kpi-saved">$0.0000</strong>
-          <span class="meter-sub" id="kpi-savings-pct">0.0% bill cut • 0.0ms proxy overhead</span>
+          <span class="meter-sub" id="kpi-savings-pct">0.0% modeled reduction • 0.0ms proxy overhead</span>
         </article>
         <article class="meter-card meter-cyan">
           <span class="meter-label">KV PREFIX CACHE HIT</span>
@@ -85,7 +85,7 @@
                   <tr role="row">
                     <th scope="col">Model / Route</th>
                     <th scope="col">Cache</th>
-                    <th scope="col">Cost / Saved</th>
+                    <th scope="col">Modeled cost / savings</th>
                     <th scope="col">Surgery &amp; Guardrails</th>
                     <th scope="col">TTFT / Overhead</th>
                   </tr>
@@ -523,6 +523,10 @@
       </div>
       <p class="dialog-copy" id="license-summary">
         Active Tier: COMMUNITY • Offline Ed25519 signed keys (zero DRM phone-home for air-gapped teams).
+      </p>
+      <p class="dialog-copy">
+        Cockpit activation lasts until the gateway restarts or the key expires. To keep the license
+        across restarts, set <code>CACHESURGEON_LICENSE_KEY</code> in the gateway environment and update it on renewal.
       </p>
       <form id="license-form" class="license-form">
         <label class="field-row">
