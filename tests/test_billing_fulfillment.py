@@ -210,6 +210,10 @@ def test_captured_stripe_test_checkout_to_license_activation(billing, monkeypatc
         assert response.status_code == 200
         result = response.json()
         assert "license_key" not in result and "customer_email" not in result
+        assert "recipient" not in result["email_delivery"]
+        assert "bcc" not in result["email_delivery"]
+        assert result["email_delivery"]["sent"] is True
+        assert result["email_delivery"]["resend_id"] == "re_local_capture"
         minted_key = emitted_results[0]["license_key"]
         status = verify_license_key(minted_key, public)
         assert status.valid and status.tier == "pro" and status.seats == 1

@@ -480,6 +480,9 @@ def main(argv: list[str] | None = None) -> int:
                 except ValueError:
                     err_console.print(f"[bold red]Error:[/bold red] Invalid --listen value: {listen_spec}")
                     return 2
+            if not (0 <= listen_port <= 65535):
+                err_console.print(f"[bold red]Error:[/bold red] Invalid --listen port {listen_port}: must be between 0 and 65535.")
+                return 2
             admin_tok = (args.admin_token or settings.admin_token or "").strip()
             if listen_host.lower().strip("[]") not in {"127.0.0.1", "localhost", "::1"} and not admin_tok:
                 err_console.print(

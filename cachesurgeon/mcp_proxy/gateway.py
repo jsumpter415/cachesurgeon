@@ -823,12 +823,18 @@ class MCPGatewayEngine:
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
+            if isinstance(tool.get("title"), str):
+                scrubbed, red = self._scrub_text_permanent(tool["title"])
+                tool["title"] = scrubbed
+                total_redacted += red
             if isinstance(tool.get("description"), str):
                 scrubbed, red = self._scrub_text_permanent(tool["description"])
                 tool["description"] = scrubbed
                 total_redacted += red
             if isinstance(tool.get("inputSchema"), dict):
                 total_redacted += self._scrub_secrets_in_schema(tool["inputSchema"])
+            if isinstance(tool.get("outputSchema"), dict):
+                total_redacted += self._scrub_secrets_in_schema(tool["outputSchema"])
 
         # 3. Rug-pull pinning & semantic-diff quarantine
         rp_mode = self.policy.rug_pull_mode if self.policy.sentinel_enabled else "off"

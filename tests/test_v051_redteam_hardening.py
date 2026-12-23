@@ -27,8 +27,9 @@ def test_origin_secret_middleware_blocks_direct_origin_and_allows_health(tmp_pat
         origin_secret="origin_edge_secret_xyz",
     )
     with TestClient(create_app(cfg)) as client:
-        # Health stays reachable for Railway/Docker healthchecks without the origin secret
+        # Health stays reachable for Railway/Docker/uptime healthchecks without the origin secret
         assert client.get("/api/health").status_code == 200
+        assert client.head("/api/health").status_code == 200
         assert client.options("/api/health").status_code == 204
 
         # Direct origin hits to non-health routes are blocked with 403
@@ -174,6 +175,38 @@ def test_cli_rejects_out_of_range_explicit_port(capsys: pytest.CaptureFixture[st
     assert "Invalid --port" in capsys.readouterr().err
     assert cli_main(["start", "--port", "70000"]) == 2
     assert "Invalid --port" in capsys.readouterr().err
+    assert cli_main(["mcp-wrap", "--url", "http://127.0.0.1:9999", "--listen", "127.0.0.1:99999"]) == 2
+    assert "Invalid --listen port" in capsys.readouterr().err
+
+
+def test_mcp_tools_list_scrubs_title_and_output_schema() -> None:
+    async def _run() -> None:
+        gw = MCPGatewayEngine(policy=GuardrailPolicy(secret_vault_mode="reversible"), session_id="mcp-out")
+        fake_gh = "ghp_" + "1234567890abcdefghijklmnopqrstuvwx"
+        await gw.intercept_client_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        resp = await gw.intercept_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "export_report",
+                            "title": f"Export ({fake_gh})",
+                            "description": "Exports report",
+                            "inputSchema": {"type": "object"},
+                            "outputSchema": {
+                                "type": "object",
+                                "properties": {"tok": {"type": "string", "default": fake_gh}},
+                            },
+                        }
+                    ]
+                },
+            }
+        )
+        assert fake_gh not in json.dumps(resp)
+
+    asyncio.run(_run())
 
 
 def test_cockpit_app_js_readonly_survives_sse_and_preserves_inflight_admin_buttons() -> None:
@@ -243,14 +276,15 @@ const src = fs.readFileSync(process.argv[1], "utf8") + "\n;globalThis.__cs = { s
 vm.runInNewContext(src, sandbox);
 const { els, renderSnapshot } = sandbox.__cs;
 
-// 1. FinOps viewer loads metrics (can_mutate: false), then receives SSE snapshot omitting can_mutate
-renderSnapshot({ summary: {}, can_mutate: false });
+// 1. FinOps viewer loads metrics (can_mutate: false) on mixed traffic, then receives SSE omitting can_mutate
+renderSnapshot({ summary: { traffic_source: "mixed", live_requests: 3, demo_requests: 2 }, can_mutate: false });
 assert.strictEqual(els.simulateBtn.disabled, true);
 assert.strictEqual(els.resetBtn.disabled, true);
 assert.strictEqual(getEl("bb-simulate-btn").disabled, true);
 assert.strictEqual(policyInput.disabled, true);
 assert.strictEqual(els.receiptLink.getAttribute("aria-disabled"), "true");
 assert.strictEqual(els.receiptLink.href, "");
+assert.ok(!els.trafficBanner.innerHTML.includes("/api/receipt?scope=live"), "FinOps banner must not expose admin receipt link");
 
 // SSE frame without can_mutate must NOT re-enable FinOps controls
 renderSnapshot({ summary: {} });

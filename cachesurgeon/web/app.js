@@ -447,14 +447,18 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
       }
       els.trafficBanner.hidden = false;
     } else if (trafficSource === "mixed") {
+      const readOnly = isReadOnlyViewer();
       const liveHref = state.adminToken
         ? `/api/receipt?scope=live&token=${encodeURIComponent(state.adminToken)}`
         : "/api/receipt?scope=live";
-      const key = `mixed|${s.live_requests || 0}|${s.demo_requests || 0}|${liveHref}`;
+      const key = `mixed|${s.live_requests || 0}|${s.demo_requests || 0}|${readOnly ? "ro" : liveHref}`;
       if (state.lastTrafficBannerKey !== key) {
         state.lastTrafficBannerKey = key;
         els.trafficBanner.dataset.tone = "mixed";
-        els.trafficBanner.innerHTML = `<strong>MIXED TRAFFIC</strong> — Ledger holds ${esc(s.live_requests || 0)} non-demo gateway turns + ${esc(s.demo_requests || 0)} simulated turns. <a href="${esc(liveHref)}" target="_blank" rel="noopener noreferrer">Export Non-Demo Receipt</a>`;
+        const receiptAction = readOnly
+          ? "Receipt export requires an admin role."
+          : `<a href="${esc(liveHref)}" target="_blank" rel="noopener noreferrer">Export Non-Demo Receipt</a>`;
+        els.trafficBanner.innerHTML = `<strong>MIXED TRAFFIC</strong> — Ledger holds ${esc(s.live_requests || 0)} non-demo gateway turns + ${esc(s.demo_requests || 0)} simulated turns. ${receiptAction}`;
       }
       els.trafficBanner.hidden = false;
     } else if (state.lastTrafficBannerKey !== "403") {
@@ -812,9 +816,16 @@ function renderSentinelPins(payload) {
       const diff = String(pin.last_diff_summary || "");
       const st = String(pin.status || "pinned").toLowerCase();
       const readOnlyViewer = isReadOnlyViewer();
-      const roTitle = readOnlyViewer ? ' data-ro-disabled="1" title="Read-only FinOps viewer — admin role required"' : "";
-      const approveDisabled = readOnlyViewer || st === "approved" || (!session && st !== "quarantined") ? "disabled" : "";
-      const quarantineDisabled = readOnlyViewer || (!session && st === "quarantined") ? "disabled" : "";
+      const naturalApproveDisabled = st === "approved" || (!session && st !== "quarantined");
+      const naturalQuarantineDisabled = !session && st === "quarantined";
+      const approveRoAttr = readOnlyViewer
+        ? `${naturalApproveDisabled ? "" : ' data-ro-disabled="1"'} title="Read-only FinOps viewer — admin role required"`
+        : "";
+      const quarantineRoAttr = readOnlyViewer
+        ? `${naturalQuarantineDisabled ? "" : ' data-ro-disabled="1"'} title="Read-only FinOps viewer — admin role required"`
+        : "";
+      const approveDisabled = readOnlyViewer || naturalApproveDisabled ? "disabled" : "";
+      const quarantineDisabled = readOnlyViewer || naturalQuarantineDisabled ? "disabled" : "";
 
       return `
         <tr>
@@ -836,8 +847,8 @@ function renderSentinelPins(payload) {
           </td>
           <td>
             <div class="action-cell">
-              <button type="button" class="btn btn-emerald btn-table" data-pin-action="approve" data-session="${esc(session)}" data-tool-name="${esc(name)}" ${approveDisabled}${roTitle}>${session ? "Approve for session" : "Clear node quarantine"}</button>
-              <button type="button" class="btn btn-coral btn-table" data-pin-action="quarantine" data-tool-name="${esc(name)}" ${quarantineDisabled}${roTitle}>Quarantine node-wide</button>
+              <button type="button" class="btn btn-emerald btn-table" data-pin-action="approve" data-session="${esc(session)}" data-tool-name="${esc(name)}" ${approveDisabled}${approveRoAttr}>${session ? "Approve for session" : "Clear node quarantine"}</button>
+              <button type="button" class="btn btn-coral btn-table" data-pin-action="quarantine" data-tool-name="${esc(name)}" ${quarantineDisabled}${quarantineRoAttr}>Quarantine node-wide</button>
             </div>
           </td>
         </tr>`;

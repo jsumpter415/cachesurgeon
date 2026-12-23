@@ -4490,6 +4490,10 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             headers=_HEALTH_CORS_HEADERS,
         )
 
+    @app.head("/api/health")
+    async def health_head() -> Response:
+        return Response(status_code=200, headers=_HEALTH_CORS_HEADERS)
+
     @app.options("/api/health")
     async def health_preflight() -> Response:
         return Response(status_code=204, headers=_HEALTH_CORS_HEADERS)
@@ -4574,9 +4578,9 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         runtime.broadcast({"type": "policy_updated", "snapshot": snap})
         if ignored:
             sorted_ignored = sorted(ignored)
-            snap["ignored_policy_keys"] = sorted_ignored
+            resp_snap = {**snap, "ignored_policy_keys": sorted_ignored}
             return JSONResponse(
-                content=snap,
+                content=resp_snap,
                 headers={"X-CacheSurgeon-Ignored-Policy-Keys": ",".join(sorted_ignored)},
             )
         return snap
@@ -4599,10 +4603,13 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         cl_hdr = request.headers.get("content-length")
         if cl_hdr is not None:
             try:
-                if int(cl_hdr) > _MAX_BILLING_WEBHOOK_BYTES:
-                    raise HTTPException(status_code=413, detail="Webhook payload exceeds 1 MiB limit.")
+                cl_val = int(cl_hdr)
             except ValueError:
                 raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+            if cl_val < 0:
+                raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+            if cl_val > _MAX_BILLING_WEBHOOK_BYTES:
+                raise HTTPException(status_code=413, detail="Webhook payload exceeds 1 MiB limit.")
         chunks: list[bytes] = []
         total_bytes = 0
         async for chunk in request.stream():
@@ -4698,7 +4705,13 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             )
         if not sent or not completed:
             raise HTTPException(status_code=503, detail="License email delivery is pending. Please retry.")
-        # Never return plaintext license_key or buyer PII in webhook response logs.
+        # Never return plaintext license_key or buyer/owner PII in webhook response logs.
+        raw_delivery = result.get("email_delivery") if isinstance(result.get("email_delivery"), dict) else {}
+        redacted_delivery = {
+            "sent": bool(raw_delivery.get("sent")),
+            "mode": str(raw_delivery.get("mode") or ""),
+            "resend_id": str(raw_delivery.get("resend_id") or ""),
+        }
         return {
             "provisioned": True,
             "event_id": event_id,
@@ -4708,7 +4721,7 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             "seats": result.get("seats"),
             "valid_days": result.get("valid_days"),
             "key_fingerprint": hashlib.sha256(result["license_key"].encode()).hexdigest()[:16],
-            "email_delivery": result.get("email_delivery"),
+            "email_delivery": redacted_delivery,
         }
 
     @app.post("/api/demo/simulate")

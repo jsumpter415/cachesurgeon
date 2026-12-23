@@ -3,3 +3,4 @@ include tests/fixtures/legacy_requests.sql tests/fixtures/stripe_checkout_comple
 include site/index.html site/app.js site/styles.css site/tokens.css
 include scripts/verify_release_version.py
 include .github/workflows/publish.yml .github/workflows/ci.yml .dockerignore
+include workers/api-proxy/src/index.js workers/api-proxy/wrangler.jsonc
