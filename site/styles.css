@@ -8,6 +8,10 @@ html {
   scroll-behavior: smooth;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 body {
   margin: 0;
   background: var(--paper-0);
@@ -267,6 +271,7 @@ body {
   background: var(--paper-1);
   padding: 0.125rem var(--space-1);
   border-radius: var(--radius-sm);
+  white-space: nowrap;
 }
 
 .install-bar {
@@ -283,7 +288,7 @@ body {
 }
 
 .install-cmd {
-  flex: 1 1 12rem;
+  flex: 1 1 18rem;
   min-width: 0;
   max-width: 100%;
   padding: var(--space-2);
@@ -368,7 +373,7 @@ body {
 
 .theater-title {
   color: var(--theater-muted);
-  flex: 1;
+  flex: 1 1 16rem;
 }
 
 .theater-badge {
@@ -604,6 +609,7 @@ body {
   background: var(--paper-1);
   padding: 0.125rem var(--space-1);
   border-radius: var(--radius-sm);
+  white-space: nowrap;
 }
 
 .anatomy-metric {
@@ -922,6 +928,7 @@ body {
   background: var(--paper-1);
   padding: 0.125rem var(--space-1);
   border-radius: var(--radius-sm);
+  white-space: nowrap;
 }
 
 /* Quickstart */

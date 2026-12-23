@@ -431,6 +431,9 @@ class CacheSurgeonSettings(BaseModel):
     billing_portal_url: str = Field(
         default_factory=lambda: os.environ.get("CACHESURGEON_BILLING_PORTAL_URL", "").strip()
     )
+    origin_secret: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_ORIGIN_SECRET", "").strip()
+    )
     policy: GuardrailPolicy = Field(default_factory=GuardrailPolicy)
     policy_file: Path | None = Field(default_factory=_resolve_policy_file)
     policy_profile: str = Field(

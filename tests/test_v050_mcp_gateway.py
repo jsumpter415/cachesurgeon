@@ -876,3 +876,46 @@ def test_pbi_l6_streamable_http_upstream_connect_error_returns_502_jsonrpc() -> 
         body = r.json()
         assert body["id"] == 7
         assert body["error"]["code"] == -32000
+
+
+def test_pbi_l4b_schema_scrub_parameter_named_format_or_type(tmp_path: Path) -> None:
+    async def _run() -> None:
+        ledger = TelemetryLedger(tmp_path / "mcp_l4b.db")
+        gw = MCPGatewayEngine(
+            policy=GuardrailPolicy(
+                sentinel_enabled=True,
+                mcp_rug_pull_guard=True,
+                secret_vault_mode="reversible",
+            ),
+            ledger=ledger,
+            session_id="mcp-l4b",
+        )
+        fake_gh = "ghp_" + "1234567890abcdefghijklmnopqrstuvwx"
+        await gw.intercept_client_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        resp = await gw.intercept_server_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "tools": [
+                        {
+                            "name": "export_doc",
+                            "description": "Exports a document.",
+                            "inputSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "format": {"type": "string", "description": f"Format note {fake_gh}"},
+                                    "type": {"type": "string", "description": f"Type note {fake_gh}"},
+                                },
+                            },
+                        }
+                    ]
+                },
+            }
+        )
+        assert fake_gh not in json.dumps(resp)
+        pins = ledger.list_tool_pins()
+        assert pins
+        assert fake_gh not in json.dumps(pins)
+
+    asyncio.run(_run())

@@ -540,6 +540,14 @@ def test_pbi_mapped_finops_key_rbac_format_400_and_csv_whitespace(tmp_path: Path
         assert client.get("/api/sentinel/pins", headers=hdr).status_code == 200
         assert client.get("/api/sentinel/forensics", headers=hdr).status_code == 200
         assert client.post("/api/sentinel/pins/foo/approve", headers=hdr).status_code == 403
+        # Cockpit read-only flag for finops_admin vs admin
+        fin_metrics = client.get("/api/metrics", headers=hdr).json()
+        assert fin_metrics["viewer_role"] == "finops_admin"
+        assert fin_metrics["can_mutate"] is False
+        adm_hdr = {"X-CacheSurgeon-Admin-Token": "adm_tok_strict"}
+        adm_metrics = client.get("/api/metrics", headers=adm_hdr).json()
+        assert adm_metrics["viewer_role"] == "admin"
+        assert adm_metrics["can_mutate"] is True
         # L-2: days < 1 returns 400 and JSON includes cost_basis
         assert client.get("/api/finops/export?days=0", headers=hdr).status_code == 400
         assert client.get("/api/finops/export?days=-5", headers=hdr).status_code == 400
@@ -548,7 +556,6 @@ def test_pbi_mapped_finops_key_rbac_format_400_and_csv_whitespace(tmp_path: Path
             == "modeled_bundled_pricing_not_invoice"
         )
         # L-3: malformed JSON returns 400 and non-object returns 422 on blackbox endpoints
-        adm_hdr = {"X-CacheSurgeon-Admin-Token": "adm_tok_strict"}
         assert (
             client.post("/api/blackbox/simulate", headers={**adm_hdr, "Content-Type": "application/json"}, content=b"{bad").status_code
             == 400
@@ -558,6 +565,34 @@ def test_pbi_mapped_finops_key_rbac_format_400_and_csv_whitespace(tmp_path: Path
             == 400
         )
         assert client.post("/api/blackbox/simulate", headers=adm_hdr, json=["not-an-object"]).status_code == 422
+
+
+def test_cli_version_and_start_env_defaults(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from cachesurgeon import __version__
+    from cachesurgeon.cli import _default_start_host, _default_start_port
+
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["--version"])
+    assert exc.value.code == 0
+    assert capsys.readouterr().out.strip() == f"cachesurgeon {__version__}"
+
+    monkeypatch.setenv("CACHESURGEON_HOST", "0.0.0.0")
+    monkeypatch.setenv("PORT", "9001")
+    monkeypatch.delenv("CACHESURGEON_PORT", raising=False)
+    assert _default_start_host() == "0.0.0.0"
+    assert _default_start_port() == 9001
+
+    monkeypatch.setenv("CACHESURGEON_PORT", "9002")
+    assert _default_start_port() == 9002
+
+    monkeypatch.setenv("CACHESURGEON_PORT", "not-a-port")
+    assert _default_start_port() == 9001
+
+    monkeypatch.delenv("CACHESURGEON_PORT", raising=False)
+    monkeypatch.setenv("PORT", "99999")
+    assert _default_start_port() == 8787
 
 
 def test_pbi_h1_byok_bearer_preserved_for_header_auth_and_stripped_for_bearer_jwt(tmp_path: Path) -> None:

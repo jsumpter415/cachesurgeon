@@ -48,7 +48,7 @@ _SUPPORTS_POSIX_DIR_PERMS = os.name != "nt" and not _is_posix_root()
 
 def test_candidate_version_matches_pyproject() -> None:
     pyproject_ver = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    assert __version__ == "0.5.0"
+    assert __version__ == "0.5.1"
     assert pyproject_ver == __version__
 
 

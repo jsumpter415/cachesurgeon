@@ -4,6 +4,12 @@
   "main": "src/index.js",
   "compatibility_date": "2026-11-01",
   "workers_dev": false,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
   "routes": [
     {
       "pattern": "api.cachesurgeon.com",

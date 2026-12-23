@@ -79,7 +79,10 @@ def test_failed_email_retries_original_license_after_restart(billing, monkeypatc
     with TestClient(create_app(cfg)) as client:
         response = post(client, cfg, event)
         assert response.status_code == 200
-        key = response.json()["license_key"]
+        body = response.json()
+        assert "license_key" not in body and "customer_email" not in body
+        assert body["key_fingerprint"]
+        key = attempts[0][0]["license_key"]
         activation = client.post("/api/license", json={"license_key": key, "public_key_b64": public},
                                  headers={"Authorization": "Bearer test_admin"})
         assert activation.status_code == 200
@@ -89,7 +92,7 @@ def test_failed_email_retries_original_license_after_restart(billing, monkeypatc
     assert attempts[0] == attempts[1]
     status = verify_license_key(key, public)
     assert status.valid and status.tier == tier and status.seats == seats
-    assert response.json()["valid_days"] == days
+    assert body["valid_days"] == days
     with sqlite3.connect(cfg.db_path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM issued_licenses").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM processed_webhook_events").fetchone()[0] == 1
@@ -193,10 +196,12 @@ def test_captured_stripe_test_checkout_to_license_activation(billing, monkeypatc
     cfg, public = billing
     event = json.loads((Path(__file__).parent / "fixtures" / "stripe_checkout_completed.json").read_text())
     sent_payloads = []
+    emitted_results = []
     def accepted(request):
         sent_payloads.append(json.loads(request.content))
         return httpx.Response(200, json={"id": "re_local_capture"})
     async def delivery(result, **kwargs):
+        emitted_results.append(result.copy())
         async with httpx.AsyncClient(transport=httpx.MockTransport(accepted)) as client:
             return await send_license_email(result, client=client, **kwargs)
     monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivery)
@@ -204,17 +209,19 @@ def test_captured_stripe_test_checkout_to_license_activation(billing, monkeypatc
         response = post(client, cfg, event)
         assert response.status_code == 200
         result = response.json()
-        status = verify_license_key(result["license_key"], public)
+        assert "license_key" not in result and "customer_email" not in result
+        minted_key = emitted_results[0]["license_key"]
+        status = verify_license_key(minted_key, public)
         assert status.valid and status.tier == "pro" and status.seats == 1
         assert result["valid_days"] == 35
         assert sent_payloads[0]["to"] == ["cachesurgeon-test@example.com"]
-        assert result["license_key"] in sent_payloads[0]["text"]
+        assert minted_key in sent_payloads[0]["text"]
         for part in ("text", "html"):
             assert "License / Pro" in sent_payloads[0][part]
             assert "Activate License Key" in sent_payloads[0][part]
             assert "CACHESURGEON_LICENSE_KEY" in sent_payloads[0][part]
             assert "running gateway only" in sent_payloads[0][part]
-        activated = client.post("/api/license", json={"license_key": result["license_key"], "public_key_b64": public},
+        activated = client.post("/api/license", json={"license_key": minted_key, "public_key_b64": public},
                                 headers={"Authorization": "Bearer test_admin"})
         assert activated.status_code == 200 and activated.json()["license"]["tier"] == "pro"
         assert post(client, cfg, event).json()["duplicate"] is True
@@ -223,7 +230,9 @@ def test_captured_stripe_test_checkout_to_license_activation(billing, monkeypatc
 
 def test_renewal_and_generic_billing_preserve_their_delivery_paths(billing, monkeypatch):
     cfg, public = billing
-    async def delivered(*args, **kwargs):
+    delivered_results = []
+    async def delivered(result, *args, **kwargs):
+        delivered_results.append(result.copy())
         return {"sent": True}
     monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivered)
     with TestClient(create_app(cfg)) as client:
@@ -233,7 +242,8 @@ def test_renewal_and_generic_billing_preserve_their_delivery_paths(billing, monk
         }}}
         renewed = post(client, cfg, invoice)
         assert renewed.status_code == 200 and renewed.json()["valid_days"] == 370
-        assert verify_license_key(renewed.json()["license_key"], public).tier == "team"
+        assert "license_key" not in renewed.json()
+        assert verify_license_key(delivered_results[0]["license_key"], public).tier == "team"
         invoice["id"] = "evt_initial_invoice"
         invoice["data"]["object"]["billing_reason"] = "subscription_create"
         assert post(client, cfg, invoice).json()["ignored"] is True

@@ -1,5 +1,6 @@
 const state = {
   snapshot: null,
+  canMutate: null,
   selectedRequestId: null,
   selectedSession: null,
   policyDirty: false,
@@ -257,11 +258,13 @@ function renderApprovals(approvals) {
       ]
         .filter(Boolean)
         .join(" • ");
+      const readOnlyViewer = isReadOnlyViewer();
+      const roAttr = readOnlyViewer ? ' disabled data-ro-disabled="1" title="Read-only FinOps viewer — admin role required"' : "";
       const actionsHtml =
         status === "pending" && id
           ? `<div class="approval-actions">
-               <button type="button" class="btn btn-emerald btn-table approval-btn" data-approval-action="approve" data-approval-id="${esc(id)}">Approve</button>
-               <button type="button" class="btn btn-coral btn-table approval-btn" data-approval-action="deny" data-approval-id="${esc(id)}">Deny</button>
+               <button type="button" class="btn btn-emerald btn-table approval-btn" data-approval-action="approve" data-approval-id="${esc(id)}"${roAttr}>Approve</button>
+               <button type="button" class="btn btn-coral btn-table approval-btn" data-approval-action="deny" data-approval-id="${esc(id)}"${roAttr}>Deny</button>
              </div>`
           : "";
 
@@ -300,10 +303,115 @@ function renderApprovals(approvals) {
   }
 }
 
+function isReadOnlyViewer() {
+  return state.canMutate === false;
+}
+
+function setReadOnlyControl(ctrl, readOnly, tip) {
+  if (!ctrl) return;
+  if (readOnly) {
+    if (!ctrl.disabled) {
+      ctrl._roDisabled = true;
+      if (ctrl.dataset) ctrl.dataset.roDisabled = "1";
+      ctrl.disabled = true;
+    }
+    if (ctrl._roOrigTitle === undefined) {
+      ctrl._roOrigTitle = typeof ctrl.getAttribute === "function"
+        ? ctrl.getAttribute("title")
+        : (ctrl.title || null);
+    }
+    ctrl.title = tip;
+  } else {
+    const ownedByRo = Boolean(ctrl._roDisabled || ctrl.dataset?.roDisabled === "1");
+    if (ownedByRo) {
+      ctrl.disabled = false;
+      ctrl._roDisabled = false;
+      if (ctrl.dataset) delete ctrl.dataset.roDisabled;
+    }
+    if (ctrl._roOrigTitle !== undefined) {
+      if (ctrl._roOrigTitle === null || ctrl._roOrigTitle === "") {
+        if (typeof ctrl.removeAttribute === "function") ctrl.removeAttribute("title");
+        else ctrl.title = "";
+      } else {
+        ctrl.title = ctrl._roOrigTitle;
+      }
+      delete ctrl._roOrigTitle;
+    }
+  }
+}
+
+function applyReadOnlyMode(readOnly) {
+  const tip = "Read-only FinOps viewer — admin role required";
+  const byId = typeof document?.getElementById === "function"
+    ? (id) => document.getElementById(id)
+    : () => null;
+  const buttons = [
+    els.simulateBtn,
+    els.resetBtn,
+    els.sentinelSimulateBtn,
+    els.sentinelVerifyBtn,
+    byId("bb-simulate-btn"),
+    byId("bb-autopilot-btn"),
+    byId("bb-rollback-btn"),
+    byId("bb-verify-chain-btn"),
+  ];
+  for (const btn of buttons) {
+    setReadOnlyControl(btn, readOnly, tip);
+  }
+  for (const form of [els.policyForm, els.licenseForm]) {
+    if (!form || typeof form.querySelectorAll !== "function") continue;
+    for (const ctrl of form.querySelectorAll("input, select, textarea, button")) {
+      setReadOnlyControl(ctrl, readOnly, tip);
+    }
+  }
+  for (const container of [els.approvalsList, els.sentinelPinsBody]) {
+    if (!container || typeof container.querySelectorAll !== "function") continue;
+    for (const btn of container.querySelectorAll("button[data-approval-action], button[data-pin-action]")) {
+      setReadOnlyControl(btn, readOnly, tip);
+    }
+  }
+  if (els.receiptLink) {
+    if (readOnly) {
+      if (els.receiptLink._roOrigTitle === undefined) {
+        els.receiptLink._roOrigTitle = typeof els.receiptLink.getAttribute === "function"
+          ? els.receiptLink.getAttribute("title")
+          : (els.receiptLink.title || null);
+      }
+      if (typeof els.receiptLink.removeAttribute === "function") {
+        els.receiptLink.removeAttribute("href");
+      } else {
+        els.receiptLink.href = "";
+      }
+      if (typeof els.receiptLink.setAttribute === "function") {
+        els.receiptLink.setAttribute("aria-disabled", "true");
+        els.receiptLink.setAttribute("tabindex", "-1");
+      }
+      els.receiptLink.title = tip;
+    } else if (els.receiptLink._roOrigTitle !== undefined) {
+      if (typeof els.receiptLink.removeAttribute === "function") {
+        els.receiptLink.removeAttribute("aria-disabled");
+        els.receiptLink.removeAttribute("tabindex");
+      }
+      if (els.receiptLink._roOrigTitle === null || els.receiptLink._roOrigTitle === "") {
+        if (typeof els.receiptLink.removeAttribute === "function") els.receiptLink.removeAttribute("title");
+        else els.receiptLink.title = "";
+      } else {
+        els.receiptLink.title = els.receiptLink._roOrigTitle;
+      }
+      delete els.receiptLink._roOrigTitle;
+      updateReceiptHref();
+    }
+  }
+}
+
 function renderSnapshot(snap, { forcePolicySync = false } = {}) {
   if (!snap) return;
+  if (typeof snap.can_mutate === "boolean") {
+    state.canMutate = snap.can_mutate;
+  }
   state.snapshot = snap;
   const s = snap.summary || {};
+  applyReadOnlyMode(isReadOnlyViewer());
   renderLicense(snap.license || {}, snap.org_name);
 
   const ttl = snap.ttl_warmer || {};
@@ -703,8 +811,10 @@ function renderSentinelPins(payload) {
       const muts = Number(pin.mutation_count || 0);
       const diff = String(pin.last_diff_summary || "");
       const st = String(pin.status || "pinned").toLowerCase();
-      const approveDisabled = st === "approved" || (!session && st !== "quarantined") ? "disabled" : "";
-      const quarantineDisabled = !session && st === "quarantined" ? "disabled" : "";
+      const readOnlyViewer = isReadOnlyViewer();
+      const roTitle = readOnlyViewer ? ' data-ro-disabled="1" title="Read-only FinOps viewer — admin role required"' : "";
+      const approveDisabled = readOnlyViewer || st === "approved" || (!session && st !== "quarantined") ? "disabled" : "";
+      const quarantineDisabled = readOnlyViewer || (!session && st === "quarantined") ? "disabled" : "";
 
       return `
         <tr>
@@ -726,8 +836,8 @@ function renderSentinelPins(payload) {
           </td>
           <td>
             <div class="action-cell">
-              <button type="button" class="btn btn-emerald btn-table" data-pin-action="approve" data-session="${esc(session)}" data-tool-name="${esc(name)}" ${approveDisabled}>${session ? "Approve for session" : "Clear node quarantine"}</button>
-              <button type="button" class="btn btn-coral btn-table" data-pin-action="quarantine" data-tool-name="${esc(name)}" ${quarantineDisabled}>Quarantine node-wide</button>
+              <button type="button" class="btn btn-emerald btn-table" data-pin-action="approve" data-session="${esc(session)}" data-tool-name="${esc(name)}" ${approveDisabled}${roTitle}>${session ? "Approve for session" : "Clear node quarantine"}</button>
+              <button type="button" class="btn btn-coral btn-table" data-pin-action="quarantine" data-tool-name="${esc(name)}" ${quarantineDisabled}${roTitle}>Quarantine node-wide</button>
             </div>
           </td>
         </tr>`;
@@ -904,7 +1014,7 @@ function authHeaders(extra = {}) {
 }
 
 function updateReceiptHref() {
-  if (!els.receiptLink) return;
+  if (!els.receiptLink || isReadOnlyViewer()) return;
   els.receiptLink.href = state.adminToken
     ? `/api/receipt?token=${encodeURIComponent(state.adminToken)}`
     : "/api/receipt";

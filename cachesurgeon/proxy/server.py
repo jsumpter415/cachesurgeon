@@ -4347,6 +4347,17 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Any) -> Response:
+        if cfg.origin_secret:
+            is_health = request.url.path == "/api/health" and request.method in {"GET", "HEAD", "OPTIONS"}
+            if not is_health:
+                provided = request.headers.get("x-cachesurgeon-origin-auth", "").strip()
+                if not provided or not hmac.compare_digest(provided, cfg.origin_secret):
+                    resp = JSONResponse(status_code=403, content={"detail": "Direct origin access forbidden."})
+                    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+                    resp.headers.setdefault("X-Frame-Options", "DENY")
+                    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+                    resp.headers.setdefault("X-CacheSurgeon-Version", __version__)
+                    return resp
         response = await call_next(request)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -4374,6 +4385,8 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
 
     async def _require_role(request: Request, *, role_check: Any, role_label: str) -> None:
         if _matches_admin_token(request):
+            request.state.viewer_role = "admin"
+            request.state.can_mutate = True
             return
         has_jwt_hdr = bool(request.headers.get("x-cachesurgeon-jwt", "").strip())
         has_cs_key = bool(request.headers.get("x-cachesurgeon-key", "").strip())
@@ -4385,19 +4398,41 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             if principal is not None:
                 if role_check(principal):
                     request.state.verified_principal = principal
+                    request.state.viewer_role = principal.role
+                    request.state.can_mutate = is_admin_role(principal)
                     return
                 raise HTTPException(status_code=403, detail=f"{role_label} role required.")
         if cfg.oidc_required:
             principal = await _resolve_identity(request)
             if principal is not None and role_check(principal):
                 request.state.verified_principal = principal
+                request.state.viewer_role = principal.role
+                request.state.can_mutate = is_admin_role(principal)
                 return
             raise HTTPException(status_code=403, detail=f"{role_label} role required.")
         if not cfg.admin_token:
             if cfg.proxy_api_keys:
                 raise HTTPException(status_code=403, detail="Configure an administrator token for team access.")
+            # Explicit local single-user no-auth mode
+            request.state.viewer_role = "admin"
+            request.state.can_mutate = True
             return
         raise HTTPException(status_code=401, detail="Invalid or missing admin token.")
+
+    def _viewer_snapshot(request: Request, snap: dict[str, Any]) -> dict[str, Any]:
+        out = dict(snap)
+        principal = getattr(request.state, "verified_principal", None)
+        if principal is not None:
+            out["viewer_role"] = principal.role
+            out["can_mutate"] = is_admin_role(principal)
+        elif hasattr(request.state, "can_mutate"):
+            out["viewer_role"] = str(getattr(request.state, "viewer_role", "unknown"))
+            out["can_mutate"] = bool(request.state.can_mutate)
+        else:
+            # Fail closed if authorization metadata was not explicitly established.
+            out["viewer_role"] = "unknown"
+            out["can_mutate"] = False
+        return out
 
     async def _require_admin(request: Request) -> None:
         await _require_role(request, role_check=is_admin_role, role_label="Admin")
@@ -4470,7 +4505,7 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
     @app.get("/api/metrics")
     async def metrics(request: Request) -> dict[str, Any]:
         await _require_finops_or_admin(request)
-        return runtime.snapshot()
+        return _viewer_snapshot(request, runtime.snapshot())
 
     @app.get("/api/finops/export")
     async def finops_export(
@@ -4552,6 +4587,8 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         status = runtime.apply_license(req.license_key, req.public_key_b64)
         return {"license": status.__dict__, "snapshot": runtime.snapshot()}
 
+    _MAX_BILLING_WEBHOOK_BYTES = 1024 * 1024
+
     @app.post("/api/webhooks/billing")
     async def billing_webhook(request: Request) -> dict[str, Any]:
         if not cfg.webhook_secret or not cfg.vendor_private_key_b64:
@@ -4559,7 +4596,21 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
                 status_code=503,
                 detail="Billing webhook provisioning is not configured on this instance.",
             )
-        raw_body = await request.body()
+        cl_hdr = request.headers.get("content-length")
+        if cl_hdr is not None:
+            try:
+                if int(cl_hdr) > _MAX_BILLING_WEBHOOK_BYTES:
+                    raise HTTPException(status_code=413, detail="Webhook payload exceeds 1 MiB limit.")
+            except ValueError:
+                raise HTTPException(status_code=400, detail="Invalid Content-Length header.")
+        chunks: list[bytes] = []
+        total_bytes = 0
+        async for chunk in request.stream():
+            total_bytes += len(chunk)
+            if total_bytes > _MAX_BILLING_WEBHOOK_BYTES:
+                raise HTTPException(status_code=413, detail="Webhook payload exceeds 1 MiB limit.")
+            chunks.append(chunk)
+        raw_body = b"".join(chunks)
         sig_header = (
             request.headers.get("stripe-signature")
             or request.headers.get("x-signature")
@@ -4647,7 +4698,18 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             )
         if not sent or not completed:
             raise HTTPException(status_code=503, detail="License email delivery is pending. Please retry.")
-        return result
+        # Never return plaintext license_key or buyer PII in webhook response logs.
+        return {
+            "provisioned": True,
+            "event_id": event_id,
+            "event_type": result.get("event_type", event_type),
+            "tier": result.get("tier"),
+            "org": result.get("org"),
+            "seats": result.get("seats"),
+            "valid_days": result.get("valid_days"),
+            "key_fingerprint": hashlib.sha256(result["license_key"].encode()).hexdigest()[:16],
+            "email_delivery": result.get("email_delivery"),
+        }
 
     @app.post("/api/demo/simulate")
     async def demo_simulate(request: Request) -> dict[str, Any]:
@@ -4914,12 +4976,22 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
 
         async def _stream() -> AsyncIterator[str]:
             try:
-                yield f"data: {json.dumps({'type': 'init', 'snapshot': runtime.snapshot()})}\n\n"
+                init_payload = {
+                    "type": "init",
+                    "snapshot": _viewer_snapshot(request, runtime.snapshot()),
+                }
+                yield f"data: {json.dumps(init_payload)}\n\n"
                 while True:
                     if await request.is_disconnected():
                         break
                     try:
                         event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        if isinstance(event, dict) and isinstance(event.get("snapshot"), dict):
+                            # Copy per subscriber so role flags never leak across viewers.
+                            event = {
+                                **event,
+                                "snapshot": _viewer_snapshot(request, event["snapshot"]),
+                            }
                         yield f"data: {json.dumps(event)}\n\n"
                     except asyncio.TimeoutError:
                         yield ": keepalive\n\n"

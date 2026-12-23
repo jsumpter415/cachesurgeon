@@ -140,11 +140,30 @@ def _print_startup_error(
     return _print_storage_error(data_dir, exc, explicit_override=explicit_override)
 
 
+def _default_start_host() -> str:
+    return os.environ.get("CACHESURGEON_HOST", "").strip() or "127.0.0.1"
+
+
+def _default_start_port() -> int:
+    for env_name in ("CACHESURGEON_PORT", "PORT"):
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            continue
+        try:
+            parsed = int(raw)
+        except ValueError:
+            continue
+        if 1 <= parsed <= 65535:
+            return parsed
+    return 8787
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cachesurgeon",
         description="CacheSurgeon — Active AI Agent Prefix-Cache Surgeon, Secret Vault & Circuit Breaker.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--data-dir", type=Path, default=None, help="SQLite ledger directory.")
     parser.add_argument("--policy", type=Path, default=None, help="Path to cachesurgeon.policy.yaml policy pack.")
     parser.add_argument("--policy-profile", type=str, default="", help="Named environment profile inside policy YAML.")
@@ -162,8 +181,8 @@ def build_parser() -> argparse.ArgumentParser:
     start_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
     start_p.add_argument("--policy", dest="sub_policy", type=Path, default=None, help="Path to cachesurgeon.policy.yaml policy pack.")
     start_p.add_argument("--policy-profile", dest="sub_policy_profile", type=str, default="", help="Named environment profile inside policy YAML.")
-    start_p.add_argument("--host", default="127.0.0.1")
-    start_p.add_argument("--port", type=int, default=8787)
+    start_p.add_argument("--host", default=None, help="Bind host (defaults to CACHESURGEON_HOST or 127.0.0.1).")
+    start_p.add_argument("--port", type=int, default=None, help="Bind port (defaults to CACHESURGEON_PORT, PORT, or 8787).")
 
     receipt_p = sub.add_parser("receipt", help="Export the printable Executive ROI & Security Receipt.")
     receipt_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
@@ -858,8 +877,15 @@ def main(argv: list[str] | None = None) -> int:
         console.print(table)
         return 0
 
-    host = getattr(args, "host", "127.0.0.1")
-    port = getattr(args, "port", 8787)
+    host = getattr(args, "host", None) or _default_start_host()
+    port_arg = getattr(args, "port", None)
+    if port_arg is not None:
+        port = int(port_arg)
+        if not (0 <= port <= 65535):
+            print(f"Invalid --port {port}: must be between 0 and 65535.", file=sys.stderr)
+            return 2
+    else:
+        port = _default_start_port()
     try:
         app = create_app(settings=settings)
     except (OSError, sqlite3.Error, ValueError, FileNotFoundError) as exc:

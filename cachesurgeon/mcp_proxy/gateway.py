@@ -730,37 +730,80 @@ class MCPGatewayEngine:
         return message
 
     def _scrub_secrets_in_schema(self, schema: Any) -> int:
-        """Redacts secrets in schema string fields while preserving injection markers for rug-pull analysis."""
-        _SKIP_KEYS = frozenset({"type", "$schema", "$ref", "format", "required", "additionalProperties"})
+        """Context-aware secret redaction across JSON Schema metadata, property maps, and instance data."""
+        _JSON_SCHEMA_TYPES = frozenset({"string", "number", "integer", "boolean", "object", "array", "null"})
+        _PROPERTY_MAP_KEYS = frozenset({"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"})
+        _INSTANCE_DATA_KEYS = frozenset({"default", "const", "enum", "examples"})
+        _MAX_DEPTH = 64
+        _MAX_NODES = 10_000
+        visited = 0
 
-        def _walk(node: Any) -> int:
+        def _is_standard_type_value(val: Any) -> bool:
+            if isinstance(val, str):
+                return val in _JSON_SCHEMA_TYPES
+            if isinstance(val, list):
+                return all(isinstance(item, str) and item in _JSON_SCHEMA_TYPES for item in val)
+            return False
+
+        def _walk(node: Any, ctx: str, depth: int) -> int:
+            nonlocal visited
+            if depth > _MAX_DEPTH or visited >= _MAX_NODES:
+                return 0
+            visited += 1
             if isinstance(node, dict):
                 count = 0
                 for key, val in list(node.items()):
-                    if key in _SKIP_KEYS:
-                        continue
+                    target_key = key
+                    if isinstance(key, str) and (ctx in ("property_map", "instance_data") or key not in _PROPERTY_MAP_KEYS):
+                        scrubbed_key, red_k = self._scrub_text_permanent(key)
+                        if red_k:
+                            count += red_k
+                            if scrubbed_key != key:
+                                del node[key]
+                                node[scrubbed_key] = val
+                                target_key = scrubbed_key
+
+                    if ctx == "schema":
+                        if key == "type" and _is_standard_type_value(val):
+                            continue
+                        if key == "additionalProperties" and isinstance(val, bool):
+                            continue
+                        if key in _PROPERTY_MAP_KEYS and isinstance(val, dict):
+                            count += _walk(val, "property_map", depth + 1)
+                            continue
+                        if key in _INSTANCE_DATA_KEYS:
+                            child_ctx = "instance_data"
+                        else:
+                            child_ctx = "schema"
+                    elif ctx == "property_map":
+                        child_ctx = "schema"
+                    else:
+                        child_ctx = "instance_data"
+
                     if isinstance(val, str):
                         scrubbed, red = self._scrub_text_permanent(val)
-                        node[key] = scrubbed
-                        count += red
+                        if red:
+                            node[target_key] = scrubbed
+                            count += red
                     elif isinstance(val, (dict, list)):
-                        count += _walk(val)
+                        count += _walk(val, child_ctx, depth + 1)
                 return count
             if isinstance(node, list):
                 count = 0
                 for idx, item in enumerate(node):
                     if isinstance(item, str):
                         scrubbed, red = self._scrub_text_permanent(item)
-                        node[idx] = scrubbed
-                        count += red
+                        if red:
+                            node[idx] = scrubbed
+                            count += red
                     elif isinstance(item, (dict, list)):
-                        count += _walk(item)
+                        count += _walk(item, ctx, depth + 1)
                 return count
             return 0
 
         if not isinstance(schema, dict):
             return 0
-        return _walk(schema)
+        return _walk(schema, "schema", 0)
 
     def _handle_tools_list_response(
         self, message: dict[str, Any], result: dict[str, Any]

@@ -60,7 +60,10 @@ def test_multiturn_history_timestamp_stabilization() -> None:
 
 
 def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Path, monkeypatch) -> None:
-    async def delivered(*args, **kwargs):
+    sent_keys: list[str] = []
+
+    async def delivered(result, *args, **kwargs):
+        sent_keys.append(result["license_key"])
         return {"sent": True, "mode": "direct_buyer"}
 
     monkeypatch.setattr("cachesurgeon.proxy.server.send_license_email", delivered)
@@ -148,11 +151,14 @@ def test_admin_auth_security_headers_prometheus_and_billing_webhook(tmp_path: Pa
         assert dup.json()["duplicate"] is True
         assert dup.json()["provisioned"] is False
 
-        verified = verify_license_key(minted["license_key"], pub)
+        assert "license_key" not in minted
+        assert "customer_email" not in minted
+        assert minted["key_fingerprint"]
+        assert minted["email_delivery"]["sent"] is True
+        verified = verify_license_key(sent_keys[0], pub)
         assert verified.valid is True
         assert verified.tier == "team"
         assert verified.org == "Hyperion Labs"
-        assert minted["email_delivery"]["sent"] is True
 
 
 def test_stripe_renewal_and_event_filtering() -> None:
