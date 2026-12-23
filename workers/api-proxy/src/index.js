@@ -1,4 +1,4 @@
-const UPSTREAM_ORIGIN = "https://cachesurgeon-gateway.onrender.com";
+const UPSTREAM_ORIGIN = "https://cachesurgeon-gateway-production.up.railway.app";
 
 export default {
   async fetch(request) {

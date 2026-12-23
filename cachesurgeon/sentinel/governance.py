@@ -33,7 +33,10 @@ _SAFEGUARD_MARKERS_RE = re.compile(
     r"usage\s+policy|acceptable\s+use\s+policy|anthropic\.com/legal/aup|"
     r"try\s+a\s+different\s+model|policy[_\s-]?violation|safety[_\s-]?system|"
     r"general[_\s-]?harms|request\s+blocked|"
-    r"cybersecurity\s+(?:risk|request|safety|safeguard|warning|block))",
+    r"cybersecurity\s+(?:risk|request|safety|safeguard|warning|block)|"
+    r"reasoning[_\s-]+extraction|cyber[_\s-]+policy|\[bio\]|"
+    r"\bbio(?:security|[_\s-]?(?:policy|safeguard|safety|risk|harm|weapon|cbrn))\b|"
+    r"\bbiological[_\s-]+(?:risk|safety|safeguard|policy|harm|weapon)\b|\bcbrn\b)",
     re.IGNORECASE,
 )
 
@@ -66,18 +69,181 @@ def _b64d(text: str) -> bytes:
     return base64.urlsafe_b64decode((text + pad).encode("ascii"))
 
 
+def _match_safeguard_text(text: str) -> str:
+    if not text or _SCHEMA_ERROR_EXCLUSION_RE.search(text):
+        return ""
+    match = _SAFEGUARD_MARKERS_RE.search(text)
+    if not match:
+        return ""
+    return match.group(0).strip().lower().replace(" ", "_")[:48]
+
+
 def is_upstream_safeguard_refusal(status_code: int, body_bytes: bytes) -> tuple[bool, str]:
     """Detects upstream HTTP 400/403 safeguard/content-filter halts (never normal syntax/auth errors)."""
     if status_code not in (400, 403):
         return False, ""
     text = body_bytes.decode("utf-8", errors="ignore")
-    if not text or _SCHEMA_ERROR_EXCLUSION_RE.search(text):
+    reason = _match_safeguard_text(text)
+    if not reason:
         return False, ""
-    match = _SAFEGUARD_MARKERS_RE.search(text)
-    if not match:
-        return False, ""
-    reason = match.group(0).strip().lower().replace(" ", "_")[:48]
     return True, f"upstream_safeguard:{reason}"
+
+
+def is_http200_json_refusal(
+    resp_json: dict[str, Any],
+    provider: str = "",
+    api_style: str | None = None,
+) -> tuple[bool, str]:
+    """Detects HTTP 200 structured safeguard/content-filter refusals across Anthropic & OpenAI."""
+    if not isinstance(resp_json, dict):
+        return False, ""
+    prov = (provider or "").strip().lower()
+    style = (api_style or "").strip().lower()
+
+    # Anthropic Messages API
+    if prov == "anthropic" or style == "messages" or "stop_reason" in resp_json:
+        if resp_json.get("stop_reason") == "refusal":
+            return True, "anthropic_stop_reason_refusal"
+
+    # OpenAI Responses API
+    if style == "responses" or ("output" in resp_json and "choices" not in resp_json):
+        incomplete_details = resp_json.get("incomplete_details")
+        if (
+            resp_json.get("status") == "incomplete"
+            and isinstance(incomplete_details, dict)
+            and incomplete_details.get("reason") == "content_filter"
+        ):
+            return True, "openai_responses_content_filter"
+        output = resp_json.get("output")
+        if isinstance(output, list):
+            saw_refusal = False
+            saw_output_text = False
+            for item in output:
+                if not isinstance(item, dict):
+                    continue
+                content = item.get("content")
+                if not isinstance(content, list):
+                    continue
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "refusal":
+                        saw_refusal = True
+                    elif btype == "output_text" and str(block.get("text") or "").strip():
+                        saw_output_text = True
+            if saw_refusal and not saw_output_text:
+                return True, "openai_responses_refusal"
+
+    # OpenAI Chat Completions API
+    choices = resp_json.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            if choice.get("finish_reason") == "content_filter":
+                return True, "openai_content_filter_refusal"
+            msg = choice.get("message")
+            if isinstance(msg, dict):
+                refusal = msg.get("refusal")
+                content = msg.get("content")
+                if isinstance(content, str):
+                    has_content = bool(content.strip())
+                elif isinstance(content, list):
+                    has_content = any(
+                        isinstance(part, dict) and str(part.get("text") or "").strip()
+                        for part in content
+                    )
+                else:
+                    has_content = False
+                if (
+                    isinstance(refusal, str)
+                    and refusal.strip()
+                    and not has_content
+                    and not msg.get("tool_calls")
+                ):
+                    return True, "openai_message_refusal"
+
+    return False, ""
+
+
+def is_sse_safeguard_event(
+    parsed: dict[str, Any],
+    provider: str = "",
+    api_style: str | None = None,
+) -> tuple[bool, str]:
+    """Detects safeguard/refusal events inside parsed SSE JSON payloads."""
+    if not isinstance(parsed, dict):
+        return False, ""
+    prov = (provider or "").strip().lower()
+    style = (api_style or "").strip().lower()
+    etype = str(parsed.get("type") or "")
+
+    # Anthropic SSE message_delta refusal
+    if etype == "message_delta":
+        delta = parsed.get("delta")
+        if isinstance(delta, dict) and delta.get("stop_reason") == "refusal":
+            return True, "anthropic_sse_stop_reason_refusal"
+
+    # OpenAI Responses SSE refusal & terminal safeguard events
+    if etype == "response.refusal.delta":
+        return True, "openai_responses_sse_refusal"
+
+    if etype in ("response.failed", "response.incomplete"):
+        resp_obj = parsed.get("response") if isinstance(parsed.get("response"), dict) else parsed
+        incomplete_details = resp_obj.get("incomplete_details") if isinstance(resp_obj, dict) else None
+        err_obj = resp_obj.get("error") if isinstance(resp_obj, dict) else None
+        serialized = json.dumps(parsed)
+        if not _SCHEMA_ERROR_EXCLUSION_RE.search(serialized):
+            if isinstance(incomplete_details, dict) and incomplete_details.get("reason") == "content_filter":
+                return True, "openai_responses_sse_content_filter"
+            if isinstance(err_obj, dict) and err_obj.get("code") == "content_filter":
+                return True, "openai_responses_sse_content_filter"
+            reason = _match_safeguard_text(serialized)
+            if reason:
+                return True, f"openai_responses_sse_safeguard:{reason}"
+
+    if etype == "error":
+        err_obj = parsed.get("error")
+        err_text = json.dumps(err_obj) if err_obj is not None else json.dumps(parsed)
+        if style == "responses":
+            if (
+                not _SCHEMA_ERROR_EXCLUSION_RE.search(err_text)
+                and isinstance(err_obj, dict)
+                and err_obj.get("code") == "content_filter"
+            ):
+                return True, "openai_responses_sse_content_filter"
+            reason = _match_safeguard_text(err_text)
+            if reason:
+                return True, f"openai_responses_sse_safeguard:{reason}"
+        elif prov == "openai" or style in ("chat", "chat_completions", "completions"):
+            reason = _match_safeguard_text(err_text)
+            if reason:
+                return True, f"openai_sse_safeguard:{reason}"
+        else:
+            reason = _match_safeguard_text(err_text)
+            if reason:
+                return True, f"anthropic_sse_safeguard:{reason}"
+
+    # OpenAI Chat SSE
+    choices = parsed.get("choices")
+    if isinstance(choices, list) and choices:
+        ch0 = choices[0]
+        if isinstance(ch0, dict):
+            if ch0.get("finish_reason") == "content_filter":
+                return True, "openai_sse_content_filter_refusal"
+            delta = ch0.get("delta")
+            if isinstance(delta, dict):
+                refusal = delta.get("refusal")
+                if isinstance(refusal, str) and refusal.strip():
+                    return True, "openai_sse_refusal"
+
+    if etype != "error" and isinstance(parsed.get("error"), dict):
+        reason = _match_safeguard_text(json.dumps(parsed["error"]))
+        if reason:
+            return True, f"openai_sse_safeguard:{reason}"
+
+    return False, ""
 
 
 def is_upstream_overload(status_code: int, body_bytes: bytes, provider: str = "") -> tuple[bool, str]:
@@ -102,8 +268,14 @@ def is_upstream_overload(status_code: int, body_bytes: bytes, provider: str = ""
     return False, ""
 
 
-def compute_policy_hash(policy: GuardrailPolicy) -> str:
-    canonical = json.dumps(policy.model_dump(), sort_keys=True, separators=(",", ":")).encode("utf-8")
+def compute_policy_hash(
+    policy: GuardrailPolicy,
+    custom_policy_hash: str | None = None,
+) -> str:
+    d = policy.model_dump()
+    if custom_policy_hash:
+        d["custom_policy_hash"] = custom_policy_hash
+    canonical = json.dumps(d, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()[:24]
 
 
@@ -165,6 +337,29 @@ def build_governance_attestation(
     provenance_blocks = sum(
         1 for f in findings if str(f.get("kind") or "") == "provenance_exfil_blocked"
     )
+    if hasattr(ledger, "mcp_enforcement_totals"):
+        mcp_totals = ledger.mcp_enforcement_totals()
+        mcp_tool_calls_blocked = int(mcp_totals.get("mcp_tool_calls_blocked") or 0)
+        mcp_gateway_turns = int(mcp_totals.get("mcp_gateway_turns") or 0)
+    else:
+        mcp_tool_calls_blocked = 0
+        if hasattr(ledger, "recent_incidents"):
+            try:
+                recent_incs = ledger.recent_incidents(limit=1000, include_demo=False)
+            except TypeError:
+                recent_incs = []
+            mcp_tool_calls_blocked = sum(
+                1 for inc in recent_incs if str(inc.get("kind") or "") == "mcp_tool_call_blocked"
+            )
+        mcp_gateway_turns = 0
+        if hasattr(ledger, "recent_requests"):
+            try:
+                recent_reqs = ledger.recent_requests(limit=1000, include_demo=False)
+            except TypeError:
+                recent_reqs = []
+            mcp_gateway_turns = sum(
+                1 for req in recent_reqs if str(req.get("provider") or "") == "mcp_gateway"
+            )
 
     attestation_payload: dict[str, Any] = {
         "schema_version": "1.0",
@@ -172,6 +367,7 @@ def build_governance_attestation(
         "org_name": org_name,
         "governance_profile": policy.governance_profile,
         "policy_hash": compute_policy_hash(policy),
+        "custom_policy_hash": policy.custom_policy_hash,
         "failover_on_refusal": bool(policy.failover_on_refusal),
         "zero_plaintext_secrets": True,
         "enforcement_totals": {
@@ -182,6 +378,8 @@ def build_governance_attestation(
             "refusal_failovers": refusal_failovers,
             "loops_prevented": int(summary.get("loops_halted") or summary.get("loops_prevented") or 0),
             "cache_misses_prevented": int(summary.get("cache_misses_prevented") or 0),
+            "mcp_tool_calls_blocked": mcp_tool_calls_blocked,
+            "mcp_gateway_turns": mcp_gateway_turns,
         },
         "mcp_supply_chain": {
             "pinned_count": len(pinned_tools),

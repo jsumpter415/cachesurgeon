@@ -130,6 +130,7 @@ class ToolResultReport:
     inspected_count: int = 0
     would_compact_count: int = 0
     compacted_count: int = 0
+    skipped_cached_prefix_count: int = 0
     chars_saved: int = 0
     potential_chars_saved: int = 0
     estimated_tokens_saved: int = 0
@@ -367,7 +368,18 @@ def _snap_tail(text: str, budget: int) -> str:
     return chunk
 
 
-def _format_marker(omitted: int, sha12: str) -> str:
+def _count_lines(text: str) -> int:
+    if not text:
+        return 0
+    stripped = text.strip("\r\n")
+    if not stripped:
+        return 0
+    return stripped.count("\n") + 1
+
+
+def _format_marker(omitted: int, sha12: str, omitted_lines: int = 0) -> str:
+    if omitted_lines > 0:
+        return f"{COMPACTION_MARKER_PREFIX} omitted {omitted} chars ({omitted_lines} lines), sha256={sha12}]"
     return f"{COMPACTION_MARKER_PREFIX} omitted {omitted} chars, sha256={sha12}]"
 
 
@@ -440,18 +452,21 @@ def _assemble_diag_parts(
     n2: int,
     omitted_total: int,
     sha12: str,
+    l1: int = 0,
+    l2: int = 0,
+    omitted_lines_total: int = 0,
 ) -> list[str]:
     parts: list[str] = []
     if head:
         parts.append(head)
     if n1 > 0:
-        parts.append(_format_marker(n1, sha12))
+        parts.append(_format_marker(n1, sha12, l1 if n2 > 0 else omitted_lines_total))
     if diag_block:
         parts.append(diag_block)
     if n2 > 0:
-        parts.append(_format_marker(n2, sha12))
+        parts.append(_format_marker(n2, sha12, l2))
     elif n1 == 0:
-        parts.append(_format_marker(omitted_total, sha12))
+        parts.append(_format_marker(omitted_total, sha12, omitted_lines_total))
     if tail:
         parts.append(tail)
     return parts
@@ -459,9 +474,13 @@ def _assemble_diag_parts(
 
 def _compact_plain_text(text: str, max_chars: int, sha12: str) -> str:
     orig_len = len(text)
-    sample_marker = _format_marker(orig_len, sha12)
-    if max_chars < len(sample_marker):
+    total_lines = _count_lines(text)
+    plain_marker = _format_marker(orig_len, sha12)
+    sample_marker = _format_marker(orig_len, sha12, total_lines)
+    if max_chars < len(plain_marker):
         return text
+    if max_chars < len(sample_marker):
+        return plain_marker
     if max_chars <= len(sample_marker) + 4:
         return sample_marker
 
@@ -485,8 +504,11 @@ def _compact_plain_text(text: str, max_chars: int, sha12: str) -> str:
         head = _snap_head(text, int(usable_single * 0.55))
         tail = _snap_tail(text[len(head) :], usable_single - len(head))
         for _ in range(6):
+            end_pos = orig_len - len(tail) if tail else orig_len
+            omitted_slice = text[len(head) : end_pos]
             omitted = max(1, orig_len - len(head) - len(tail))
-            marker = _format_marker(omitted, sha12)
+            omitted_lines = _count_lines(omitted_slice)
+            marker = _format_marker(omitted, sha12, omitted_lines)
             result = "\n".join(p for p in (head, marker, tail) if p)
             if len(result) <= max_chars:
                 return result
@@ -497,15 +519,33 @@ def _compact_plain_text(text: str, max_chars: int, sha12: str) -> str:
                 tail = tail[min(len(tail), over) :]
             else:
                 break
-        fallback_marker = _format_marker(orig_len, sha12)
-        return fallback_marker if len(fallback_marker) <= max_chars else text
+        if len(sample_marker) <= max_chars:
+            return sample_marker
+        return plain_marker if len(plain_marker) <= max_chars else text
 
+    orig_middle_start = len(head)
     diag_block = "\n".join(diag_lines)
     for _ in range(8):
         omitted_total = max(1, orig_len - len(head) - len(diag_block) - len(tail))
         n1 = min(omitted_total, max(0, first_offset or 0))
         n2 = max(0, omitted_total - n1)
-        parts = _assemble_diag_parts(head, diag_block, tail, n1, n2, omitted_total, sha12)
+        kept_lines = _count_lines(head) + _count_lines(diag_block) + _count_lines(tail)
+        omitted_lines_total = max(0, total_lines - kept_lines)
+        slice1_end = orig_middle_start + (first_offset or 0)
+        l1 = min(omitted_lines_total, _count_lines(text[len(head) : slice1_end]))
+        l2 = max(0, omitted_lines_total - l1)
+        parts = _assemble_diag_parts(
+            head,
+            diag_block,
+            tail,
+            n1,
+            n2,
+            omitted_total,
+            sha12,
+            l1=l1,
+            l2=l2,
+            omitted_lines_total=omitted_lines_total,
+        )
         result = "\n".join(parts)
         if len(result) <= max_chars:
             return result
@@ -519,8 +559,9 @@ def _compact_plain_text(text: str, max_chars: int, sha12: str) -> str:
         else:
             break
 
-    fallback_marker = _format_marker(orig_len, sha12)
-    return fallback_marker if len(fallback_marker) <= max_chars else text
+    if len(sample_marker) <= max_chars:
+        return sample_marker
+    return plain_marker if len(plain_marker) <= max_chars else text
 
 
 def _compact_text(text: str, max_chars: int) -> str:
@@ -555,6 +596,22 @@ def _is_already_compacted(text: str) -> bool:
     return False
 
 
+def _anthropic_last_msg_breakpoint(msgs: list[Any]) -> tuple[int, int | None] | None:
+    """Finds the last Anthropic cache_control breakpoint (msg_idx, part_idx_or_None) in messages."""
+    last_bp: tuple[int, int | None] | None = None
+    for m_idx, msg in enumerate(msgs):
+        if not isinstance(msg, dict):
+            continue
+        if "cache_control" in msg:
+            last_bp = (m_idx, None)
+        content = msg.get("content")
+        if isinstance(content, list):
+            for p_idx, part in enumerate(content):
+                if isinstance(part, dict) and "cache_control" in part:
+                    last_bp = (m_idx, p_idx)
+    return last_bp
+
+
 class ToolResultSurgeon:
     """Inspects tool results for indirect prompt injections and compacts oversized payloads."""
 
@@ -566,6 +623,7 @@ class ToolResultSurgeon:
         compaction_mode: str = "audit",
         max_chars: int = 16_000,
         injection_mode: str = "audit",
+        trailing_only: bool = False,
     ) -> tuple[dict[str, Any], ToolResultReport]:
         report = ToolResultReport()
         if not isinstance(payload, dict):
@@ -583,6 +641,8 @@ class ToolResultSurgeon:
         def _handle_text_slots(
             tool_call_id: str,
             slots: list[tuple[Any, Any, str]],
+            *,
+            allow_compact: bool = True,
         ) -> None:
             """Processes one tool result item's text slots: [(container, key_or_idx, text), ...]."""
             nonlocal mutated
@@ -619,6 +679,7 @@ class ToolResultSurgeon:
             # 2. Structure-aware, diagnostic-preserving compaction & write-back
             item_would_compact = False
             item_compacted = False
+            item_skipped_prefix = False
 
             if working_texts:
                 total_len = sum(len(t) for t in working_texts)
@@ -646,16 +707,19 @@ class ToolResultSurgeon:
                             len(working) > block_budget
                             and not _is_already_compacted(working)
                         ):
-                            compacted = _compact_text(working, block_budget)
-                            saved = len(working) - len(compacted)
-                            if saved > 0:
-                                if compaction_mode == "audit":
-                                    item_would_compact = True
-                                    report.potential_chars_saved += saved
-                                elif compaction_mode == "compact":
-                                    item_compacted = True
-                                    report.chars_saved += saved
-                                    final_text = compacted
+                            if not allow_compact:
+                                item_skipped_prefix = True
+                            else:
+                                compacted = _compact_text(working, block_budget)
+                                saved = len(working) - len(compacted)
+                                if saved > 0:
+                                    if compaction_mode == "audit":
+                                        item_would_compact = True
+                                        report.potential_chars_saved += saved
+                                    elif compaction_mode == "compact":
+                                        item_compacted = True
+                                        report.chars_saved += saved
+                                        final_text = compacted
 
                     if final_text != orig_text and (
                         injection_mode == "sanitize" or compaction_mode == "compact"
@@ -663,6 +727,8 @@ class ToolResultSurgeon:
                         container[key] = final_text
                         mutated = True
 
+            if item_skipped_prefix:
+                report.skipped_cached_prefix_count += 1
             if item_would_compact:
                 report.would_compact_count += 1
             if item_compacted:
@@ -671,19 +737,33 @@ class ToolResultSurgeon:
         if protocol == "anthropic_messages":
             msgs = out.get("messages")
             if isinstance(msgs, list):
-                for msg in msgs:
+                last_bp = _anthropic_last_msg_breakpoint(msgs) if trailing_only else None
+                last_asst_idx = -1
+                if trailing_only:
+                    for m_idx, msg in enumerate(msgs):
+                        if isinstance(msg, dict) and msg.get("role") == "assistant":
+                            last_asst_idx = m_idx
+                for m_idx, msg in enumerate(msgs):
                     if not isinstance(msg, dict):
                         continue
                     content = msg.get("content")
                     if not isinstance(content, list):
                         continue
-                    for part in content:
+                    for p_idx, part in enumerate(content):
                         if not isinstance(part, dict) or part.get("type") != "tool_result":
                             continue
+                        allow_compact = True
+                        if trailing_only:
+                            if m_idx < last_asst_idx:
+                                allow_compact = False
+                            elif last_bp is not None:
+                                bp_m, bp_p = last_bp
+                                if m_idx < bp_m or (m_idx == bp_m and (bp_p is None or p_idx <= bp_p)):
+                                    allow_compact = False
                         call_id = str(part.get("tool_use_id") or "")
                         nested = part.get("content")
                         if isinstance(nested, str):
-                            _handle_text_slots(call_id, [(part, "content", nested)])
+                            _handle_text_slots(call_id, [(part, "content", nested)], allow_compact=allow_compact)
                         elif isinstance(nested, list):
                             slots = [
                                 (sub, "text", sub["text"])
@@ -693,22 +773,35 @@ class ToolResultSurgeon:
                                 and isinstance(sub.get("text"), str)
                             ]
                             if slots:
-                                _handle_text_slots(call_id, slots)
+                                _handle_text_slots(call_id, slots, allow_compact=allow_compact)
                             else:
                                 report.inspected_count += 1
 
         elif protocol == "openai_responses":
             inp = out.get("input")
             if isinstance(inp, list):
-                for item in inp:
+                last_asst_idx = -1
+                last_call_idx = -1
+                if trailing_only:
+                    for idx, item in enumerate(inp):
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("role") == "assistant":
+                            last_asst_idx = idx
+                        if item.get("type") in ("function_call", "custom_tool_call"):
+                            last_call_idx = idx
+                for idx, item in enumerate(inp):
                     if not isinstance(item, dict):
                         continue
                     if item.get("type") not in ("function_call_output", "custom_tool_call_output"):
                         continue
+                    allow_compact = (
+                        not trailing_only or (idx >= last_asst_idx and idx >= last_call_idx)
+                    )
                     call_id = str(item.get("call_id") or "")
                     output_val = item.get("output")
                     if isinstance(output_val, str):
-                        _handle_text_slots(call_id, [(item, "output", output_val)])
+                        _handle_text_slots(call_id, [(item, "output", output_val)], allow_compact=allow_compact)
                     elif isinstance(output_val, list):
                         slots = [
                             (sub, "text", sub["text"])
@@ -718,7 +811,7 @@ class ToolResultSurgeon:
                             and isinstance(sub.get("text"), str)
                         ]
                         if slots:
-                            _handle_text_slots(call_id, slots)
+                            _handle_text_slots(call_id, slots, allow_compact=allow_compact)
                         else:
                             report.inspected_count += 1
 
@@ -726,13 +819,19 @@ class ToolResultSurgeon:
             # OpenAI Chat Completions
             msgs = out.get("messages")
             if isinstance(msgs, list):
-                for msg in msgs:
+                last_asst_idx = -1
+                if trailing_only:
+                    for m_idx, msg in enumerate(msgs):
+                        if isinstance(msg, dict) and msg.get("role") == "assistant":
+                            last_asst_idx = m_idx
+                for m_idx, msg in enumerate(msgs):
                     if not isinstance(msg, dict) or msg.get("role") != "tool":
                         continue
+                    allow_compact = not trailing_only or m_idx >= last_asst_idx
                     call_id = str(msg.get("tool_call_id") or "")
                     content = msg.get("content")
                     if isinstance(content, str):
-                        _handle_text_slots(call_id, [(msg, "content", content)])
+                        _handle_text_slots(call_id, [(msg, "content", content)], allow_compact=allow_compact)
                     elif isinstance(content, list):
                         slots = [
                             (sub, "text", sub["text"])
@@ -742,7 +841,7 @@ class ToolResultSurgeon:
                             and isinstance(sub.get("text"), str)
                         ]
                         if slots:
-                            _handle_text_slots(call_id, slots)
+                            _handle_text_slots(call_id, slots, allow_compact=allow_compact)
                         else:
                             report.inspected_count += 1
 

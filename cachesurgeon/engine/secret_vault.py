@@ -409,7 +409,7 @@ class SecretVault:
             return node
 
         out: dict[str, Any] | None = None
-        for field_name in ("messages", "system", "input", "instructions"):
+        for field_name in ("messages", "system", "input", "instructions", "contents", "systemInstruction", "system_instruction"):
             if field_name in payload:
                 orig_val = payload[field_name]
                 new_val = _walk(orig_val)

@@ -2,6 +2,8 @@
 
 _Historical snapshot captured on 2026-11-29. The configuration and version numbers below describe that snapshot unless dated otherwise._
 
+**Migration update on 2026-12-23.** The hosted gateway moved from Render to **Railway** (`https://cachesurgeon-gateway-production.up.railway.app`, service `cachesurgeon-gateway`, persistent `/data` volume, `RAILWAY_RUN_UID=0`). The Cloudflare Worker `cachesurgeon-api-proxy` (`https://api.cachesurgeon.com`) now proxies to Railway, and Stripe webhook `we_1UgwSi4bzB59ENlN3GQSOPCx` now targets `https://api.cachesurgeon.com/api/webhooks/billing` with `checkout.session.completed`, `checkout.session.async_payment_succeeded`, and `invoice.paid`. `Dockerfile` omits `VOLUME ["/data"]` for Railway Volumes compatibility.
+
 **Version check on 2026-12-21.** [GitHub releases](https://github.com/jsumpter415/cachesurgeon/releases) and [PyPI](https://pypi.org/project/cachesurgeon/) listed 0.4.0. The [hosted gateway](https://api.cachesurgeon.com/api/health) reported 0.3.2. Check the deployed version separately before relying on billing fixes. A published package does not establish which version serves a webhook.
 
 ---
@@ -37,7 +39,7 @@ _Historical snapshot captured on 2026-11-29. The configuration and version numbe
 | `A` | `cachesurgeon.com` | `185.199.110.153` | No | Auto | GitHub Pages apex |
 | `A` | `cachesurgeon.com` | `185.199.111.153` | No | Auto | GitHub Pages apex |
 | `CNAME` | `www.cachesurgeon.com` | `jsumpter415.github.io` | No | Auto | GitHub Pages `www` |
-| `Worker` | `api.cachesurgeon.com` | `cachesurgeon-api-proxy` (Custom Domain) | Yes (Edge) | Auto | Proxies to `https://cachesurgeon-gateway.onrender.com` |
+| `Worker` | `api.cachesurgeon.com` | `cachesurgeon-api-proxy` (Custom Domain) | Yes (Edge) | Auto | Proxies to `https://cachesurgeon-gateway-production.up.railway.app` |
 | `CNAME` | `send.cachesurgeon.com` | `send.forge.rmta.net` | No | 3600 | Resend outbound mail |
 | `CNAME` | `rsend.cachesurgeon.com` | `rsend.forge.rmta.net` | No | 3600 | Resend return path |
 | `TXT` | `resend._domainkey.cachesurgeon.com` | DKIM public key (`p=MIGfMA...`) | No | 3600 | Resend DKIM signing |
@@ -47,13 +49,14 @@ _Historical snapshot captured on 2026-11-29. The configuration and version numbe
 
 ---
 
-## 3. Hosted Gateway & Billing Webhook (Render)
+## 3. Hosted Gateway & Billing Webhook (Railway)
 
-- **Service**: `cachesurgeon-gateway` (defined in `render.yaml`, Docker runtime, Starter plan, 1 GB persistent disk at `/data`)
-- **Live Render URL**: `https://cachesurgeon-gateway.onrender.com`
-- **Health check**: `GET /api/health` → `200 OK` (`version: 0.1.0`)
-- **Stripe Billing Webhook Target**: `https://cachesurgeon-gateway.onrender.com/api/webhooks/billing`
-- **Environment variables** (see `.env.example` for full list; values stored in Render dashboard):
+- **Service**: `cachesurgeon-gateway` (Docker runtime, Hobby plan, persistent volume at `/data`, `RAILWAY_RUN_UID=0`)
+- **Live Railway URL**: `https://cachesurgeon-gateway-production.up.railway.app`
+- **Public Edge URL**: `https://api.cachesurgeon.com` (via Cloudflare Worker `cachesurgeon-api-proxy`)
+- **Health check**: `GET /api/health` → `200 OK` (`version: 0.5.0`)
+- **Stripe Billing Webhook Target**: `https://api.cachesurgeon.com/api/webhooks/billing`
+- **Environment variables** (see `.env.example` for full list; values stored in Railway Variables):
   - `CACHESURGEON_DATA_DIR=/data`
   - `CACHESURGEON_ORG_NAME=CacheSurgeon Production`
   - `CACHESURGEON_ADMIN_TOKEN` (auto-generated)
@@ -88,14 +91,14 @@ _Historical snapshot captured on 2026-11-29. The configuration and version numbe
 ### Webhook Endpoint
 
 - **ID**: `we_1UgwSi4bzB59ENlN3GQSOPCx` (Status: `enabled`)
-- **URL**: `https://cachesurgeon-gateway.onrender.com/api/webhooks/billing`
-- **Events**: `checkout.session.completed`, `invoice.paid`
+- **URL**: `https://api.cachesurgeon.com/api/webhooks/billing`
+- **Events**: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `invoice.paid`
 
 ---
 
 ## 5. Companion & Distribution Checklist
 
-- **PyPI**: `cachesurgeon==0.1.0` published live (`https://pypi.org/project/cachesurgeon/`) via GitHub Actions OIDC Trusted Publishing (`.github/workflows/publish.yml`). Install via `pip install cachesurgeon`.
+- **PyPI**: `cachesurgeon==0.5.0` published via GitHub Actions OIDC Trusted Publishing (`.github/workflows/publish.yml`). Install via `pip install cachesurgeon`.
 - **Linear**: No CacheSurgeon project/issues created yet.
 - **Google Drive**: No CacheSurgeon files found.
 - **Product Hunt**: MCP connection currently unauthorized — reconnect in Plugins Manager if you want to manage launches from here.

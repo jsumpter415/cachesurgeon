@@ -26,6 +26,7 @@ const els = {
   kpiSavingsPct: document.getElementById("kpi-savings-pct"),
   kpiCache: document.getElementById("kpi-cache"),
   kpiHealed: document.getElementById("kpi-healed"),
+  kpiContextSaved: document.getElementById("kpi-context-saved"),
   kpiSecrets: document.getElementById("kpi-secrets"),
   kpiThreatsSub: document.getElementById("kpi-threats-sub"),
   kpiLoops: document.getElementById("kpi-loops"),
@@ -39,6 +40,8 @@ const els = {
   xrayHealed: document.getElementById("xray-healed"),
   incidentCount: document.getElementById("incident-count"),
   incidentList: document.getElementById("incident-list"),
+  approvalsCount: document.getElementById("approvals-count"),
+  approvalsList: document.getElementById("approvals-list"),
   simulateBtn: document.getElementById("simulate-btn"),
   resetBtn: document.getElementById("reset-btn"),
   connectBtn: document.getElementById("connect-btn"),
@@ -72,6 +75,11 @@ const els = {
   polSchemaPrune: document.getElementById("pol-schema-prune"),
   polAllowlist: document.getElementById("pol-allowlist"),
   polDenylist: document.getElementById("pol-denylist"),
+  polRpm: document.getElementById("pol-rpm"),
+  polUsdMin: document.getElementById("pol-usd-min"),
+  polSeatDaily: document.getElementById("pol-seat-daily"),
+  polReadonly: document.getElementById("pol-readonly"),
+  polSchemaDesc: document.getElementById("pol-schema-desc"),
   // Sentinel Shield & Forensics
   sentinelReceiptPill: document.getElementById("sentinel-receipt-pill"),
   sentinelSimulateBtn: document.getElementById("sentinel-simulate-btn"),
@@ -200,6 +208,98 @@ async function refreshLicense(watch) {
   }
 }
 
+function renderApprovals(approvals) {
+  if (!els.approvalsList && !els.approvalsCount) return;
+  const rows = Array.isArray(approvals) ? approvals : [];
+  const pending = rows.filter((a) => String(a?.status || "").toLowerCase() === "pending").length;
+  if (els.approvalsCount) {
+    els.approvalsCount.textContent = `${pending} PENDING`;
+    els.approvalsCount.classList.toggle("status-live", pending > 0);
+  }
+  if (!els.approvalsList) return;
+
+  const activeBtn =
+    document.activeElement && els.approvalsList.contains(document.activeElement)
+      ? document.activeElement.closest("button[data-approval-action]")
+      : null;
+  const focusSpec = activeBtn
+    ? {
+        id: activeBtn.dataset.approvalId || "",
+        action: activeBtn.dataset.approvalAction || "",
+      }
+    : null;
+
+  if (!rows.length) {
+    els.approvalsList.innerHTML = `<li class="empty-item">No pending approval holds.</li>`;
+    return;
+  }
+
+  els.approvalsList.innerHTML = rows
+    .map((a) => {
+      const id = String(a?.approval_id || "");
+      const toolName = String(a?.tool_name || "unknown_tool");
+      const rule = String(a?.rule || "policy_hold");
+      const severity = String(a?.severity || "high").toLowerCase();
+      const status = String(a?.status || "pending").toLowerCase();
+      const preview = String(a?.preview || "");
+      const ts = String(a?.created_at || "").slice(11, 19);
+      const statusBadgeClass =
+        status === "approved"
+          ? "badge-heal"
+          : status === "pending"
+            ? "badge-breaker"
+            : "badge-leak";
+      const metaBits = [
+        rule,
+        `severity:${severity}`,
+        a?.session_id ? `session:${a.session_id}` : "",
+        a?.seat_id && a.seat_id !== "default" ? `seat:${a.seat_id}` : "",
+      ]
+        .filter(Boolean)
+        .join(" • ");
+      const actionsHtml =
+        status === "pending" && id
+          ? `<div class="approval-actions">
+               <button type="button" class="btn btn-emerald btn-table approval-btn" data-approval-action="approve" data-approval-id="${esc(id)}">Approve</button>
+               <button type="button" class="btn btn-coral btn-table approval-btn" data-approval-action="deny" data-approval-id="${esc(id)}">Deny</button>
+             </div>`
+          : "";
+
+      return `
+        <li class="incident-item" data-severity="${esc(severity)}">
+          <div class="incident-head">
+            <strong>${esc(toolName)} <span class="badge ${statusBadgeClass}">${esc(status.toUpperCase())}</span></strong>
+            <span>${ts ? `${esc(ts)} UTC` : ""}</span>
+          </div>
+          <span class="meter-sub">${esc(metaBits)}</span>
+          ${preview ? `<pre class="finding-evidence">${esc(preview)}</pre>` : ""}
+          ${actionsHtml}
+        </li>`;
+    })
+    .join("");
+
+  if (focusSpec && focusSpec.id) {
+    const buttons = Array.from(
+      els.approvalsList.querySelectorAll("button[data-approval-action]")
+    ).filter((btn) => !btn.disabled);
+    const match =
+      buttons.find(
+        (btn) =>
+          btn.dataset.approvalId === focusSpec.id &&
+          btn.dataset.approvalAction === focusSpec.action
+      ) || buttons[0];
+    if (match) {
+      match.focus({ preventScroll: true });
+    } else {
+      const panel = document.getElementById("approvals-panel");
+      if (panel) {
+        if (!panel.hasAttribute("tabindex")) panel.setAttribute("tabindex", "-1");
+        panel.focus({ preventScroll: true });
+      }
+    }
+  }
+}
+
 function renderSnapshot(snap, { forcePolicySync = false } = {}) {
   if (!snap) return;
   state.snapshot = snap;
@@ -264,6 +364,12 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
   els.kpiHealed.textContent = `${s.prefixes_healed || 0} prefixes healed • ${Number(
     s.total_cached_tokens || 0
   ).toLocaleString()} tokens cached`;
+  if (els.kpiContextSaved) {
+    const ctxSaved = Number(s.total_context_tokens_saved || 0);
+    const trSaved = Number(s.total_tool_result_tokens_saved || 0);
+    const schSaved = Number(s.total_schema_tokens_saved || 0);
+    els.kpiContextSaved.textContent = `${ctxSaved.toLocaleString()} active tokens saved (${trSaved.toLocaleString()} results + ${schSaved.toLocaleString()} schemas)`;
+  }
   els.kpiSecrets.textContent = String(totalThreats);
   els.kpiThreatsSub.textContent = `${s.secrets_redacted || 0} secrets vaulted • ${
     s.tools_blocked || 0
@@ -305,6 +411,11 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
         ? snap.policy.tool_denylist.join(", ")
         : String(snap.policy.tool_denylist || "");
     }
+    if (els.polRpm) els.polRpm.value = String(snap.policy.max_requests_per_minute ?? 0);
+    if (els.polUsdMin) els.polUsdMin.value = String(snap.policy.max_usd_per_minute ?? 0);
+    if (els.polSeatDaily) els.polSeatDaily.value = String(snap.policy.max_seat_daily_usd ?? 0);
+    if (els.polReadonly) els.polReadonly.checked = Boolean(snap.policy.read_only_mode);
+    if (els.polSchemaDesc) els.polSchemaDesc.checked = Boolean(snap.policy.schema_compact_descriptions);
   }
 
   // Requests table
@@ -392,6 +503,11 @@ function renderSnapshot(snap, { forcePolicySync = false } = {}) {
         </li>`
       )
       .join("");
+  }
+
+  // Approval Holds
+  if (Array.isArray(snap.approvals)) {
+    renderApprovals(snap.approvals);
   }
 
   // Live Sentinel telemetry from SSE snapshot
@@ -946,6 +1062,58 @@ function bindEvents() {
     showSentinelBanner("", "info");
   });
 
+  if (els.approvalsList) {
+    els.approvalsList.addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-approval-action]");
+      if (!btn || btn.disabled) return;
+      const action = btn.dataset.approvalAction;
+      const id = btn.dataset.approvalId;
+      if ((action !== "approve" && action !== "deny") || !id) return;
+
+      const origText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = action === "approve" ? "Approving..." : "Denying...";
+      try {
+        const res = await fetch(
+          `/api/approvals/${encodeURIComponent(id)}/${encodeURIComponent(action)}`,
+          {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({}),
+          }
+        );
+        if (!res.ok) {
+          openAuthDialogIfNeeded(res.status);
+          const errPayload = await readErrorPayload(res);
+          const errMsg =
+            errPayload.detail || `Failed to ${action} approval hold (HTTP ${res.status}).`;
+          showSentinelBanner(errMsg, "error");
+          if (res.status === 404 || res.status === 409) {
+            const refreshRes = await fetch("/api/metrics", { headers: authHeaders() });
+            if (refreshRes.ok) renderSnapshot(await refreshRes.json());
+          }
+          return;
+        }
+        const data = await res.json();
+        if (data.approval && state.snapshot && Array.isArray(state.snapshot.approvals)) {
+          state.snapshot.approvals = state.snapshot.approvals.map((item) =>
+            item.approval_id === data.approval.approval_id ? data.approval : item
+          );
+          renderApprovals(state.snapshot.approvals);
+        }
+        const refreshRes = await fetch("/api/metrics", { headers: authHeaders() });
+        if (refreshRes.ok) renderSnapshot(await refreshRes.json());
+      } catch {
+        showSentinelBanner(`Network error updating approval hold (${action}).`, "error");
+      } finally {
+        if (btn.isConnected) {
+          btn.disabled = false;
+          btn.textContent = origText;
+        }
+      }
+    });
+  }
+
   if (els.sentinelSimulateBtn) {
     els.sentinelSimulateBtn.addEventListener("click", async () => {
       els.sentinelSimulateBtn.disabled = true;
@@ -1248,27 +1416,77 @@ function bindEvents() {
     const cacheWriteWindowSeconds = els.polCwWin
       ? parseStrictNumber(els.polCwWin)
       : (state.snapshot?.policy?.cache_write_window_seconds ?? 300);
+    const maxRequestsPerMinute = els.polRpm
+      ? parseStrictNumber(els.polRpm)
+      : (state.snapshot?.policy?.max_requests_per_minute ?? 0);
+    const maxUsdPerMinute = els.polUsdMin
+      ? parseStrictNumber(els.polUsdMin)
+      : (state.snapshot?.policy?.max_usd_per_minute ?? 0);
+    const maxSeatDailyUsd = els.polSeatDaily
+      ? parseStrictNumber(els.polSeatDaily)
+      : (state.snapshot?.policy?.max_seat_daily_usd ?? 0);
 
     const validationErrors = [];
     if (!Number.isInteger(loopRepeatThreshold) || loopRepeatThreshold < 2 || loopRepeatThreshold > 20) {
-      validationErrors.push("Loop Repeat Cap must be an integer between 2 and 20.");
+      validationErrors.push({
+        el: els.polRepeats,
+        message: "Loop Repeat Cap must be an integer between 2 and 20.",
+      });
     }
     if (!Number.isFinite(maxSessionUsd) || maxSessionUsd < 0.05 || maxSessionUsd > 10000) {
-      validationErrors.push("Session Cap (USD) must be between 0.05 and 10000.");
+      validationErrors.push({
+        el: els.polBudget,
+        message: "Session Cap (USD) must be between 0.05 and 10000.",
+      });
     }
     if (!Number.isInteger(toolResultMaxChars) || toolResultMaxChars < 500 || toolResultMaxChars > 500000) {
-      validationErrors.push("Tool-Result Max Chars must be an integer between 500 and 500000.");
+      validationErrors.push({
+        el: els.polTrMaxchars,
+        message: "Tool-Result Max Chars must be an integer between 500 and 500000.",
+      });
     }
     if (!Number.isInteger(maxCacheWriteTokens) || maxCacheWriteTokens < 10000 || maxCacheWriteTokens > 500000000) {
-      validationErrors.push("Cache-Write Token Cap must be an integer >= 10000.");
+      validationErrors.push({
+        el: els.polCwMax,
+        message: "Cache-Write Token Cap must be an integer >= 10000.",
+      });
     }
     if (!Number.isInteger(cacheWriteWindowSeconds) || cacheWriteWindowSeconds < 30 || cacheWriteWindowSeconds > 86400) {
-      validationErrors.push("Cache-Write Window (s) must be an integer between 30 and 86400.");
+      validationErrors.push({
+        el: els.polCwWin,
+        message: "Cache-Write Window (s) must be an integer between 30 and 86400.",
+      });
+    }
+    if (!Number.isInteger(maxRequestsPerMinute) || maxRequestsPerMinute < 0 || maxRequestsPerMinute > 100000) {
+      validationErrors.push({
+        el: els.polRpm,
+        message: "Max Requests / Min must be an integer between 0 and 100000.",
+      });
+    }
+    if (!Number.isFinite(maxUsdPerMinute) || maxUsdPerMinute < 0 || maxUsdPerMinute > 10000) {
+      validationErrors.push({
+        el: els.polUsdMin,
+        message: "Max USD / Min must be between 0 and 10000.",
+      });
+    }
+    if (!Number.isFinite(maxSeatDailyUsd) || maxSeatDailyUsd < 0 || maxSeatDailyUsd > 100000) {
+      validationErrors.push({
+        el: els.polSeatDaily,
+        message: "Seat Daily Cap USD must be between 0 and 100000.",
+      });
     }
     if (validationErrors.length) {
+      const firstErr = validationErrors[0];
       els.policySavedTag.textContent = "INVALID";
       if (els.policyFeedback) {
-        els.policyFeedback.textContent = validationErrors[0];
+        els.policyFeedback.textContent = firstErr.message;
+      }
+      if (firstErr.el) {
+        const advDetails = document.getElementById("pol-advanced-details");
+        if (advDetails && advDetails.contains(firstErr.el)) {
+          advDetails.open = true;
+        }
+        firstErr.el.focus();
       }
       return;
     }
@@ -1321,6 +1539,13 @@ function bindEvents() {
       tool_denylist: els.polDenylist
         ? parseToolList(els.polDenylist)
         : (basePolicy.tool_denylist ?? []),
+      max_requests_per_minute: maxRequestsPerMinute,
+      max_usd_per_minute: maxUsdPerMinute,
+      max_seat_daily_usd: maxSeatDailyUsd,
+      read_only_mode: els.polReadonly ? els.polReadonly.checked : (basePolicy.read_only_mode ?? false),
+      schema_compact_descriptions: els.polSchemaDesc
+        ? els.polSchemaDesc.checked
+        : (basePolicy.schema_compact_descriptions ?? false),
     };
     try {
       const res = await fetch("/api/policies", {

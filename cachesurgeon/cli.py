@@ -109,12 +109,45 @@ class _GatewayServer(uvicorn.Server):
         )
 
 
+def _build_settings_kwargs(effective_data_dir: Path | None, args: argparse.Namespace) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if effective_data_dir:
+        kwargs["data_dir"] = effective_data_dir.resolve()
+    policy_file = getattr(args, "sub_policy", None) or getattr(args, "policy", None)
+    if policy_file is not None:
+        kwargs["policy_file"] = Path(policy_file).expanduser().resolve()
+    policy_profile = (
+        getattr(args, "sub_policy_profile", "") or getattr(args, "policy_profile", "") or ""
+    ).strip()
+    if policy_profile:
+        kwargs["policy_profile"] = policy_profile
+    return kwargs
+
+
+def _print_startup_error(
+    data_dir: Path,
+    exc: Exception,
+    *,
+    explicit_override: bool = False,
+    policy_file: Path | None = None,
+) -> int:
+    if isinstance(exc, FileNotFoundError) and policy_file is not None and str(policy_file) in str(exc):
+        err_console.print(f"[bold red]Error:[/bold red] Policy file error: {exc}")
+        return 1
+    if isinstance(exc, ValueError) and policy_file is not None:
+        err_console.print(f"[bold red]Error:[/bold red] Invalid policy configuration ({policy_file}): {exc}")
+        return 1
+    return _print_storage_error(data_dir, exc, explicit_override=explicit_override)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cachesurgeon",
         description="CacheSurgeon — Active AI Agent Prefix-Cache Surgeon, Secret Vault & Circuit Breaker.",
     )
     parser.add_argument("--data-dir", type=Path, default=None, help="SQLite ledger directory.")
+    parser.add_argument("--policy", type=Path, default=None, help="Path to cachesurgeon.policy.yaml policy pack.")
+    parser.add_argument("--policy-profile", type=str, default="", help="Named environment profile inside policy YAML.")
     sub = parser.add_subparsers(dest="command")
 
     bench_p = sub.add_parser("bench", help="Compare direct and gateway Anthropic cache usage, cost and streaming latency.",
@@ -127,16 +160,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     start_p = sub.add_parser("start", help="Launch the proxy gateway and Power-Grid Cockpit UI.")
     start_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
+    start_p.add_argument("--policy", dest="sub_policy", type=Path, default=None, help="Path to cachesurgeon.policy.yaml policy pack.")
+    start_p.add_argument("--policy-profile", dest="sub_policy_profile", type=str, default="", help="Named environment profile inside policy YAML.")
     start_p.add_argument("--host", default="127.0.0.1")
     start_p.add_argument("--port", type=int, default=8787)
 
     receipt_p = sub.add_parser("receipt", help="Export the printable Executive ROI & Security Receipt.")
     receipt_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
+    receipt_p.add_argument("--policy", dest="sub_policy", type=Path, default=None, help="Path to cachesurgeon.policy.yaml policy pack.")
+    receipt_p.add_argument("--policy-profile", dest="sub_policy_profile", type=str, default="", help="Named environment profile inside policy YAML.")
     receipt_p.add_argument("--out", type=Path, default=Path("cachesurgeon-receipt.html"))
     receipt_p.add_argument("--live-only", action="store_true", help="Exclude simulated demo traffic from the receipt.")
 
     demo_p = sub.add_parser("demo", help="Run a 5-turn runaway-agent + secret-leak simulation into the ledger.")
     demo_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
+    demo_p.add_argument("--policy", dest="sub_policy", type=Path, default=None, help="Path to cachesurgeon.policy.yaml policy pack.")
+    demo_p.add_argument("--policy-profile", dest="sub_policy_profile", type=str, default="", help="Named environment profile inside policy YAML.")
 
     lic_p = sub.add_parser("license", help="Generate or verify offline Ed25519 customer license keys.")
     lic_sub = lic_p.add_subparsers(dest="lic_cmd")
@@ -164,6 +203,8 @@ def build_parser() -> argparse.ArgumentParser:
     assign_p.add_argument("--request-id", type=int, required=True, nargs="+", help="One or more charged request IDs.")
 
     sent_p = sub.add_parser("sentinel", help="CacheSurgeon Sentinel forensics audit and deterministic verifier.")
+    sent_p.add_argument("--policy", dest="sub_policy", type=Path, default=None, help="Path to cachesurgeon.policy.yaml policy pack.")
+    sent_p.add_argument("--policy-profile", dest="sub_policy_profile", type=str, default="", help="Named environment profile inside policy YAML.")
     sent_sub = sent_p.add_subparsers(dest="sentinel_cmd")
 
     event_p = sent_sub.add_parser("provider-event", help="Export one signed Anthropic error or refusal observation.")
@@ -192,6 +233,8 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("--fail-on", choices=["low", "medium", "high", "critical"], default=None, help="Exit 2 if any finding meets or exceeds severity.")
 
     bb_p = sub.add_parser("blackbox", help="Merkle Flight Recorder, Policy Time Machine, Autopilot, and Autopsy Capsules.")
+    bb_p.add_argument("--policy", dest="sub_policy", type=Path, default=None, help="Path to cachesurgeon.policy.yaml policy pack.")
+    bb_p.add_argument("--policy-profile", dest="sub_policy_profile", type=str, default="", help="Named environment profile inside policy YAML.")
     bb_sub = bb_p.add_subparsers(dest="blackbox_cmd")
     bb_sim = bb_sub.add_parser("simulate", help="Run deterministic counterfactual Policy Time Machine (<50ms, $0).")
     bb_sim.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None)
@@ -214,12 +257,241 @@ def build_parser() -> argparse.ArgumentParser:
     bb_ver.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None)
     bb_ver.add_argument("--json", dest="as_json", action="store_true")
 
+    mcp_p = sub.add_parser(
+        "mcp-wrap",
+        help="Wrap a stdio or Streamable-HTTP MCP server with CacheSurgeon firewall, vault, and approvals.",
+    )
+    mcp_p.add_argument("--url", default="", help="Remote Streamable-HTTP MCP server URL.")
+    mcp_p.add_argument("--listen", default="", help="Optional host:port to serve a local Streamable-HTTP MCP proxy.")
+    mcp_p.add_argument("--header", action="append", default=[], help="Extra upstream HTTP header 'Name: Value' (repeatable).")
+    mcp_p.add_argument("--header-env", action="append", default=[], help="Header from env 'Name=ENV_VAR' or 'Authorization=Bearer:ENV_VAR' (repeatable).")
+    mcp_p.add_argument("--pass-env", action="append", default=[], help="Host env var name to pass through to stdio child (repeatable).")
+    mcp_p.add_argument("--inject-env", action="append", default=[], help="Inject KEY=VALUE into stdio child env (repeatable).")
+    mcp_p.add_argument("--read-only", action="store_true", help="Block mutating/non-read-only MCP tools.")
+    mcp_p.add_argument("--allow-tool", action="append", default=[], help="Tool name glob to allow (repeatable).")
+    mcp_p.add_argument("--deny-tool", action="append", default=[], help="Tool name glob to deny (repeatable).")
+    mcp_p.add_argument("--approval-timeout", type=float, default=60.0, help="Fail-closed approval hold timeout in seconds.")
+    mcp_p.add_argument("--policy", dest="sub_policy", type=Path, default=None, help="Path to cachesurgeon.policy.yaml policy pack.")
+    mcp_p.add_argument("--policy-profile", dest="sub_policy_profile", type=str, default="", help="Named environment profile inside policy YAML.")
+    mcp_p.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
+    mcp_p.add_argument("--session", default="mcp-session", help="Session ID for telemetry/pins.")
+    mcp_p.add_argument("--seat", default="default", help="Seat ID for attribution.")
+    mcp_p.add_argument("--team", default="default", help="Team ID for attribution.")
+    mcp_p.add_argument("--repo", default="", help="Repository name for attribution.")
+    mcp_p.add_argument("--admin-token", default="", help="Admin token protecting /api/approvals in --listen mode.")
+    mcp_p.add_argument("server_cmd", nargs=argparse.REMAINDER, help="Stdio MCP child command after '--'.")
+
+    fin_p = sub.add_parser("finops", help="FinOps chargeback analytics and CSV/JSON export.")
+    fin_sub = fin_p.add_subparsers(dest="finops_cmd")
+    fin_exp = fin_sub.add_parser("export", help="Export team/seat/repo/model/session chargeback report.")
+    fin_exp.add_argument("--format", dest="export_format", choices=("csv", "json"), default="json")
+    fin_exp.add_argument("--days", type=int, default=30)
+    fin_exp.add_argument("--out", type=Path, default=None, help="Write export to file instead of stdout.")
+    fin_exp.add_argument("--include-demo", action="store_true", help="Include simulated demo traffic.")
+    fin_exp.add_argument("--team", default="", help="Filter by team.")
+    fin_exp.add_argument("--seat", default="", help="Filter by seat.")
+    fin_exp.add_argument("--data-dir", dest="sub_data_dir", type=Path, default=None, help="SQLite ledger directory.")
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "finops":
+        if args.finops_cmd != "export":
+            parser.parse_args(["finops", "--help"])
+            return 0
+        if int(args.days) < 1:
+            err_console.print("[bold red]Error:[/bold red] --days must be >= 1.")
+            return 2
+        from cachesurgeon.storage.ledger import finops_chargeback_csv
+
+        effective_data_dir = getattr(args, "sub_data_dir", None) or args.data_dir
+        explicit_override = bool(effective_data_dir or os.environ.get("CACHESURGEON_DATA_DIR", "").strip())
+        settings = CacheSurgeonSettings(**_build_settings_kwargs(effective_data_dir, args))
+        try:
+            ledger = TelemetryLedger(settings.db_path)
+            report = ledger.finops_chargeback(
+                days=int(args.days),
+                include_demo=bool(args.include_demo),
+                team=args.team.strip() or None,
+                seat=args.seat.strip() or None,
+            )
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
+        rendered = (
+            finops_chargeback_csv(report)
+            if args.export_format == "csv"
+            else json.dumps(report, indent=2)
+        )
+        if args.out is not None:
+            args.out.parent.mkdir(parents=True, exist_ok=True)
+            args.out.write_text(rendered, encoding="utf-8")
+        else:
+            print(rendered, end="" if rendered.endswith("\n") else "\n")
+        return 0
+
+    if args.command == "mcp-wrap":
+        from cachesurgeon.config import GuardrailPolicy
+        from cachesurgeon.engine.approval_queue import ApprovalQueue
+        from cachesurgeon.engine.policy_pack import load_policy_pack
+        from cachesurgeon.mcp_proxy import (
+            MCPGatewayEngine,
+            StdioMCPProxy,
+            StreamableHTTPMCPProxy,
+            parse_env_assignments,
+            parse_header_specs,
+        )
+        from cachesurgeon.sentinel.governance import compute_policy_hash
+        from cachesurgeon.telemetry import EnterpriseTelemetryExporter
+        from contextlib import asynccontextmanager
+
+        server_cmd = list(args.server_cmd or [])
+        if server_cmd and server_cmd[0] == "--":
+            server_cmd = server_cmd[1:]
+        url = (args.url or "").strip()
+        if not server_cmd and not url:
+            err_console.print("[bold red]Error:[/bold red] mcp-wrap requires either --url <url> or '-- <command> [args...]'.")
+            return 2
+
+        effective_data_dir = getattr(args, "sub_data_dir", None) or args.data_dir
+        explicit_override = bool(effective_data_dir or os.environ.get("CACHESURGEON_DATA_DIR", "").strip())
+        settings = CacheSurgeonSettings(**_build_settings_kwargs(effective_data_dir, args))
+        try:
+            policy_pack = (
+                load_policy_pack(settings.policy_file, profile=settings.policy_profile or None)
+                if settings.policy_file is not None
+                else None
+            )
+            policy_data = settings.policy.model_dump()
+            if policy_pack is not None and policy_pack.policy_overrides:
+                policy_data.update(policy_pack.policy_overrides)
+            if args.read_only or (policy_pack is not None and policy_pack.read_only_mode):
+                policy_data["read_only_mode"] = True
+            policy_data["approval_timeout_seconds"] = float(args.approval_timeout)
+            if policy_pack is not None:
+                policy_data["custom_policy_hash"] = policy_pack.canonical_hash
+            mcp_policy = GuardrailPolicy(**policy_data)
+            ledger = TelemetryLedger(settings.db_path)
+            inject_env = parse_env_assignments(args.inject_env)
+            http_headers = parse_header_specs(args.header, args.header_env) if url else {}
+        except (OSError, sqlite3.Error, ValueError, FileNotFoundError) as exc:
+            return _print_startup_error(
+                settings.data_dir,
+                exc,
+                explicit_override=explicit_override,
+                policy_file=settings.policy_file,
+            )
+
+        exporter = EnterpriseTelemetryExporter(
+            otlp_endpoint=settings.otlp_endpoint,
+            otlp_headers=settings.otlp_headers,
+            siem_webhook_url=settings.siem_webhook_url,
+            siem_webhook_secret=settings.siem_webhook_secret,
+            siem_format=settings.siem_format,
+        )
+
+        mcp_policy_hash = compute_policy_hash(mcp_policy)
+
+        def _mcp_telemetry_sink(event_type: str, details: dict[str, Any]) -> None:
+            if exporter.enabled:
+                exporter.emit_security_event(
+                    event_type,
+                    severity=str(details.get("severity", "medium")),
+                    session_id=args.session,
+                    seat_id=args.seat,
+                    team=args.team,
+                    repo=args.repo,
+                    summary=str(details.get("summary", event_type)),
+                    policy_hash=mcp_policy_hash,
+                    custom_policy_hash=mcp_policy.custom_policy_hash,
+                    details=details,
+                )
+
+        approval_queue = ApprovalQueue()
+        gateway = MCPGatewayEngine(
+            policy=mcp_policy,
+            policy_pack=policy_pack,
+            ledger=ledger,
+            approval_queue=approval_queue,
+            session_id=args.session,
+            seat_id=args.seat,
+            team=args.team,
+            repo=args.repo,
+            extra_allowlist=tuple(args.allow_tool or ()),
+            extra_denylist=tuple(args.deny_tool or ()),
+            telemetry_sink=_mcp_telemetry_sink,
+        )
+
+        if server_cmd:
+            proxy = StdioMCPProxy(
+                server_cmd,
+                gateway=gateway,
+                pass_env=tuple(args.pass_env or ()),
+                inject_env=inject_env,
+            )
+
+            async def _run_stdio() -> int:
+                await exporter.start()
+                try:
+                    return await proxy.run()
+                finally:
+                    await exporter.flush(timeout=1.0)
+                    await exporter.close()
+
+            return asyncio.run(_run_stdio())
+
+        http_proxy = StreamableHTTPMCPProxy(url, gateway=gateway, headers=http_headers)
+        listen_spec = (args.listen or "").strip()
+        if listen_spec:
+            if ":" in listen_spec:
+                listen_host, port_str = listen_spec.rsplit(":", 1)
+                listen_host = listen_host.strip() or "127.0.0.1"
+                try:
+                    listen_port = int(port_str.strip())
+                except ValueError:
+                    err_console.print(f"[bold red]Error:[/bold red] Invalid --listen port: {listen_spec}")
+                    return 2
+            else:
+                listen_host = "127.0.0.1"
+                try:
+                    listen_port = int(listen_spec)
+                except ValueError:
+                    err_console.print(f"[bold red]Error:[/bold red] Invalid --listen value: {listen_spec}")
+                    return 2
+            admin_tok = (args.admin_token or settings.admin_token or "").strip()
+            if listen_host.lower().strip("[]") not in {"127.0.0.1", "localhost", "::1"} and not admin_tok:
+                err_console.print(
+                    f"[bold red]Error:[/bold red] Refusing to bind Streamable-HTTP MCP gateway on non-loopback host '{listen_host}' without --admin-token or CACHESURGEON_ADMIN_TOKEN."
+                )
+                return 2
+            app = http_proxy.create_http_app(admin_token=admin_tok)
+
+            @asynccontextmanager
+            async def _mcp_lifespan(_app: Any) -> Any:
+                await exporter.start()
+                try:
+                    yield
+                finally:
+                    await exporter.flush(timeout=1.0)
+                    await exporter.close()
+
+            app.router.lifespan_context = _mcp_lifespan
+            uvicorn.run(app, host=listen_host, port=listen_port, log_level="warning")
+            return 0
+
+        async def _run_bridge() -> int:
+            await exporter.start()
+            try:
+                await http_proxy.run_stdio_bridge()
+                return 0
+            finally:
+                await exporter.flush(timeout=1.0)
+                await exporter.close()
+
+        return asyncio.run(_run_bridge())
 
     if args.command == "bench":
         from cachesurgeon.bench import main as run_benchmark
@@ -279,12 +551,17 @@ def main(argv: list[str] | None = None) -> int:
 
         effective_data_dir = getattr(args, "sub_data_dir", None) or args.data_dir
         explicit_override = bool(effective_data_dir or os.environ.get("CACHESURGEON_DATA_DIR", "").strip())
-        settings_kwargs = {"data_dir": effective_data_dir.resolve()} if effective_data_dir else {}
+        settings_kwargs = _build_settings_kwargs(effective_data_dir, args)
         settings = CacheSurgeonSettings(**settings_kwargs)
         try:
             runtime = _init_runtime(settings)
-        except (OSError, sqlite3.Error, ValueError) as exc:
-            return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
+        except (OSError, sqlite3.Error, ValueError, FileNotFoundError) as exc:
+            return _print_startup_error(
+                settings.data_dir,
+                exc,
+                explicit_override=explicit_override,
+                policy_file=settings.policy_file,
+            )
 
         if args.blackbox_cmd == "simulate":
             cand_data = runtime.policy.model_dump()
@@ -342,7 +619,7 @@ def main(argv: list[str] | None = None) -> int:
 
     effective_data_dir = getattr(args, "sub_data_dir", None) or args.data_dir
     explicit_override = bool(effective_data_dir or os.environ.get("CACHESURGEON_DATA_DIR", "").strip())
-    settings_kwargs = {"data_dir": effective_data_dir.resolve()} if effective_data_dir else {}
+    settings_kwargs = _build_settings_kwargs(effective_data_dir, args)
     settings = CacheSurgeonSettings(**settings_kwargs)
 
     if args.command == "spend":
@@ -385,8 +662,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         try:
             runtime = _init_runtime(settings)
-        except (OSError, sqlite3.Error, ValueError) as exc:
-            return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
+        except (OSError, sqlite3.Error, ValueError, FileNotFoundError) as exc:
+            return _print_startup_error(
+                settings.data_dir,
+                exc,
+                explicit_override=explicit_override,
+                policy_file=settings.policy_file,
+            )
         if args.sentinel_cmd == "audit":
             status = runtime.sentinel_status()
             pins = runtime.ledger.list_tool_pins()
@@ -433,6 +715,18 @@ def main(argv: list[str] | None = None) -> int:
                         f"${float(c.get('monthly_usd_impact', 0.0)):.2f}",
                     )
                 console.print(fc_table)
+            active_savings = forensics.get("active_savings")
+            if isinstance(active_savings, dict):
+                console.print(
+                    Panel(
+                        f"Tool-Result Tokens Saved: [bold green]{int(active_savings.get('tool_result_tokens_saved', 0)):,}[/bold green]  |  "
+                        f"Schema Tokens Saved: [bold green]{int(active_savings.get('schema_tokens_saved', 0)):,}[/bold green]  |  "
+                        f"Total Context Tokens Saved: [bold green]{int(active_savings.get('total_tokens_saved', 0)):,}[/bold green]  |  "
+                        f"Est. Saved: [bold green]${float(active_savings.get('est_usd_saved', 0.0)):.4f}[/bold green]",
+                        title="Active Context Savings",
+                        border_style="green",
+                    )
+                )
             return 0
 
         if args.sentinel_cmd == "verify":
@@ -519,8 +813,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "receipt":
         try:
             runtime = _init_runtime(settings)
-        except (OSError, sqlite3.Error, ValueError) as exc:
-            return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
+        except (OSError, sqlite3.Error, ValueError, FileNotFoundError) as exc:
+            return _print_startup_error(
+                settings.data_dir,
+                exc,
+                explicit_override=explicit_override,
+                policy_file=settings.policy_file,
+            )
         live_only = bool(getattr(args, "live_only", False))
         license_status = runtime.license
         org_name = license_status.org if license_status.tier != "community" else settings.org_name
@@ -539,8 +838,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "demo":
         try:
             runtime = _init_runtime(settings)
-        except (OSError, sqlite3.Error, ValueError) as exc:
-            return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
+        except (OSError, sqlite3.Error, ValueError, FileNotFoundError) as exc:
+            return _print_startup_error(
+                settings.data_dir,
+                exc,
+                explicit_override=explicit_override,
+                policy_file=settings.policy_file,
+            )
         snap = asyncio.run(runtime.run_demo_simulation())
         s = snap["summary"]
         table = Table(title="CacheSurgeon Live Simulation Results")
@@ -558,8 +862,13 @@ def main(argv: list[str] | None = None) -> int:
     port = getattr(args, "port", 8787)
     try:
         app = create_app(settings=settings)
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        return _print_storage_error(settings.data_dir, exc, explicit_override=explicit_override)
+    except (OSError, sqlite3.Error, ValueError, FileNotFoundError) as exc:
+        return _print_startup_error(
+            settings.data_dir,
+            exc,
+            explicit_override=explicit_override,
+            policy_file=settings.policy_file,
+        )
     server = _GatewayServer(
         uvicorn.Config(app, host=host, port=port, log_level="info"),
         host=host,

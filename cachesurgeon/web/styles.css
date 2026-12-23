@@ -560,6 +560,20 @@ body {
   font-size: var(--text-xs);
 }
 
+/* Approval Holds */
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+
+.approval-btn {
+  min-height: var(--touch-target);
+  min-width: var(--touch-target);
+  flex: 1 1 auto;
+}
+
 /* Modals */
 .modal-dialog {
   max-width: 42rem;

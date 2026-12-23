@@ -12,7 +12,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from cachesurgeon.engine.tool_result_surgeon import ToolResultReport, ToolResultSurgeon
+
 MAX_ANTHROPIC_CACHE_BREAKPOINTS = 4
+_FIRST_SENTENCE_END_RE = re.compile(r"[.!?](?: |\n)")
 
 # Volatile metadata patterns that destroy strict top-down KV prefix caching
 _ISO_TS_RE = re.compile(
@@ -361,6 +364,87 @@ def _relocate_responses_input_tail(out: dict[str, Any], relocated: list[str]) ->
     return False
 
 
+def _compact_description_text(desc: str, max_chars: int) -> str:
+    if len(desc) <= max_chars:
+        return desc
+    if max_chars <= 3:
+        return desc[: max(0, max_chars)]
+    match = _FIRST_SENTENCE_END_RE.search(desc)
+    if match is not None:
+        first_sentence = desc[: match.start() + 1]
+        if 40 <= len(first_sentence) <= max_chars:
+            return first_sentence
+    return desc[: max_chars - 3].rstrip() + "..."
+
+
+def _compact_schema_properties(schema: Any, max_chars: int) -> tuple[Any, int]:
+    if not isinstance(schema, dict):
+        return schema, 0
+    trimmed = 0
+    out = dict(schema)
+    props = out.get("properties")
+    if isinstance(props, dict):
+        new_props: dict[str, Any] = {}
+        for prop_name, prop_spec in props.items():
+            if isinstance(prop_spec, dict):
+                new_spec = dict(prop_spec)
+                desc = new_spec.get("description")
+                if isinstance(desc, str) and len(desc) > max_chars:
+                    shortened = _compact_description_text(desc, max_chars)
+                    trimmed += max(0, len(desc) - len(shortened))
+                    new_spec["description"] = shortened
+                if isinstance(new_spec.get("properties"), dict):
+                    new_spec, sub_trimmed = _compact_schema_properties(new_spec, max_chars)
+                    trimmed += sub_trimmed
+                if isinstance(new_spec.get("items"), dict):
+                    new_items, sub_trimmed = _compact_schema_properties(new_spec["items"], max_chars)
+                    new_spec["items"] = new_items
+                    trimmed += sub_trimmed
+                new_props[prop_name] = new_spec
+            else:
+                new_props[prop_name] = prop_spec
+        out["properties"] = new_props
+    return out, trimmed
+
+
+def _compact_tool_descriptions(tools: list[Any], max_chars: int) -> tuple[list[Any], int]:
+    """Deterministically trims verbose tool and property descriptions exceeding max_chars."""
+    eff_max = max(1, int(max_chars))
+    total_trimmed = 0
+    new_tools: list[Any] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            new_tools.append(tool)
+            continue
+        new_tool = dict(tool)
+        desc = new_tool.get("description")
+        if isinstance(desc, str) and len(desc) > eff_max:
+            shortened = _compact_description_text(desc, eff_max)
+            total_trimmed += max(0, len(desc) - len(shortened))
+            new_tool["description"] = shortened
+        for schema_key in ("parameters", "input_schema"):
+            if isinstance(new_tool.get(schema_key), dict):
+                new_schema, sub = _compact_schema_properties(new_tool[schema_key], eff_max)
+                new_tool[schema_key] = new_schema
+                total_trimmed += sub
+        fn = new_tool.get("function")
+        if isinstance(fn, dict):
+            new_fn = dict(fn)
+            fn_desc = new_fn.get("description")
+            if isinstance(fn_desc, str) and len(fn_desc) > eff_max:
+                shortened = _compact_description_text(fn_desc, eff_max)
+                total_trimmed += max(0, len(fn_desc) - len(shortened))
+                new_fn["description"] = shortened
+            for schema_key in ("parameters", "input_schema"):
+                if isinstance(new_fn.get(schema_key), dict):
+                    new_schema, sub = _compact_schema_properties(new_fn[schema_key], eff_max)
+                    new_fn[schema_key] = new_schema
+                    total_trimmed += sub
+            new_tool["function"] = new_fn
+        new_tools.append(new_tool)
+    return new_tools, total_trimmed // 4
+
+
 @dataclass
 class PrefixHealReport:
     raw_prefix_hash: str
@@ -375,6 +459,7 @@ class PrefixHealReport:
     healed_preview: str = ""
     pruned_tools: list[str] = field(default_factory=list)
     estimated_schema_tokens_pruned: int = 0
+    estimated_description_tokens_saved: int = 0
 
 
 def _count_anthropic_cache_breakpoints(payload: dict[str, Any]) -> int:
@@ -437,6 +522,8 @@ class PrefixSurgeon:
         schema_pruning_mode: str = "off",
         tool_allowlist: Sequence[str] = (),
         tool_denylist: Sequence[str] = (),
+        schema_compact_descriptions: bool = False,
+        schema_description_max_chars: int = 240,
     ) -> tuple[dict[str, Any], PrefixHealReport]:
         is_responses = _is_responses_payload(payload, provider, api_style=api_style)
         raw_prefix = _extract_prefix_slice(payload, provider, api_style=api_style)
@@ -462,6 +549,7 @@ class PrefixSurgeon:
         relocated_all: list[str] = []
         pruned_tools: list[str] = []
         estimated_schema_tokens_pruned = 0
+        estimated_description_tokens_saved = 0
 
         # 0. Optional MCP tool schema pruning (allowlist / denylist) with tool_choice & history protection
         pruning_mode = (schema_pruning_mode or "off").strip().lower()
@@ -503,6 +591,16 @@ class PrefixSurgeon:
                         out["tools"] = kept
                     else:
                         out.pop("tools", None)
+
+        # 0.5. Optional deterministic tool description compaction (before canonical sort & hash)
+        if schema_compact_descriptions and isinstance(out.get("tools"), list) and out["tools"]:
+            compacted_tools, est_desc_tokens = _compact_tool_descriptions(
+                out["tools"], schema_description_max_chars
+            )
+            if compacted_tools != out["tools"]:
+                out["tools"] = compacted_tools
+                estimated_description_tokens_saved = est_desc_tokens
+                fixes.append("compacted_tool_descriptions")
 
         # 1. Deterministic tool sorting + recursive schema key canonicalization
         tools = out.get("tools")
@@ -666,4 +764,25 @@ class PrefixSurgeon:
             healed_preview=healed_json[:320],
             pruned_tools=pruned_tools,
             estimated_schema_tokens_pruned=estimated_schema_tokens_pruned,
+            estimated_description_tokens_saved=estimated_description_tokens_saved,
         )
+
+
+def compact_trailing_tool_results(
+    payload: dict[str, Any],
+    provider: str = "openai",
+    api_style: str | None = None,
+    max_chars: int = 16_000,
+    compaction_mode: str = "compact",
+    injection_mode: str = "audit",
+) -> tuple[dict[str, Any], ToolResultReport]:
+    """Compacts only trailing (uncached) tool results so cached KV prefixes stay intact."""
+    return ToolResultSurgeon().process(
+        payload,
+        provider=provider,
+        api_style=api_style,
+        compaction_mode=compaction_mode,
+        max_chars=max_chars,
+        injection_mode=injection_mode,
+        trailing_only=True,
+    )

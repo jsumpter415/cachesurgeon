@@ -91,7 +91,7 @@ The JSON export includes the UTC observation time, HTTP status, outcome, recogni
 
 ### Deploy for a 20-Person Team in 5 Minutes
 
-See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.4.1/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
+See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.5.0/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
 
 ### Deploy On-Premise via Docker
 
@@ -122,8 +122,9 @@ The live filter excludes built-in demo rows. Local mocks and other test traffic 
 
 ---
 
-## Recent Releases (`v0.3.3` – `v0.4.1`)
+## Recent Releases (`v0.3.3` – `v0.5.0`)
 
+- **`v0.5.0` — Enterprise AI & MCP Control Plane:** Adds `cachesurgeon mcp-wrap` (stdio & Streamable-HTTP JSON-RPC gateway reusing `PolicyPack`, `ApprovalQueue`, `ToolCallFirewall`, `ToolRugPullGuard`, `SecretVault`, and `SecretProvenanceGuard` with env isolation), AWS Bedrock (SigV4 + EventStream), Google Cloud Vertex AI, and native Gemini adapters with sticky session-to-region routing and `CompatibilityNormalizer` (`X-CacheSurgeon-Compat-Fixes`), fail-open OTLP/HTTP & HMAC-signed SIEM webhook streaming, OIDC/JWT JWKS principal binding & RBAC (`team_daily_budget`), and `cachesurgeon finops export` / `/api/finops/export` CSV & JSON chargeback.
 - **`v0.4.1` — License renewal and expiry.** The gateway and Cockpit now reflect license expiry without a restart. A zero-total Stripe subscription adjustment no longer triggers another key. Subscription fulfillment checks the plan metadata and live buyer delivery route. Receipts identify modeled savings, and the source archive includes the inputs needed to run the tests. Vendors should review [payment fulfillment and upgrade notes](https://github.com/jsumpter415/cachesurgeon/blob/v0.4.1/docs/payment-fulfillment.md) before upgrading.
 
 - **`v0.4.0` — Overload Failover, Context Hygiene & Cache-Write Governance:** Adds HTTP `529`/`503` overload and safeguard refusal failover (`failover_on_overload=True`), inbound `ToolResultSurgeon` structure-aware compaction and pre-compaction indirect prompt-injection inspection (default `audit` mode), SQLite-hydrated rolling cache-write velocity budget governance (`warn` mode), opt-in cache-stable MCP schema pruning (`off` by default), and `gpt-6.3-astra` pricing/fallback support across the gateway, CLI, and Cockpit UI.

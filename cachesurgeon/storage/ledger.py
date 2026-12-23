@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import sqlite3
@@ -47,6 +49,74 @@ def _utc_now() -> str:
 def _is_posix_root() -> bool:
     geteuid = getattr(os, "geteuid", None)
     return bool(callable(geteuid) and geteuid() == 0)
+
+
+def _csv_safe(value: Any) -> Any:
+    if isinstance(value, str) and value:
+        stripped = value.lstrip(" \n")
+        if stripped and stripped[0] in ("=", "+", "-", "@", "\t", "\r"):
+            return f"'{value}"
+    return value
+
+
+def finops_chargeback_csv(report: dict[str, Any]) -> str:
+    """Renders a FinOps chargeback report to CSV with spreadsheet formula-injection neutralization."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(
+        [
+            "dimension",
+            "key",
+            "requests",
+            "prompt_tokens",
+            "cached_tokens",
+            "cache_hit_pct",
+            "raw_cost_usd",
+            "actual_cost_usd",
+            "cache_saved_usd",
+            "blocked_loop_saved_usd",
+            "total_saved_usd",
+            "tool_result_tokens_saved",
+            "schema_tokens_saved",
+            "total_context_tokens_saved",
+            "tools_blocked",
+            "loops_halted",
+            "rolling_24h_usd",
+        ]
+    )
+    sections = (
+        ("team", "by_team", "team", "rolling_24h_team_spend_usd"),
+        ("seat", "by_seat", "seat_id", "rolling_24h_spend_usd"),
+        ("repo", "by_repo", "repo", ""),
+        ("model", "by_model", "model", ""),
+        ("session", "by_session", "session_id", ""),
+    )
+    for dimension, section_key, id_key, rolling_key in sections:
+        for row in report.get(section_key, []):
+            if not isinstance(row, dict):
+                continue
+            writer.writerow(
+                [
+                    dimension,
+                    _csv_safe(str(row.get(id_key, ""))),
+                    row.get("requests", 0),
+                    row.get("prompt_tokens", 0),
+                    row.get("cached_tokens", 0),
+                    row.get("cache_hit_pct", 0.0),
+                    row.get("raw_cost_usd", 0.0),
+                    row.get("actual_cost_usd", 0.0),
+                    row.get("cache_saved_usd", 0.0),
+                    row.get("blocked_loop_saved_usd", 0.0),
+                    row.get("total_saved_usd", 0.0),
+                    row.get("tool_result_tokens_saved", 0),
+                    row.get("schema_tokens_saved", 0),
+                    row.get("total_context_tokens_saved", 0),
+                    row.get("tools_blocked", 0),
+                    row.get("loops_halted", 0),
+                    row.get(rolling_key, "") if rolling_key else "",
+                ]
+            )
+    return buf.getvalue()
 
 
 class _ClosingConnection(sqlite3.Connection):
@@ -176,7 +246,16 @@ class TelemetryLedger:
                     healed_preview TEXT NOT NULL DEFAULT '',
                     is_demo INTEGER NOT NULL DEFAULT 0,
                     seat_id TEXT NOT NULL DEFAULT 'default',
-                    repo TEXT NOT NULL DEFAULT ''
+                    repo TEXT NOT NULL DEFAULT '',
+                    tool_result_tokens_saved INTEGER NOT NULL DEFAULT 0,
+                    schema_tokens_saved INTEGER NOT NULL DEFAULT 0,
+                    team TEXT NOT NULL DEFAULT 'default',
+                    principal_role TEXT NOT NULL DEFAULT '',
+                    identity_verified INTEGER NOT NULL DEFAULT 0,
+                    backend TEXT NOT NULL DEFAULT '',
+                    region TEXT NOT NULL DEFAULT '',
+                    compat_fixes_json TEXT NOT NULL DEFAULT '[]',
+                    loop_saved_usd REAL NOT NULL DEFAULT 0.0
                 );
 
                 CREATE TABLE IF NOT EXISTS incidents (
@@ -189,7 +268,8 @@ class TelemetryLedger:
                     meta_json TEXT NOT NULL DEFAULT '{}',
                     is_demo INTEGER NOT NULL DEFAULT 0,
                     seat_id TEXT NOT NULL DEFAULT 'default',
-                    repo TEXT NOT NULL DEFAULT ''
+                    repo TEXT NOT NULL DEFAULT '',
+                    team TEXT NOT NULL DEFAULT 'default'
                 );
 
                 CREATE TABLE IF NOT EXISTS sentinel_findings (
@@ -203,7 +283,8 @@ class TelemetryLedger:
                     tool_name TEXT NOT NULL DEFAULT '',
                     summary TEXT NOT NULL,
                     evidence_json TEXT NOT NULL DEFAULT '{}',
-                    is_demo INTEGER NOT NULL DEFAULT 0
+                    is_demo INTEGER NOT NULL DEFAULT 0,
+                    team TEXT NOT NULL DEFAULT 'default'
                 );
 
                 CREATE TABLE IF NOT EXISTS sentinel_verifications (
@@ -329,11 +410,44 @@ class TelemetryLedger:
                 conn.execute("ALTER TABLE requests ADD COLUMN seat_id TEXT NOT NULL DEFAULT 'default'")
             if "repo" not in cols:
                 conn.execute("ALTER TABLE requests ADD COLUMN repo TEXT NOT NULL DEFAULT ''")
+            if "tool_result_tokens_saved" not in cols:
+                conn.execute(
+                    "ALTER TABLE requests ADD COLUMN tool_result_tokens_saved INTEGER NOT NULL DEFAULT 0"
+                )
+            if "schema_tokens_saved" not in cols:
+                conn.execute(
+                    "ALTER TABLE requests ADD COLUMN schema_tokens_saved INTEGER NOT NULL DEFAULT 0"
+                )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS seat_rolling_spend ON requests(seat_id, created_at) WHERE is_demo = 0"
+            )
+            if "team" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN team TEXT NOT NULL DEFAULT 'default'")
+            if "principal_role" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN principal_role TEXT NOT NULL DEFAULT ''")
+            if "identity_verified" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN identity_verified INTEGER NOT NULL DEFAULT 0")
+            if "backend" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN backend TEXT NOT NULL DEFAULT ''")
+            if "region" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN region TEXT NOT NULL DEFAULT ''")
+            if "compat_fixes_json" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN compat_fixes_json TEXT NOT NULL DEFAULT '[]'")
+            if "loop_saved_usd" not in cols:
+                conn.execute("ALTER TABLE requests ADD COLUMN loop_saved_usd REAL NOT NULL DEFAULT 0.0")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS team_rolling_spend ON requests(team, created_at) WHERE is_demo = 0"
+            )
             inc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(incidents)").fetchall()}
             if "seat_id" not in inc_cols:
                 conn.execute("ALTER TABLE incidents ADD COLUMN seat_id TEXT NOT NULL DEFAULT 'default'")
             if "repo" not in inc_cols:
                 conn.execute("ALTER TABLE incidents ADD COLUMN repo TEXT NOT NULL DEFAULT ''")
+            if "team" not in inc_cols:
+                conn.execute("ALTER TABLE incidents ADD COLUMN team TEXT NOT NULL DEFAULT 'default'")
+            find_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sentinel_findings)").fetchall()}
+            if "team" not in find_cols:
+                conn.execute("ALTER TABLE sentinel_findings ADD COLUMN team TEXT NOT NULL DEFAULT 'default'")
             lic_cols = {r["name"] for r in conn.execute("PRAGMA table_info(issued_licenses)").fetchall()}
             if "event_id" not in lic_cols:
                 conn.execute("ALTER TABLE issued_licenses ADD COLUMN event_id TEXT NOT NULL DEFAULT ''")
@@ -351,8 +465,9 @@ class TelemetryLedger:
                     ttft_ms, total_ms, proxy_overhead_ms, raw_prefix_hash, healed_prefix_hash,
                     fixes_json, cache_miss_prevented, secrets_redacted, tools_blocked,
                     breaker_action, raw_preview, healed_preview, is_demo, seat_id, repo, sentinel_receipt, budget_session,
-                    responses_telemetry_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    responses_telemetry_json, tool_result_tokens_saved, schema_tokens_saved,
+                    team, principal_role, identity_verified, backend, region, compat_fixes_json, loop_saved_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     record.get("created_at") or _utc_now(),
@@ -392,6 +507,15 @@ class TelemetryLedger:
                     record.get("budget_session"),
                     json.dumps(record["responses_telemetry"])
                     if record.get("responses_telemetry") is not None else None,
+                    int(record.get("tool_result_tokens_saved", 0)),
+                    int(record.get("schema_tokens_saved", 0)),
+                    str(record.get("team") or "default").strip() or "default",
+                    str(record.get("principal_role") or "").strip(),
+                    1 if record.get("identity_verified") else 0,
+                    str(record.get("backend") or "").strip(),
+                    str(record.get("region") or "").strip(),
+                    json.dumps(record.get("compat_fixes", [])),
+                    float(record.get("loop_saved_usd", 0.0)),
                 ),
             )
             self._summary_cache = None
@@ -408,12 +532,13 @@ class TelemetryLedger:
         is_demo: bool = False,
         seat_id: str = "default",
         repo: str = "",
+        team: str = "default",
     ) -> int:
         with self._lock, self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO incidents (created_at, session_id, kind, severity, summary, meta_json, is_demo, seat_id, repo)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO incidents (created_at, session_id, kind, severity, summary, meta_json, is_demo, seat_id, repo, team)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     _utc_now(),
@@ -425,6 +550,7 @@ class TelemetryLedger:
                     1 if is_demo else 0,
                     str(seat_id or "default").strip() or "default",
                     str(repo or "").strip(),
+                    str(team or "default").strip() or "default",
                 ),
             )
             self._summary_cache = None
@@ -462,7 +588,9 @@ class TelemetryLedger:
                         COALESCE(SUM(cache_miss_prevented), 0) AS cache_misses_prevented,
                         COALESCE(SUM(CASE WHEN fixes_json != '[]' THEN 1 ELSE 0 END), 0) AS prefixes_healed,
                         COALESCE(SUM(secrets_redacted), 0) AS secrets_redacted,
-                        COALESCE(SUM(tools_blocked), 0) AS tools_blocked
+                        COALESCE(SUM(tools_blocked), 0) AS tools_blocked,
+                        COALESCE(SUM(tool_result_tokens_saved), 0) AS total_tool_result_tokens_saved,
+                        COALESCE(SUM(schema_tokens_saved), 0) AS total_schema_tokens_saved
                     FROM requests
                     {where_clause}
                     """
@@ -497,6 +625,8 @@ class TelemetryLedger:
 
             prompt_tokens = int(row["total_prompt_tokens"])
             cached_tokens = int(row["total_cached_tokens"])
+            tool_result_tokens_saved = int(row["total_tool_result_tokens_saved"])
+            schema_tokens_saved = int(row["total_schema_tokens_saved"])
             raw_usd = float(row["total_raw_usd"])
             saved_usd = float(row["total_saved_usd"])
             cache_hit_pct = round((cached_tokens / prompt_tokens) * 100.0, 1) if prompt_tokens else 0.0
@@ -524,6 +654,9 @@ class TelemetryLedger:
                 "prefixes_healed": int(row["prefixes_healed"]),
                 "secrets_redacted": int(row["secrets_redacted"]),
                 "tools_blocked": int(row["tools_blocked"]),
+                "total_tool_result_tokens_saved": tool_result_tokens_saved,
+                "total_schema_tokens_saved": schema_tokens_saved,
+                "total_context_tokens_saved": tool_result_tokens_saved + schema_tokens_saved,
                 "loops_halted": inc_counts.get("loop_pivoted", 0) + inc_counts.get("breaker_tripped", 0),
                 "failovers": inc_counts.get("cloud_failover_to_local", 0)
                 + inc_counts.get("same_family_failover", 0),
@@ -555,9 +688,15 @@ class TelemetryLedger:
         for r in rows:
             item = dict(r)
             item["fixes_applied"] = json.loads(item.pop("fixes_json", "[]"))
+            compat_raw = item.pop("compat_fixes_json", "[]")
+            try:
+                item["compat_fixes"] = json.loads(compat_raw) if compat_raw else []
+            except (json.JSONDecodeError, TypeError):
+                item["compat_fixes"] = []
             if telemetry := item.pop("responses_telemetry_json", None):
                 item["responses_telemetry"] = json.loads(telemetry)
             item["cache_miss_prevented"] = bool(item["cache_miss_prevented"])
+            item["identity_verified"] = bool(item.get("identity_verified"))
             item["is_demo"] = bool(item["is_demo"])
             results.append(item)
         return results
@@ -708,6 +847,12 @@ class TelemetryLedger:
             "# HELP cachesurgeon_ttl_net_saved_usd Recorded TTL keep-alive net USD (0.0 when passive/no pings sent).",
             "# TYPE cachesurgeon_ttl_net_saved_usd counter",
             f"cachesurgeon_ttl_net_saved_usd {ttl.get('net_ttl_saved_usd', 0.0)}",
+            "# HELP cachesurgeon_tool_result_tokens_saved_total Total tokens saved by compacting tool results.",
+            "# TYPE cachesurgeon_tool_result_tokens_saved_total counter",
+            f"cachesurgeon_tool_result_tokens_saved_total {s['total_tool_result_tokens_saved']}",
+            "# HELP cachesurgeon_schema_tokens_saved_total Total tokens saved by compacting or pruning tool schemas.",
+            "# TYPE cachesurgeon_schema_tokens_saved_total counter",
+            f"cachesurgeon_schema_tokens_saved_total {s['total_schema_tokens_saved']}",
         ]
         return "\n".join(lines) + "\n"
 
@@ -807,6 +952,205 @@ class TelemetryLedger:
         for items in grouped.values():
             items.sort(key=lambda item: item[0])
         return grouped
+
+    def rolling_seat_spend(
+        self,
+        seat_id: str,
+        *,
+        hours: int = 24,
+        principal_prefix: str = "",
+    ) -> float:
+        """Returns persisted non-demo USD spend for a seat over a rolling window."""
+        cleaned_seat = (seat_id or "").strip()
+        if not cleaned_seat:
+            return 0.0
+        cutoff = time.time() - max(1, int(hours)) * 3600.0
+        sql = """
+            SELECT COALESCE(SUM(actual_cost_usd), 0.0)
+            FROM requests
+            WHERE is_demo = 0
+              AND seat_id = ?
+              AND ((julianday(created_at) - 2440587.5) * 86400.0) >= ?
+        """
+        params: list[Any] = [cleaned_seat, cutoff]
+        if principal_prefix:
+            sql += " AND COALESCE(budget_session, '') LIKE ?"
+            params.append(f"{principal_prefix}:%")
+        with self._lock, self._connect() as conn:
+            row = conn.execute(sql, tuple(params)).fetchone()
+        return round(float((row[0] if row else 0.0) or 0.0), 6)
+
+    def mcp_enforcement_totals(self) -> dict[str, int]:
+        """Returns exact non-demo MCP gateway enforcement counts without row-limit truncation."""
+        with self._lock, self._connect() as conn:
+            blocked_row = conn.execute(
+                "SELECT COUNT(*) FROM incidents WHERE is_demo = 0 AND kind = 'mcp_tool_call_blocked'"
+            ).fetchone()
+            turns_row = conn.execute(
+                "SELECT COUNT(*) FROM requests WHERE is_demo = 0 AND provider = 'mcp_gateway'"
+            ).fetchone()
+        return {
+            "mcp_tool_calls_blocked": int((blocked_row[0] if blocked_row else 0) or 0),
+            "mcp_gateway_turns": int((turns_row[0] if turns_row else 0) or 0),
+        }
+
+    def rolling_team_spend(self, team: str, *, hours: int = 24) -> float:
+        """Returns persisted non-demo USD spend for a team over a rolling window."""
+        cleaned_team = (team or "").strip()
+        if not cleaned_team:
+            return 0.0
+        cutoff = time.time() - max(1, int(hours)) * 3600.0
+        sql = """
+            SELECT COALESCE(SUM(actual_cost_usd), 0.0)
+            FROM requests
+            WHERE is_demo = 0
+              AND COALESCE(NULLIF(team, ''), 'default') = ?
+              AND ((julianday(created_at) - 2440587.5) * 86400.0) >= ?
+        """
+        with self._lock, self._connect() as conn:
+            row = conn.execute(sql, (cleaned_team, cutoff)).fetchone()
+        return round(float((row[0] if row else 0.0) or 0.0), 6)
+
+    finops_chargeback_csv = staticmethod(finops_chargeback_csv)
+
+    def finops_chargeback(
+        self,
+        *,
+        days: int = 30,
+        include_demo: bool = False,
+        team: str | None = None,
+        seat: str | None = None,
+    ) -> dict[str, Any]:
+        """Aggregates FinOps chargeback totals and breakdowns by team, seat, repo, model, and session."""
+        window_days = max(1, int(days))
+        cutoff_ts = time.time() - window_days * 86400.0
+        clauses = ["((julianday(created_at) - 2440587.5) * 86400.0) >= ?"]
+        params: list[Any] = [cutoff_ts]
+        if not include_demo:
+            clauses.append("is_demo = 0")
+        team_filter = (team or "").strip()
+        if team_filter:
+            clauses.append("COALESCE(NULLIF(team, ''), 'default') = ?")
+            params.append(team_filter)
+        seat_filter = (seat or "").strip()
+        if seat_filter:
+            clauses.append("seat_id = ?")
+            params.append(seat_filter)
+        where_sql = " AND ".join(clauses)
+
+        def _row_to_item(r: sqlite3.Row, key_name: str) -> dict[str, Any]:
+            pt = int(r["prompt_tokens"] or 0)
+            ct = int(r["cached_tokens"] or 0)
+            cache_saved = float(r["cache_saved_usd"] or 0.0)
+            loop_saved = float(r["blocked_loop_saved_usd"] or 0.0)
+            tr_saved = int(r["tool_result_tokens_saved"] or 0)
+            sc_saved = int(r["schema_tokens_saved"] or 0)
+            return {
+                key_name: str(r["grp"]),
+                "requests": int(r["requests"] or 0),
+                "prompt_tokens": pt,
+                "cached_tokens": ct,
+                "cache_hit_pct": round((ct / pt) * 100.0, 1) if pt else 0.0,
+                "raw_cost_usd": round(float(r["raw_cost_usd"] or 0.0), 6),
+                "actual_cost_usd": round(float(r["actual_cost_usd"] or 0.0), 6),
+                "cache_saved_usd": round(cache_saved, 6),
+                "blocked_loop_saved_usd": round(loop_saved, 6),
+                "total_saved_usd": round(cache_saved + loop_saved, 6),
+                "tool_result_tokens_saved": tr_saved,
+                "schema_tokens_saved": sc_saved,
+                "total_context_tokens_saved": tr_saved + sc_saved,
+                "tools_blocked": int(r["tools_blocked"] or 0),
+                "loops_halted": int(r["loops_halted"] or 0),
+            }
+
+        def _query_group(conn: sqlite3.Connection, group_expr: str, key_name: str) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    {group_expr} AS grp,
+                    COUNT(*) AS requests,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                    COALESCE(SUM(raw_cost_usd), 0.0) AS raw_cost_usd,
+                    COALESCE(SUM(actual_cost_usd), 0.0) AS actual_cost_usd,
+                    COALESCE(SUM(saved_usd), 0.0) AS cache_saved_usd,
+                    COALESCE(SUM(loop_saved_usd), 0.0) AS blocked_loop_saved_usd,
+                    COALESCE(SUM(tool_result_tokens_saved), 0) AS tool_result_tokens_saved,
+                    COALESCE(SUM(schema_tokens_saved), 0) AS schema_tokens_saved,
+                    COALESCE(SUM(tools_blocked), 0) AS tools_blocked,
+                    COALESCE(SUM(CASE WHEN breaker_action IN ('pivot', 'trip') THEN 1 ELSE 0 END), 0) AS loops_halted
+                FROM requests
+                WHERE {where_sql}
+                GROUP BY {group_expr}
+                ORDER BY actual_cost_usd DESC, requests DESC
+                """,
+                tuple(params),
+            ).fetchall()
+            return [_row_to_item(r, key_name) for r in rows]
+
+        with self._lock, self._connect() as conn:
+            trow = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) AS total_requests,
+                    COALESCE(SUM(raw_cost_usd), 0.0) AS total_raw_usd,
+                    COALESCE(SUM(actual_cost_usd), 0.0) AS total_actual_usd,
+                    COALESCE(SUM(saved_usd), 0.0) AS total_cache_saved_usd,
+                    COALESCE(SUM(loop_saved_usd), 0.0) AS total_blocked_loop_saved_usd,
+                    COALESCE(SUM(tool_result_tokens_saved), 0) AS total_tool_result_tokens_saved,
+                    COALESCE(SUM(schema_tokens_saved), 0) AS total_schema_tokens_saved,
+                    COALESCE(SUM(tools_blocked), 0) AS total_tools_blocked,
+                    COALESCE(SUM(CASE WHEN breaker_action IN ('pivot', 'trip') THEN 1 ELSE 0 END), 0) AS total_loops_halted
+                FROM requests
+                WHERE {where_sql}
+                """,
+                tuple(params),
+            ).fetchone()
+            by_team = _query_group(conn, "COALESCE(NULLIF(team, ''), 'default')", "team")
+            by_seat = _query_group(conn, "COALESCE(NULLIF(seat_id, ''), 'default')", "seat_id")
+            by_repo = _query_group(conn, "COALESCE(NULLIF(repo, ''), '(unattributed)')", "repo")
+            by_model = _query_group(
+                conn,
+                "COALESCE(NULLIF(target_model, ''), NULLIF(original_model, ''), 'unknown')",
+                "model",
+            )
+            by_session = _query_group(conn, "COALESCE(NULLIF(session_id, ''), 'default')", "session_id")
+
+        # Populate live rolling 24h spend outside self._lock (non-reentrant).
+        for row in by_team:
+            row["rolling_24h_team_spend_usd"] = self.rolling_team_spend(row["team"], hours=24)
+        for row in by_seat:
+            row["rolling_24h_spend_usd"] = self.rolling_seat_spend(row["seat_id"], hours=24)
+
+        cache_saved_total = float(trow["total_cache_saved_usd"] or 0.0)
+        loop_saved_total = float(trow["total_blocked_loop_saved_usd"] or 0.0)
+        tr_saved_total = int(trow["total_tool_result_tokens_saved"] or 0)
+        sc_saved_total = int(trow["total_schema_tokens_saved"] or 0)
+        totals = {
+            "total_requests": int(trow["total_requests"] or 0),
+            "total_raw_usd": round(float(trow["total_raw_usd"] or 0.0), 6),
+            "total_actual_usd": round(float(trow["total_actual_usd"] or 0.0), 6),
+            "total_cache_saved_usd": round(cache_saved_total, 6),
+            "total_blocked_loop_saved_usd": round(loop_saved_total, 6),
+            "total_saved_usd": round(cache_saved_total + loop_saved_total, 6),
+            "total_tool_result_tokens_saved": tr_saved_total,
+            "total_schema_tokens_saved": sc_saved_total,
+            "total_context_tokens_saved": tr_saved_total + sc_saved_total,
+            "total_tools_blocked": int(trow["total_tools_blocked"] or 0),
+            "total_loops_halted": int(trow["total_loops_halted"] or 0),
+        }
+        return {
+            "days": window_days,
+            "include_demo": bool(include_demo),
+            "cost_basis": "modeled_bundled_pricing_not_invoice",
+            "filters": {"team": team_filter, "seat": seat_filter},
+            "totals": totals,
+            "by_team": by_team,
+            "by_seat": by_seat,
+            "by_repo": by_repo,
+            "by_model": by_model,
+            "by_session": by_session,
+        }
 
     # --- Sentinel Persistence & Team Attribution ---
 
@@ -952,8 +1296,8 @@ class TelemetryLedger:
                 """
                 INSERT INTO sentinel_findings (
                     created_at, session_id, seat_id, repo, kind, severity,
-                    tool_name, summary, evidence_json, is_demo
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    tool_name, summary, evidence_json, is_demo, team
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     finding.get("created_at") or _utc_now(),
@@ -966,6 +1310,7 @@ class TelemetryLedger:
                     str(finding.get("summary") or ""),
                     evidence_raw,
                     1 if finding.get("is_demo") else 0,
+                    str(finding.get("team") or "default").strip() or "default",
                 ),
             )
             return int(cur.lastrowid or 0)

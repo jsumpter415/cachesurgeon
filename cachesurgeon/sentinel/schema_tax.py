@@ -93,10 +93,16 @@ class SchemaTaxAdvisor:
         active_ledger = ledger if ledger is not None else self._ledger
         price = lookup_model_price(model_for_pricing)
 
+        tr_saved = 0
+        schema_saved = 0
         if active_ledger is not None:
             pins = active_ledger.list_tool_pins()
             attribution = active_ledger.seat_repo_attribution(days=30)
             findings = active_ledger.list_sentinel_findings(limit=50)
+            if hasattr(active_ledger, "summary"):
+                summary = active_ledger.summary(include_demo=False)
+                tr_saved = int(summary.get("total_tool_result_tokens_saved") or 0)
+                schema_saved = int(summary.get("total_schema_tokens_saved") or 0)
         else:
             pins = [
                 {
@@ -283,4 +289,10 @@ class SchemaTaxAdvisor:
             "schema_tax": [e.to_dict() for e in schema_entries],
             "attribution": attribution,
             "fix_cards": [c.to_dict() for c in fix_cards],
+            "active_savings": {
+                "tool_result_tokens_saved": tr_saved,
+                "schema_tokens_saved": schema_saved,
+                "total_tokens_saved": tr_saved + schema_saved,
+                "est_usd_saved": round(((tr_saved + schema_saved) * price.input_per_m) / 1_000_000.0, 4),
+            },
         }

@@ -55,6 +55,7 @@
           <span class="meter-label">KV PREFIX CACHE HIT</span>
           <strong class="meter-value" id="kpi-cache">0.0%</strong>
           <span class="meter-sub" id="kpi-healed">0 prefixes healed • 0 tokens cached</span>
+          <span class="meter-sub" id="kpi-context-saved">0 active tokens saved (results + schemas)</span>
         </article>
         <article class="meter-card meter-coral">
           <span class="meter-label">THREATS &amp; LEAKS BLOCKED</span>
@@ -268,12 +269,51 @@
                   <span>Tool Denylist (comma-separated)</span>
                   <input type="text" id="pol-denylist" class="control-input" placeholder="e.g. exec_shell, drop_table">
                 </label>
+
+                <div class="two-up">
+                  <label class="field-row">
+                    <span>Max Requests / Min (0 = off)</span>
+                    <input type="number" id="pol-rpm" class="control-input" min="0" max="100000" value="0">
+                  </label>
+                  <label class="field-row">
+                    <span>Max USD / Min (0 = off)</span>
+                    <input type="number" id="pol-usd-min" class="control-input" min="0" max="10000" step="any" value="0">
+                  </label>
+                </div>
+
+                <label class="field-row">
+                  <span>Seat Daily Cap USD (0 = off)</span>
+                  <input type="number" id="pol-seat-daily" class="control-input" min="0" max="100000" step="any" value="0">
+                </label>
+
+                <label class="toggle-row">
+                  <span>Read-Only Mode (block destructive/non-RO MCP tools)</span>
+                  <input type="checkbox" id="pol-readonly">
+                </label>
+
+                <label class="toggle-row">
+                  <span>Compact Verbose Tool Descriptions</span>
+                  <input type="checkbox" id="pol-schema-desc">
+                </label>
               </div>
             </details>
 
             <p class="panel-sub" id="policy-feedback" role="status" aria-live="polite"></p>
             <button type="submit" class="btn btn-primary btn-full">Apply Breaker Policy</button>
           </form>
+
+          <div class="panel" id="approvals-panel">
+            <div class="panel-head">
+              <div>
+                <h2 class="panel-title">Approval Holds</h2>
+                <p class="panel-sub">Out-of-band tool execution holds (fail-closed on timeout).</p>
+              </div>
+              <span class="status-tag" id="approvals-count">0 PENDING</span>
+            </div>
+            <ul class="incident-list" id="approvals-list">
+              <li class="empty-item">No pending approval holds.</li>
+            </ul>
+          </div>
 
           <div class="panel">
             <div class="panel-head">

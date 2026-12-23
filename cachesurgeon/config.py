@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -60,6 +62,8 @@ MODEL_PRICING: dict[str, ModelPrice] = {
     "gpt-4o-mini": ModelPrice(0.15, 0.075, 0.60),
     # Anthropic — active Claude 5.x & 4.x (verified Nov 2026)
     "claude-fable-5-2": ModelPrice(8.00, 0.80, 40.00),
+    "claude-opus-5-6": ModelPrice(4.00, 0.20, 20.00),
+    "claude-sonnet-5-6": ModelPrice(2.00, 0.10, 10.00),
     "claude-opus-5-5": ModelPrice(4.00, 0.20, 20.00),
     "claude-sonnet-5-5": ModelPrice(2.00, 0.10, 10.00),
     "claude-haiku-5-5": ModelPrice(0.10, 0.01, 0.50),
@@ -86,18 +90,20 @@ MODEL_PRICING: dict[str, ModelPrice] = {
     "gemini-4-neon": ModelPrice(2.50, 0.625, 12.00),
 }
 
-_MODEL_PREFIX_DELIMITERS = ("-", "_", ":", ".", "/")
+_MODEL_PREFIX_DELIMITERS = ("-", "_", ":", ".", "/", "@")
 _MODEL_KEYS_BY_LONGEST_PREFIX: tuple[str, ...] = tuple(
     sorted(MODEL_PRICING.keys(), key=len, reverse=True)
 )
+_PROVIDER_COLON_PREFIXES = ("bedrock:", "vertex:", "gemini:", "google:", "anthropic:", "openai:")
+_REGION_DOT_PREFIX_RE = re.compile(r"^(?:global|apac|us|eu|ap|ca|sa|me|af|il)\.")
+_MODELS_PATH_PREFIX_RE = re.compile(r"^(?:publishers/[^/]+/)?models/")
+_VENDOR_DOT_PREFIX_RE = re.compile(r"^(?:anthropic|google|openai|bedrock|vertex)\.")
 
 DEFAULT_CLOUD_PRICE = ModelPrice(2.50, 0.50, 10.00)
 LOCAL_FREE_PRICE = ModelPrice(0.0, 0.0, 0.0)
 
 
-def resolve_model_key(model: str) -> str | None:
-    """Resolves a model identifier to its canonical MODEL_PRICING key via exact or longest delimiter-bounded prefix."""
-    normalized = (model or "").strip().lower()
+def _match_model_key(normalized: str) -> str | None:
     if not normalized:
         return None
     if normalized in MODEL_PRICING:
@@ -109,6 +115,28 @@ def resolve_model_key(model: str) -> str | None:
             and normalized[len(prefix)] in _MODEL_PREFIX_DELIMITERS
         ):
             return prefix
+    return None
+
+
+def resolve_model_key(model: str) -> str | None:
+    """Resolves a model identifier to its canonical MODEL_PRICING key via exact or longest delimiter-bounded prefix."""
+    normalized = (model or "").strip().lower()
+    if not normalized:
+        return None
+    direct = _match_model_key(normalized)
+    if direct is not None:
+        return direct
+
+    stripped = normalized
+    for prefix in _PROVIDER_COLON_PREFIXES:
+        if stripped.startswith(prefix):
+            stripped = stripped[len(prefix) :].strip()
+            break
+    stripped = _MODELS_PATH_PREFIX_RE.sub("", stripped)
+    stripped = _REGION_DOT_PREFIX_RE.sub("", stripped)
+    stripped = _VENDOR_DOT_PREFIX_RE.sub("", stripped)
+    if stripped != normalized:
+        return _match_model_key(stripped)
     return None
 
 
@@ -239,6 +267,17 @@ class GuardrailPolicy(BaseModel):
     tool_allowlist: list[str] = Field(default_factory=list)
     tool_denylist: list[str] = Field(default_factory=list)
     autopilot_enabled: bool = False
+    max_requests_per_minute: int = Field(default=0, ge=0, le=100_000)
+    max_usd_per_minute: float = Field(default=0.0, ge=0.0, le=10_000.0)
+    max_seat_daily_usd: float = Field(default=0.0, ge=0.0, le=100_000.0)
+    read_only_mode: bool = False
+    approval_timeout_seconds: float = Field(default=60.0, ge=0.1, le=3600.0)
+    tool_result_compact_trailing_only: bool = True
+    schema_compact_descriptions: bool = False
+    schema_description_max_chars: int = Field(default=240, ge=40, le=4_000)
+    custom_policy_hash: str = ""
+    max_team_daily_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
+    compat_normalizer_enabled: bool = True
 
 
 def detect_legacy_data_dir(package_root: Path | None = None) -> Path | None:
@@ -269,6 +308,65 @@ def resolve_default_data_dir(package_root: Path | None = None) -> Path:
     if xdg_data_home:
         return (Path(xdg_data_home).expanduser() / "cachesurgeon").resolve()
     return (Path.home().expanduser() / ".cachesurgeon" / "data").resolve()
+
+
+def _resolve_policy_file() -> Path | None:
+    """Resolves CACHESURGEON_POLICY_FILE if configured."""
+    val = os.environ.get("CACHESURGEON_POLICY_FILE", "").strip()
+    if val:
+        return Path(val).expanduser().resolve()
+    return None
+
+
+def _env_first(*names: str, default: str = "") -> str:
+    for name in names:
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    return default
+
+
+def _env_csv(name: str) -> list[str]:
+    return [item.strip() for item in os.environ.get(name, "").split(",") if item.strip()]
+
+
+def _env_kv(name: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for part in os.environ.get(name, "").split(","):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip()
+        if k:
+            out[k] = v.strip()
+    return out
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes")
+
+
+def _env_json_dict(name: str) -> dict[str, dict[str, Any]]:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {str(k): v for k, v in parsed.items() if isinstance(v, dict)}
+
+
+def _env_siem_format() -> Literal["generic", "splunk", "datadog", "sentinel"]:
+    raw = os.environ.get("CACHESURGEON_SIEM_FORMAT", "generic").strip().lower()
+    if raw in ("generic", "splunk", "datadog", "sentinel"):
+        return raw  # type: ignore[return-value]
+    return "generic"
 
 
 class CacheSurgeonSettings(BaseModel):
@@ -334,6 +432,121 @@ class CacheSurgeonSettings(BaseModel):
         default_factory=lambda: os.environ.get("CACHESURGEON_BILLING_PORTAL_URL", "").strip()
     )
     policy: GuardrailPolicy = Field(default_factory=GuardrailPolicy)
+    policy_file: Path | None = Field(default_factory=_resolve_policy_file)
+    policy_profile: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_POLICY_PROFILE", "").strip()
+    )
+    # Cloud Backends (Bedrock, Vertex AI, Gemini)
+    bedrock_region: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_BEDROCK_REGION", "us-east-1").strip()
+        or "us-east-1"
+    )
+    bedrock_regions: list[str] = Field(
+        default_factory=lambda: _env_csv("CACHESURGEON_BEDROCK_REGIONS")
+    )
+    bedrock_endpoint: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_BEDROCK_ENDPOINT", "")
+        .strip()
+        .rstrip("/")
+    )
+    bedrock_bearer_token: str = Field(
+        default_factory=lambda: _env_first(
+            "AWS_BEARER_TOKEN_BEDROCK", "CACHESURGEON_BEDROCK_BEARER_TOKEN"
+        )
+    )
+    aws_access_key_id: str = Field(
+        default_factory=lambda: os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
+    )
+    aws_secret_access_key: str = Field(
+        default_factory=lambda: os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
+    )
+    aws_session_token: str = Field(
+        default_factory=lambda: os.environ.get("AWS_SESSION_TOKEN", "").strip()
+    )
+    vertex_project: str = Field(
+        default_factory=lambda: _env_first("CACHESURGEON_VERTEX_PROJECT", "GOOGLE_CLOUD_PROJECT")
+    )
+    vertex_region: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_VERTEX_REGION", "us-central1").strip()
+        or "us-central1"
+    )
+    vertex_regions: list[str] = Field(
+        default_factory=lambda: _env_csv("CACHESURGEON_VERTEX_REGIONS")
+    )
+    vertex_endpoint: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_VERTEX_ENDPOINT", "")
+        .strip()
+        .rstrip("/")
+    )
+    vertex_access_token: str = Field(
+        default_factory=lambda: _env_first(
+            "CACHESURGEON_VERTEX_ACCESS_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN"
+        )
+    )
+    gemini_upstream: str = Field(
+        default_factory=lambda: os.environ.get(
+            "CACHESURGEON_GEMINI_UPSTREAM",
+            "https://generativelanguage.googleapis.com/v1beta",
+        )
+        .strip()
+        .rstrip("/")
+    )
+    gemini_api_key: str = Field(
+        default_factory=lambda: _env_first("CACHESURGEON_GEMINI_API_KEY", "GEMINI_API_KEY")
+    )
+    # Telemetry (OTLP & SIEM)
+    otlp_endpoint: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_OTLP_ENDPOINT", "").strip().rstrip("/")
+    )
+    otlp_headers: dict[str, str] = Field(
+        default_factory=lambda: _env_kv("CACHESURGEON_OTLP_HEADERS")
+    )
+    siem_webhook_url: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_SIEM_WEBHOOK_URL", "").strip()
+    )
+    siem_webhook_secret: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_SIEM_WEBHOOK_SECRET", "").strip()
+    )
+    siem_format: Literal["generic", "splunk", "datadog", "sentinel"] = Field(
+        default_factory=_env_siem_format
+    )
+    # OIDC / JWT & RBAC
+    oidc_issuer: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_OIDC_ISSUER", "").strip()
+    )
+    oidc_audience: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_OIDC_AUDIENCE", "").strip()
+    )
+    oidc_jwks_url: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_OIDC_JWKS_URL", "").strip()
+    )
+    oidc_jwks_json: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_OIDC_JWKS_JSON", "").strip()
+    )
+    oidc_hs256_secret: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_OIDC_HS256_SECRET", "").strip()
+    )
+    oidc_required: bool = Field(
+        default_factory=lambda: _env_bool("CACHESURGEON_OIDC_REQUIRED", False)
+    )
+    oidc_seat_claim: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_OIDC_SEAT_CLAIM", "email").strip()
+        or "email"
+    )
+    oidc_team_claim: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_OIDC_TEAM_CLAIM", "team").strip()
+        or "team"
+    )
+    oidc_role_claim: str = Field(
+        default_factory=lambda: os.environ.get("CACHESURGEON_OIDC_ROLE_CLAIM", "role").strip()
+        or "role"
+    )
+    proxy_api_key_identities: dict[str, dict[str, Any]] = Field(
+        default_factory=lambda: _env_json_dict("CACHESURGEON_PROXY_KEY_MAP")
+    )
+    team_policies: dict[str, dict[str, Any]] = Field(
+        default_factory=lambda: _env_json_dict("CACHESURGEON_TEAM_POLICIES_JSON")
+    )
 
     @property
     def db_path(self) -> Path:

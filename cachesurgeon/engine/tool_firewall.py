@@ -8,11 +8,15 @@ credential exfiltration, and dangerous git/filesystem mutations.
 from __future__ import annotations
 
 import copy
+import fnmatch
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
+
+from cachesurgeon.engine.policy_pack import PolicyPack
+from cachesurgeon.engine.secret_vault import PII_PATTERNS, SECRET_PATTERNS, _PATTERN_PREFILTERS
 
 
 @dataclass(frozen=True)
@@ -27,6 +31,7 @@ class BlockedToolCall:
 class ToolFirewallReport:
     blocked: list[BlockedToolCall] = field(default_factory=list)
     audited: list[BlockedToolCall] = field(default_factory=list)
+    approved: list[BlockedToolCall] = field(default_factory=list)
     inspected_count: int = 0
 
     @property
@@ -36,6 +41,10 @@ class ToolFirewallReport:
     @property
     def audited_count(self) -> int:
         return len(self.audited)
+
+    @property
+    def approved_count(self) -> int:
+        return len(self.approved)
 
 
 DANGEROUS_TOOL_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
@@ -47,6 +56,21 @@ DANGEROUS_TOOL_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     ("network_secret_exfil", "critical", re.compile(r"\b(?:curl|wget|nc|ncat)\b[^\n]*(?:\.env|printenv|secret|token|password|AKIA|sk-)", re.IGNORECASE)),
     ("force_push_main", "high", re.compile(r"\bgit\s+push\b[^\n]*(?:--force|-f)\b[^\n]*(?:main|master)\b")),
     ("raw_disk_overwrite", "critical", re.compile(r"\b(?:mkfs\.|dd\s+if=|chmod\s+-R\s+777\s+/)")),
+    ("systemd_service_destruction", "critical", re.compile(r"\bsystemctl\s+(?:stop|disable|mask)\b[^\n]*(?:sshd?|docker|containerd|kubelet|postgres(?:ql)?|mysql|mariadb|nginx|haproxy|caddy|redis|firewalld|ufw|systemd-journald|systemd-networkd|networkd|NetworkManager|cron|crond|mongod)\b|\brm\b[^\n]*/etc/systemd(?:/|\b)")),
+    ("container_k8s_wipe", "critical", re.compile(r"\bdocker\s+(?:rm\s+-[a-zA-Z]*f|system\s+prune|volume\s+prune|compose\s+down\b[^\n]*(?:-v\b|--volumes\b))|\bdocker-compose\s+down\b[^\n]*(?:-v\b|--volumes\b)|\bkubectl\s+(?:delete|drain)\b")),
+    (
+        "iac_cloud_destruction",
+        "critical",
+        re.compile(
+            r"\bterraform\s+(?:destroy\b|apply\b[^\n;|&]*-auto-approve\b)"
+            r"|\baws\s+(?:--(?:profile|region)\s+[a-zA-Z0-9_.-]+\s+)*"
+            r"(?:s3\s+(?:rb\b|rm\b[^\n;|&]*--recursive\b)|[a-z0-9-]+\s+(?:delete|terminate|purge|destroy)(?:-[a-z0-9-]+)?\b)"
+            r"|\bgcloud\s+(?:[a-z0-9-]+\s+){1,3}(?:delete|terminate|purge|destroy)(?:-[a-z0-9-]+)?\b"
+            r"|\baz\s+(?:[a-z0-9-]+\s+){1,3}(?:delete|terminate|purge|destroy)(?:-[a-z0-9-]+)?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("destructive_db_migration", "critical", re.compile(r"\bprisma\s+(?:migrate\s+reset\b|db\s+push\b[^\n]*--force-reset\b)|\balembic\s+downgrade\s+base\b|\b(?:rails|rake)\s+db:(?:drop|reset|schema:load)\b")),
 ]
 
 
@@ -56,6 +80,16 @@ def _match_dangerous_rules(tool_name: str, args_text: str) -> tuple[str, str] | 
         if pattern.search(haystack):
             return rule_name, severity
     return None
+
+
+_LITERAL_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _decode_literal_unicode_escapes(text: str) -> str:
+    """Decodes literal \\uXXXX escape sequences left inside already-parsed tool arguments."""
+    if "\\u" not in text:
+        return text
+    return _LITERAL_UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
 
 
 def _normalize_args_for_inspection(args_text: str) -> str:
@@ -114,6 +148,20 @@ def _detect_eol(lines: list[str]) -> str:
     return ""
 
 
+def _scrub_preview(text: str, max_chars: int = 160) -> str:
+    """Redacts secrets and PII permanently from tool-call previews without retaining raw values."""
+    if not text:
+        return ""
+    scrubbed = text
+    for category, pattern in (*SECRET_PATTERNS, *PII_PATTERNS):
+        prefilter = _PATTERN_PREFILTERS.get(category)
+        if prefilter is not None and not prefilter(scrubbed):
+            continue
+        if pattern.search(scrubbed):
+            scrubbed = pattern.sub(f"[REDACTED:{category.upper()}]", scrubbed)
+    return scrubbed[:max_chars]
+
+
 def _record_firewall_hit(
     report: ToolFirewallReport,
     *,
@@ -128,7 +176,7 @@ def _record_firewall_hit(
         tool_name=name,
         rule=rule,
         severity=severity,
-        preview=args_str[:160],
+        preview=_scrub_preview(args_str),
     )
     if should_block:
         report.blocked.append(entry)
@@ -136,11 +184,141 @@ def _record_firewall_hit(
         report.audited.append(entry)
 
 
+def _record_firewall_approved(
+    report: ToolFirewallReport,
+    *,
+    name: str,
+    rule: str,
+    severity: str,
+    args_str: str,
+) -> None:
+    """Records a human-approved gated tool call separately from blocked/audited entries."""
+    report.approved.append(
+        BlockedToolCall(
+            tool_name=name,
+            rule=rule,
+            severity=severity,
+            preview=_scrub_preview(args_str),
+        )
+    )
+
+
+def _matches_any_glob(name: str, patterns: tuple[str, ...]) -> bool:
+    return any(fnmatch.fnmatchcase(name, pat) for pat in patterns)
+
+
 class ToolCallFirewall:
     """Intercepts and blocks dangerous model-generated tool/MCP invocations in flight."""
 
-    def __init__(self, quarantined_tools: frozenset[str] = frozenset()) -> None:
+    def __init__(
+        self,
+        quarantined_tools: frozenset[str] = frozenset(),
+        policy_pack: PolicyPack | None = None,
+        read_only_mode: bool | None = None,
+        tool_annotations: dict[str, dict[str, Any]] | None = None,
+    ) -> None:
         self.quarantined_tools = quarantined_tools
+        self.policy_pack = policy_pack
+        self.read_only_mode = (
+            bool(read_only_mode)
+            if read_only_mode is not None
+            else (bool(policy_pack.read_only_mode) if policy_pack is not None else False)
+        )
+        self.tool_annotations = tool_annotations or {}
+
+    def _has_active_guard(
+        self,
+        mode: str,
+        extra_inspector: Callable[[str, str], tuple[str, str] | None] | None,
+        extra_inspector_mode: str | None,
+    ) -> bool:
+        eff_ext_mode = mode if extra_inspector_mode is None else extra_inspector_mode
+        return (
+            mode != "off"
+            or bool(self.quarantined_tools)
+            or self.policy_pack is not None
+            or self.read_only_mode
+            or (extra_inspector is not None and eff_ext_mode != "off")
+        )
+
+    def _apply_override(
+        self, rule: str, severity: str, default_action: str
+    ) -> tuple[str, str, str] | None:
+        action = default_action
+        pack = self.policy_pack
+        if pack is not None and pack.severity_overrides:
+            if rule in pack.severity_overrides:
+                action = pack.severity_overrides[rule]
+            elif severity.lower() in pack.severity_overrides:
+                action = pack.severity_overrides[severity.lower()]
+        if action == "allow":
+            return None
+        return rule, severity, action
+
+    def _resolve_policy_decision(
+        self,
+        name: str,
+        args_str: str,
+        extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
+        mode: str = "block",
+        extra_inspector_mode: str | None = None,
+    ) -> tuple[str, str, str] | None:
+        """Returns (rule, severity, action) with action in ('audit', 'require_approval', 'block')."""
+        if name in self.quarantined_tools:
+            return "sentinel_quarantine", "critical", "block"
+
+        eff_ext_mode = mode if extra_inspector_mode is None else extra_inspector_mode
+        if extra_inspector is not None and eff_ext_mode != "off":
+            ext_hit = extra_inspector(name, args_str)
+            if ext_hit is not None:
+                return ext_hit[0], ext_hit[1], ("block" if eff_ext_mode == "block" else "audit")
+
+        pack = self.policy_pack
+        default_policy_action = "block" if mode != "audit" else "audit"
+        allowlisted = False
+        if pack is not None:
+            if pack.firewall_tool_allowlist:
+                allowlisted = _matches_any_glob(name, pack.firewall_tool_allowlist)
+                if not allowlisted:
+                    decision = self._apply_override(
+                        "policy_tool_not_allowlisted", "high", default_policy_action
+                    )
+                    if decision is not None:
+                        return decision
+            if pack.firewall_tool_denylist and _matches_any_glob(name, pack.firewall_tool_denylist):
+                decision = self._apply_override(
+                    "policy_tool_denylisted", "high", default_policy_action
+                )
+                if decision is not None:
+                    return decision
+
+        if self.read_only_mode:
+            ann = self.tool_annotations.get(name) or {}
+            if ann.get("destructiveHint") is True or ann.get("readOnlyHint") is not True:
+                decision = self._apply_override(
+                    "read_only_mode_violation", "high", default_policy_action
+                )
+                if decision is not None:
+                    return decision
+
+        haystack = _decode_literal_unicode_escapes(f"{name} {args_str}")
+        if pack is not None and pack.custom_rules:
+            for crule in pack.custom_rules:
+                if crule.tools and not _matches_any_glob(name, crule.tools):
+                    continue
+                if crule.pattern.search(haystack):
+                    decision = self._apply_override(crule.name, crule.severity, crule.action)
+                    if decision is not None:
+                        return decision
+
+        if mode != "off":
+            default_builtin_action = "block" if mode == "block" else "audit"
+            for rule_name, severity, pattern in DANGEROUS_TOOL_PATTERNS:
+                if pattern.search(haystack):
+                    decision = self._apply_override(rule_name, severity, default_builtin_action)
+                    if decision is not None:
+                        return decision
+        return None
 
     def _inspect_with_enforcement(
         self,
@@ -150,20 +328,60 @@ class ToolCallFirewall:
         mode: str = "block",
         extra_inspector_mode: str | None = None,
     ) -> tuple[str, str, bool] | None:
-        """Returns (rule, severity, should_block), supporting independent extra_inspector_mode."""
-        if name in self.quarantined_tools:
-            return "sentinel_quarantine", "critical", True
-        eff_ext_mode = mode if extra_inspector_mode is None else extra_inspector_mode
-        if extra_inspector is not None and eff_ext_mode != "off":
-            ext_hit = extra_inspector(name, args_str)
-            if ext_hit is not None:
-                return ext_hit[0], ext_hit[1], (eff_ext_mode == "block")
-        if mode == "off":
+        """Returns (rule, severity, should_block), failing closed on require_approval in sync mode."""
+        decision = self._resolve_policy_decision(
+            name,
+            args_str,
+            extra_inspector=extra_inspector,
+            mode=mode,
+            extra_inspector_mode=extra_inspector_mode,
+        )
+        if decision is None:
             return None
-        hit = _match_dangerous_rules(name, args_str)
-        if hit is not None:
-            return hit[0], hit[1], (mode == "block")
-        return None
+        rule, sev, action = decision
+        return rule, sev, (action in ("block", "require_approval"))
+
+    async def _evaluate_decision_async(
+        self,
+        report: ToolFirewallReport,
+        *,
+        name: str,
+        args_str: str,
+        inspect_args: str,
+        extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
+        mode: str = "block",
+        extra_inspector_mode: str | None = None,
+        approval_handler: Callable[[str, str, str, str], Awaitable[bool]] | None = None,
+    ) -> tuple[str, str, bool] | None:
+        """Resolves a policy decision asynchronously, awaiting approval_handler when gated."""
+        decision = self._resolve_policy_decision(
+            name,
+            inspect_args,
+            extra_inspector=extra_inspector,
+            mode=mode,
+            extra_inspector_mode=extra_inspector_mode,
+        )
+        if decision is None:
+            return None
+        rule, sev, action = decision
+        if action == "require_approval":
+            if approval_handler is not None:
+                approved = bool(await approval_handler(name, rule, sev, _scrub_preview(args_str)))
+                if approved:
+                    _record_firewall_approved(
+                        report, name=name, rule=rule, severity=sev, args_str=args_str
+                    )
+                    return None
+            _record_firewall_hit(
+                report, name=name, rule=rule, severity=sev, args_str=args_str, should_block=True
+            )
+            return rule, sev, True
+
+        should_block = action == "block"
+        _record_firewall_hit(
+            report, name=name, rule=rule, severity=sev, args_str=args_str, should_block=should_block
+        )
+        return rule, sev, should_block
 
     def inspect_tool_call(
         self,
@@ -192,12 +410,7 @@ class ToolCallFirewall:
         rehydrate_fn: Callable[[str], str] | None = None,
         extra_inspector_mode: str | None = None,
     ) -> tuple[dict[str, Any], ToolFirewallReport]:
-        eff_ext_mode = mode if extra_inspector_mode is None else extra_inspector_mode
-        if (
-            mode == "off"
-            and not self.quarantined_tools
-            and (extra_inspector is None or eff_ext_mode == "off")
-        ) or not isinstance(response_json, dict):
+        if not self._has_active_guard(mode, extra_inspector, extra_inspector_mode) or not isinstance(response_json, dict):
             return response_json, ToolFirewallReport()
 
         out = copy.deepcopy(response_json)
@@ -318,6 +531,139 @@ class ToolCallFirewall:
 
         return out, report
 
+    async def inspect_response_async(
+        self,
+        response_json: dict[str, Any],
+        provider: str = "openai",
+        mode: str = "block",  # off | audit | block
+        extra_inspector: Callable[[str, str], tuple[str, str] | None] | None = None,
+        api_style: str | None = None,
+        rehydrate_fn: Callable[[str], str] | None = None,
+        extra_inspector_mode: str | None = None,
+        approval_handler: Callable[[str, str, str, str], Awaitable[bool]] | None = None,
+    ) -> tuple[dict[str, Any], ToolFirewallReport]:
+        """Async variant supporting Human-in-the-Loop approval_handler for require_approval decisions."""
+        if not self._has_active_guard(mode, extra_inspector, extra_inspector_mode) or not isinstance(response_json, dict):
+            return response_json, ToolFirewallReport()
+
+        out = copy.deepcopy(response_json)
+        report = ToolFirewallReport()
+
+        if provider == "anthropic":
+            content = out.get("content")
+            if isinstance(content, list):
+                new_content = []
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        report.inspected_count += 1
+                        name = str(block.get("name", ""))
+                        args_str = json.dumps(block.get("input", {}), ensure_ascii=False)
+                        inspect_args = rehydrate_fn(args_str) if rehydrate_fn is not None else args_str
+                        hit = await self._evaluate_decision_async(
+                            report,
+                            name=name,
+                            args_str=args_str,
+                            inspect_args=inspect_args,
+                            extra_inspector=extra_inspector,
+                            mode=mode,
+                            extra_inspector_mode=extra_inspector_mode,
+                            approval_handler=approval_handler,
+                        )
+                        if hit and hit[2]:
+                            rule, sev, _ = hit
+                            new_content.append(
+                                {
+                                    "type": "text",
+                                    "text": _format_blocked_notice(name, rule, sev),
+                                }
+                            )
+                            continue
+                    new_content.append(block)
+                if report.blocked:
+                    out["content"] = new_content
+                    if out.get("stop_reason") == "tool_use" and not any(
+                        isinstance(b, dict) and b.get("type") == "tool_use" for b in new_content
+                    ):
+                        out["stop_reason"] = "end_turn"
+            return out, report
+
+        if api_style == "responses" or ("output" in out and "choices" not in out):
+            output_items = out.get("output")
+            if isinstance(output_items, list):
+                new_output: list[Any] = []
+                for item in output_items:
+                    if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+                        report.inspected_count += 1
+                        name = str(item.get("name", ""))
+                        args_str = _extract_responses_item_args(item)
+                        inspect_args = rehydrate_fn(args_str) if rehydrate_fn is not None else args_str
+                        hit = await self._evaluate_decision_async(
+                            report,
+                            name=name,
+                            args_str=args_str,
+                            inspect_args=inspect_args,
+                            extra_inspector=extra_inspector,
+                            mode=mode,
+                            extra_inspector_mode=extra_inspector_mode,
+                            approval_handler=approval_handler,
+                        )
+                        if hit and hit[2]:
+                            rule, sev, _ = hit
+                            item_id = str(item.get("id") or item.get("call_id") or report.inspected_count)
+                            new_output.append(
+                                _make_responses_blocked_message_item(item_id, name, rule, sev)
+                            )
+                            continue
+                    new_output.append(item)
+                if report.blocked:
+                    out["output"] = new_output
+            return out, report
+
+        # OpenAI / Ollama / compatible schema
+        choices = out.get("choices")
+        if isinstance(choices, list):
+            for choice in choices:
+                msg = choice.get("message") if isinstance(choice, dict) else None
+                if not isinstance(msg, dict):
+                    continue
+                tool_calls = msg.get("tool_calls")
+                if not isinstance(tool_calls, list):
+                    continue
+                kept_calls = []
+                blocked_notices = []
+                for tc in tool_calls:
+                    report.inspected_count += 1
+                    fn = tc.get("function", {}) if isinstance(tc, dict) else {}
+                    name = str(fn.get("name", ""))
+                    args_str = _normalize_args_for_inspection(str(fn.get("arguments", "")))
+                    inspect_args = rehydrate_fn(args_str) if rehydrate_fn is not None else args_str
+                    hit = await self._evaluate_decision_async(
+                        report,
+                        name=name,
+                        args_str=args_str,
+                        inspect_args=inspect_args,
+                        extra_inspector=extra_inspector,
+                        mode=mode,
+                        extra_inspector_mode=extra_inspector_mode,
+                        approval_handler=approval_handler,
+                    )
+                    if hit and hit[2]:
+                        rule, sev, _ = hit
+                        blocked_notices.append(_format_blocked_notice(name, rule, sev))
+                        continue
+                    kept_calls.append(tc)
+
+                if blocked_notices:
+                    if kept_calls:
+                        msg["tool_calls"] = kept_calls
+                    else:
+                        msg.pop("tool_calls", None)
+                        choice["finish_reason"] = "stop"
+                    existing = str(msg.get("content") or "")
+                    msg["content"] = (existing + "\n" if existing else "") + "\n".join(blocked_notices)
+
+        return out, report
+
 
 class StreamToolCallGuard:
     """Inspects Anthropic, OpenAI Chat, & OpenAI Responses SSE streams without delaying text deltas.
@@ -338,6 +684,7 @@ class StreamToolCallGuard:
         api_style: str | None = None,
         rehydrate_fn: Callable[[str], str] | None = None,
         extra_inspector_mode: str | None = None,
+        approval_handler: Callable[[str, str, str, str], Awaitable[bool]] | None = None,
     ) -> None:
         self._firewall = firewall
         self._provider = provider
@@ -346,6 +693,7 @@ class StreamToolCallGuard:
         self._extra_inspector_mode = extra_inspector_mode
         self._api_style = api_style or ("messages" if provider == "anthropic" else "chat_completions")
         self._rehydrate_fn = rehydrate_fn
+        self._approval_handler = approval_handler
         self._report = ToolFirewallReport()
 
         # Anthropic SSE state
@@ -379,11 +727,8 @@ class StreamToolCallGuard:
         return self._report
 
     def _is_passthrough(self) -> bool:
-        eff_ext = self._mode if self._extra_inspector_mode is None else self._extra_inspector_mode
-        return (
-            self._mode == "off"
-            and not self._firewall.quarantined_tools
-            and (self._extra_inspector is None or eff_ext == "off")
+        return not self._firewall._has_active_guard(
+            self._mode, self._extra_inspector, self._extra_inspector_mode
         )
 
     def feed_line(self, raw_line: str) -> list[str]:
@@ -394,6 +739,18 @@ class StreamToolCallGuard:
         if self._api_style == "responses":
             return self._feed_responses_line(raw_line)
         return self._feed_openai_line(raw_line)
+
+    async def afeed_line(self, raw_line: str) -> list[str]:
+        """Async feed_line with zero await overhead on non-tool-completion lines."""
+        if self._is_passthrough():
+            return [raw_line]
+        if self._approval_handler is None:
+            return self.feed_line(raw_line)
+        if self._provider == "anthropic":
+            return await self._afeed_anthropic_line(raw_line)
+        if self._api_style == "responses":
+            return await self._afeed_responses_line(raw_line)
+        return await self._afeed_openai_line(raw_line)
 
     def flush(self) -> list[str]:
         if self._is_passthrough():
@@ -410,6 +767,26 @@ class StreamToolCallGuard:
             return self._flush_responses()
         if self._openai_buffering:
             return self._finalize_openai_tool_calls(trailing_sep=False)
+        return []
+
+    async def aflush(self) -> list[str]:
+        """Async flush supporting approval_handler for buffered tool calls at EOF."""
+        if self._is_passthrough():
+            return []
+        if self._approval_handler is None:
+            return self.flush()
+        if self._provider == "anthropic":
+            out: list[str] = []
+            if self._in_anthropic_tool_block:
+                out.extend(await self._afinalize_anthropic_tool_block())
+            if self._pending_event_line is not None:
+                out.append(self._pending_event_line)
+                self._pending_event_line = None
+            return out
+        if self._api_style == "responses":
+            return self._flush_responses()
+        if self._openai_buffering:
+            return await self._afinalize_openai_tool_calls(trailing_sep=False)
         return []
 
     # ------------------------------------------------------------------
@@ -496,7 +873,7 @@ class StreamToolCallGuard:
             return [pending, raw_line]
         return [raw_line]
 
-    def _finalize_anthropic_tool_block(self) -> list[str]:
+    def _pop_anthropic_tool_block(self) -> tuple[list[str], int, str, str]:
         buf = self._anthropic_buffer
         idx = self._anthropic_tool_index if self._anthropic_tool_index is not None else 0
         name = self._anthropic_tool_name
@@ -508,14 +885,43 @@ class StreamToolCallGuard:
         else:
             args_str = "{}"
 
-        # Reset tool-block state
         self._in_anthropic_tool_block = False
         self._anthropic_tool_index = None
         self._anthropic_tool_name = ""
         self._anthropic_initial_input = None
         self._anthropic_partial_json = []
         self._anthropic_buffer = []
+        return buf, idx, name, args_str
 
+    def _emit_anthropic_blocked(self, buf: list[str], idx: int, name: str, rule: str, sev: str) -> list[str]:
+        self._anthropic_blocked_any = True
+        eol = _detect_eol(buf)
+        notice = _format_blocked_notice(name, rule, sev)
+        start_ev = json.dumps(
+            {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}},
+            ensure_ascii=False,
+        )
+        delta_ev = json.dumps(
+            {"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": notice}},
+            ensure_ascii=False,
+        )
+        stop_ev = json.dumps(
+            {"type": "content_block_stop", "index": idx},
+            ensure_ascii=False,
+        )
+        return [
+            f"event: content_block_start{eol}",
+            f"data: {start_ev}{eol}",
+            eol,
+            f"event: content_block_delta{eol}",
+            f"data: {delta_ev}{eol}",
+            eol,
+            f"event: content_block_stop{eol}",
+            f"data: {stop_ev}{eol}",
+        ]
+
+    def _finalize_anthropic_tool_block(self) -> list[str]:
+        buf, idx, name, args_str = self._pop_anthropic_tool_block()
         inspect_args = self._rehydrate_fn(args_str) if self._rehydrate_fn is not None else args_str
         self._report.inspected_count += 1
         hit = self._firewall._inspect_with_enforcement(
@@ -542,31 +948,46 @@ class StreamToolCallGuard:
             self._anthropic_allowed_any = True
             return buf
 
-        self._anthropic_blocked_any = True
-        eol = _detect_eol(buf)
-        notice = _format_blocked_notice(name, rule, sev)
-        start_ev = json.dumps(
-            {"type": "content_block_start", "index": idx, "content_block": {"type": "text", "text": ""}},
-            ensure_ascii=False,
+        return self._emit_anthropic_blocked(buf, idx, name, rule, sev)
+
+    async def _afinalize_anthropic_tool_block(self) -> list[str]:
+        buf, idx, name, args_str = self._pop_anthropic_tool_block()
+        inspect_args = self._rehydrate_fn(args_str) if self._rehydrate_fn is not None else args_str
+        self._report.inspected_count += 1
+        hit = await self._firewall._evaluate_decision_async(
+            self._report,
+            name=name,
+            args_str=args_str,
+            inspect_args=inspect_args,
+            extra_inspector=self._extra_inspector,
+            mode=self._mode,
+            extra_inspector_mode=self._extra_inspector_mode,
+            approval_handler=self._approval_handler,
         )
-        delta_ev = json.dumps(
-            {"type": "content_block_delta", "index": idx, "delta": {"type": "text_delta", "text": notice}},
-            ensure_ascii=False,
-        )
-        stop_ev = json.dumps(
-            {"type": "content_block_stop", "index": idx},
-            ensure_ascii=False,
-        )
-        return [
-            f"event: content_block_start{eol}",
-            f"data: {start_ev}{eol}",
-            eol,
-            f"event: content_block_delta{eol}",
-            f"data: {delta_ev}{eol}",
-            eol,
-            f"event: content_block_stop{eol}",
-            f"data: {stop_ev}{eol}",
-        ]
+        if hit is None or not hit[2]:
+            self._anthropic_allowed_any = True
+            return buf
+        rule, sev, _ = hit
+        return self._emit_anthropic_blocked(buf, idx, name, rule, sev)
+
+    async def _afeed_anthropic_line(self, raw_line: str) -> list[str]:
+        if self._in_anthropic_tool_block:
+            stripped = raw_line.strip()
+            if stripped.startswith("data:"):
+                payload_str = stripped[5:].strip()
+                try:
+                    parsed = json.loads(payload_str)
+                except json.JSONDecodeError:
+                    self._anthropic_buffer.append(raw_line)
+                    return []
+                if (
+                    isinstance(parsed, dict)
+                    and parsed.get("type") == "content_block_stop"
+                    and parsed.get("index") == self._anthropic_tool_index
+                ):
+                    self._anthropic_buffer.append(raw_line)
+                    return await self._afinalize_anthropic_tool_block()
+        return self._feed_anthropic_line(raw_line)
 
     # ------------------------------------------------------------------
     # OpenAI / compatible SSE state machine
@@ -654,6 +1075,28 @@ class StreamToolCallGuard:
         emitted.append(raw_line)
         return emitted
 
+    def _emit_openai_blocked(
+        self, buf: list[str], meta: dict[str, Any], blocked_notices: list[str], *, trailing_sep: bool
+    ) -> list[str]:
+        eol = _detect_eol(buf)
+        synthetic_chunk = {
+            "id": meta.get("id", "chatcmpl-cachesurgeon-blocked"),
+            "object": "chat.completion.chunk",
+            "created": meta.get("created", 0),
+            "model": meta.get("model", ""),
+            "choices": [
+                {
+                    "index": meta.get("choice_index", 0),
+                    "delta": {"role": "assistant", "content": "\n".join(blocked_notices)},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+        out = [f"data: {json.dumps(synthetic_chunk, ensure_ascii=False)}{eol}"]
+        if trailing_sep:
+            out.append(eol)
+        return out
+
     def _finalize_openai_tool_calls(self, *, trailing_sep: bool) -> list[str]:
         buf = self._openai_buffer
         calls = self._openai_calls
@@ -693,24 +1136,116 @@ class StreamToolCallGuard:
         if not blocked_notices:
             return buf
 
-        eol = _detect_eol(buf)
-        synthetic_chunk = {
-            "id": meta.get("id", "chatcmpl-cachesurgeon-blocked"),
-            "object": "chat.completion.chunk",
-            "created": meta.get("created", 0),
-            "model": meta.get("model", ""),
-            "choices": [
-                {
-                    "index": meta.get("choice_index", 0),
-                    "delta": {"role": "assistant", "content": "\n".join(blocked_notices)},
-                    "finish_reason": "stop",
+        return self._emit_openai_blocked(buf, meta, blocked_notices, trailing_sep=trailing_sep)
+
+    async def _afinalize_openai_tool_calls(self, *, trailing_sep: bool) -> list[str]:
+        buf = self._openai_buffer
+        calls = self._openai_calls
+        meta = self._openai_meta
+
+        self._openai_buffering = False
+        self._openai_buffer = []
+        self._openai_calls = {}
+        self._openai_meta = {}
+
+        blocked_notices: list[str] = []
+        for _idx, call in sorted(calls.items()):
+            self._report.inspected_count += 1
+            name = call["name"]
+            args_str = _normalize_args_for_inspection(call["arguments"])
+            inspect_args = self._rehydrate_fn(args_str) if self._rehydrate_fn is not None else args_str
+            hit = await self._firewall._evaluate_decision_async(
+                self._report,
+                name=name,
+                args_str=args_str,
+                inspect_args=inspect_args,
+                extra_inspector=self._extra_inspector,
+                mode=self._mode,
+                extra_inspector_mode=self._extra_inspector_mode,
+                approval_handler=self._approval_handler,
+            )
+            if hit is not None and hit[2]:
+                rule, sev, _ = hit
+                blocked_notices.append(_format_blocked_notice(name, rule, sev))
+
+        if not blocked_notices:
+            return buf
+
+        return self._emit_openai_blocked(buf, meta, blocked_notices, trailing_sep=trailing_sep)
+
+    async def _afeed_openai_line(self, raw_line: str) -> list[str]:
+        stripped = raw_line.strip()
+
+        if stripped == "data: [DONE]":
+            if self._openai_buffering:
+                emitted = await self._afinalize_openai_tool_calls(trailing_sep=True)
+                emitted.append(raw_line)
+                return emitted
+            return [raw_line]
+
+        if not stripped or stripped.startswith(":") or not stripped.startswith("data:"):
+            if self._openai_buffering:
+                self._openai_buffer.append(raw_line)
+                return []
+            return [raw_line]
+
+        payload_str = stripped[5:].strip()
+        try:
+            parsed = json.loads(payload_str)
+        except json.JSONDecodeError:
+            if self._openai_buffering:
+                self._openai_buffer.append(raw_line)
+                return []
+            return [raw_line]
+        if not isinstance(parsed, dict):
+            return [raw_line]
+
+        choices = parsed.get("choices")
+        first_choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        delta = first_choice.get("delta") if first_choice is not None else None
+        tool_calls_delta = delta.get("tool_calls") if isinstance(delta, dict) else None
+        finish_reason = first_choice.get("finish_reason") if first_choice is not None else None
+
+        if isinstance(tool_calls_delta, list) and tool_calls_delta:
+            if not self._openai_buffering:
+                self._openai_buffering = True
+                self._openai_buffer = []
+                self._openai_calls = {}
+                self._openai_meta = {
+                    "id": parsed.get("id", "chatcmpl-cachesurgeon-blocked"),
+                    "created": parsed.get("created", 0),
+                    "model": parsed.get("model", ""),
+                    "choice_index": first_choice.get("index", 0) if first_choice else 0,
                 }
-            ],
-        }
-        out = [f"data: {json.dumps(synthetic_chunk, ensure_ascii=False)}{eol}"]
-        if trailing_sep:
-            out.append(eol)
-        return out
+            for tc in tool_calls_delta:
+                if not isinstance(tc, dict):
+                    continue
+                tc_idx = int(tc.get("index", 0))
+                entry = self._openai_calls.setdefault(tc_idx, {"id": "", "name": "", "arguments": ""})
+                if tc.get("id"):
+                    entry["id"] = str(tc["id"])
+                fn = tc.get("function")
+                if isinstance(fn, dict):
+                    if fn.get("name"):
+                        entry["name"] += str(fn["name"])
+                    if fn.get("arguments"):
+                        entry["arguments"] += str(fn["arguments"])
+            self._openai_buffer.append(raw_line)
+            if finish_reason is not None:
+                return await self._afinalize_openai_tool_calls(trailing_sep=False)
+            return []
+
+        if not self._openai_buffering:
+            return [raw_line]
+
+        has_content = isinstance(delta, dict) and bool(delta.get("content"))
+        if finish_reason is not None and not has_content:
+            self._openai_buffer.append(raw_line)
+            return await self._afinalize_openai_tool_calls(trailing_sep=False)
+
+        emitted = await self._afinalize_openai_tool_calls(trailing_sep=True)
+        emitted.append(raw_line)
+        return emitted
 
     # ------------------------------------------------------------------
     # OpenAI Responses SSE state machine
@@ -787,6 +1322,36 @@ class StreamToolCallGuard:
             )
             if should_block:
                 replacement = _make_responses_blocked_message_item(item_id, name, rule, sev)
+        if item_id:
+            self._resp_inspected_items[item_id] = replacement
+        if call_id:
+            self._resp_inspected_items[call_id] = replacement
+        return replacement
+
+    async def _arecord_resp_inspection(
+        self,
+        *,
+        item_id: str,
+        call_id: str,
+        name: str,
+        args_str: str,
+    ) -> dict[str, Any] | None:
+        inspect_args = self._rehydrate_fn(args_str) if self._rehydrate_fn is not None else args_str
+        self._report.inspected_count += 1
+        hit = await self._firewall._evaluate_decision_async(
+            self._report,
+            name=name,
+            args_str=args_str,
+            inspect_args=inspect_args,
+            extra_inspector=self._extra_inspector,
+            mode=self._mode,
+            extra_inspector_mode=self._extra_inspector_mode,
+            approval_handler=self._approval_handler,
+        )
+        replacement: dict[str, Any] | None = None
+        if hit is not None and hit[2]:
+            rule, sev, _ = hit
+            replacement = _make_responses_blocked_message_item(item_id, name, rule, sev)
         if item_id:
             self._resp_inspected_items[item_id] = replacement
         if call_id:
@@ -884,14 +1449,8 @@ class StreamToolCallGuard:
                 out.append(eol)
         return out
 
-    def _finalize_responses_tool_item(self, entry: dict[str, Any]) -> list[str]:
-        item_id = str(entry["item_id"])
-        call_id = str(entry.get("call_id") or "")
-        out_idx = int(entry.get("output_index", 0))
-        name = str(entry.get("name") or "")
-        buf = entry["lines"]
+    def _extract_resp_entry_args(self, entry: dict[str, Any]) -> str:
         final_item = entry.get("final_item")
-
         if isinstance(final_item, dict):
             raw_final = (
                 final_item.get("arguments")
@@ -912,8 +1471,15 @@ class StreamToolCallGuard:
             raw_args = "".join(entry["deltas"])
         else:
             raw_args = str(entry.get("initial_args") or "")
+        return _normalize_args_for_inspection(raw_args)
 
-        args_str = _normalize_args_for_inspection(raw_args)
+    def _finalize_responses_tool_item(self, entry: dict[str, Any]) -> list[str]:
+        item_id = str(entry["item_id"])
+        call_id = str(entry.get("call_id") or "")
+        out_idx = int(entry.get("output_index", 0))
+        name = str(entry.get("name") or "")
+        buf = entry["lines"]
+        args_str = self._extract_resp_entry_args(entry)
         replacement = self._record_resp_inspection(
             item_id=item_id,
             call_id=call_id,
@@ -930,6 +1496,156 @@ class StreamToolCallGuard:
             eol=eol,
             used_named_events=bool(entry.get("used_named_events")),
         )
+
+    async def _afinalize_responses_tool_item(self, entry: dict[str, Any]) -> list[str]:
+        item_id = str(entry["item_id"])
+        call_id = str(entry.get("call_id") or "")
+        out_idx = int(entry.get("output_index", 0))
+        name = str(entry.get("name") or "")
+        buf = entry["lines"]
+        args_str = self._extract_resp_entry_args(entry)
+        replacement = await self._arecord_resp_inspection(
+            item_id=item_id,
+            call_id=call_id,
+            name=name,
+            args_str=args_str,
+        )
+        if replacement is None:
+            return buf
+
+        eol = _detect_eol(buf) or str(entry.get("eol") or "\n")
+        return self._emit_resp_blocked_sse(
+            replacement=replacement,
+            output_index=out_idx,
+            eol=eol,
+            used_named_events=bool(entry.get("used_named_events")),
+        )
+
+    async def _asanitize_terminal_snapshot(self, parsed: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        resp_obj = parsed.get("response")
+        if not isinstance(resp_obj, dict):
+            return parsed, False
+        output_items = resp_obj.get("output")
+        if not isinstance(output_items, list):
+            return parsed, False
+
+        changed = False
+        new_output: list[Any] = []
+        for idx, item in enumerate(output_items):
+            if not isinstance(item, dict) or item.get("type") not in ("function_call", "custom_tool_call"):
+                new_output.append(item)
+                continue
+
+            item_id = str(item.get("id") or "")
+            call_id = str(item.get("call_id") or "")
+            lookup_key = item_id if item_id in self._resp_inspected_items else (
+                call_id if call_id in self._resp_inspected_items else None
+            )
+            if lookup_key is not None:
+                replacement = self._resp_inspected_items[lookup_key]
+                if replacement is not None:
+                    new_output.append(replacement)
+                    changed = True
+                else:
+                    new_output.append(item)
+                continue
+
+            active = self._resp_active_tools.pop(item_id, None) if item_id else None
+            if active is not None and active.get("output_index") is not None:
+                self._resp_index_to_id.pop(int(active["output_index"]), None)
+
+            eff_id = item_id or call_id or f"term_{idx}"
+            name = str(item.get("name") or (active.get("name") if active else "") or "")
+            args_str = _extract_responses_item_args(item)
+            if not args_str and active is not None and active.get("deltas"):
+                args_str = _normalize_args_for_inspection("".join(active["deltas"]))
+
+            replacement = await self._arecord_resp_inspection(
+                item_id=eff_id,
+                call_id=call_id,
+                name=name,
+                args_str=args_str,
+            )
+            if replacement is not None:
+                new_output.append(replacement)
+                changed = True
+            else:
+                new_output.append(item)
+
+        self._resp_active_tools.clear()
+        self._resp_index_to_id.clear()
+        self._resp_pending_tool_buf_key = None
+
+        if not changed:
+            return parsed, False
+        rewritten = copy.deepcopy(parsed)
+        rewritten["response"]["output"] = new_output
+        return rewritten, True
+
+    def _pop_resp_done_entry(self, parsed: dict[str, Any], raw_line: str) -> dict[str, Any]:
+        item = parsed["item"]
+        out_idx = parsed.get("output_index")
+        item_id = str(item.get("id") or "")
+        entry = self._lookup_resp_active(item_id=item_id, output_index=out_idx)
+        if entry is not None:
+            self._resp_active_tools.pop(entry["item_id"], None)
+            self._resp_index_to_id.pop(int(entry["output_index"]), None)
+        else:
+            eff_id = item_id or (f"idx_{out_idx}" if out_idx is not None else "item_done")
+            entry = {
+                "item_id": eff_id,
+                "item_type": str(item.get("type")),
+                "output_index": int(out_idx) if out_idx is not None else 0,
+                "call_id": str(item.get("call_id") or ""),
+                "name": str(item.get("name") or ""),
+                "initial_args": "",
+                "deltas": [],
+                "done_args": None,
+                "lines": [],
+                "used_named_events": self._resp_pending_event_line is not None,
+                "eol": _detect_eol([raw_line]) or "\n",
+            }
+        if self._resp_pending_event_line is not None:
+            entry["lines"].append(self._resp_pending_event_line)
+            entry["used_named_events"] = True
+            self._resp_pending_event_line = None
+        entry["lines"].append(raw_line)
+        if item.get("name"):
+            entry["name"] = str(item["name"])
+        if item.get("call_id"):
+            entry["call_id"] = str(item["call_id"])
+        entry["final_item"] = item
+        self._resp_pending_tool_buf_key = None
+        self._resp_suppress_next_blank = False
+        return entry
+
+    async def _afeed_responses_line(self, raw_line: str) -> list[str]:
+        stripped = raw_line.strip()
+        if stripped.startswith("data:") and stripped != "data: [DONE]":
+            payload_str = stripped[5:].strip()
+            try:
+                parsed = json.loads(payload_str)
+            except json.JSONDecodeError:
+                return self._feed_responses_line(raw_line)
+            if isinstance(parsed, dict):
+                ev_type = str(parsed.get("type") or "")
+                if ev_type == "response.output_item.done":
+                    item = parsed.get("item")
+                    if isinstance(item, dict) and item.get("type") in ("function_call", "custom_tool_call"):
+                        if isinstance(parsed.get("sequence_number"), int):
+                            self._resp_seq = max(self._resp_seq, parsed["sequence_number"])
+                        entry = self._pop_resp_done_entry(parsed, raw_line)
+                        return await self._afinalize_responses_tool_item(entry)
+                elif ev_type in ("response.completed", "response.incomplete", "response.failed"):
+                    if isinstance(parsed.get("sequence_number"), int):
+                        self._resp_seq = max(self._resp_seq, parsed["sequence_number"])
+                    rewritten, changed = await self._asanitize_terminal_snapshot(parsed)
+                    if changed:
+                        eol = _detect_eol([raw_line]) or "\n"
+                        new_line = f"data: {json.dumps(rewritten, ensure_ascii=False)}{eol}"
+                        return self._release_resp_pending_and(new_line)
+                    return self._release_resp_pending_and(raw_line)
+        return self._feed_responses_line(raw_line)
 
     def _sanitize_terminal_snapshot(self, parsed: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         resp_obj = parsed.get("response")

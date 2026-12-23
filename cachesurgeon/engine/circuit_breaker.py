@@ -24,6 +24,10 @@ class BreakerVerdict:
     cache_write_inflight_estimate: int = 0
     cache_write_tier: str = "normal"  # normal | elevated | warning | exceeded
     cache_write_pct: float = 0.0
+    trip_reason: str = ""  # "" | loop_repeat | session_budget | velocity_spike | seat_daily_budget | cache_write_velocity
+    requests_per_minute: int = 0
+    usd_per_minute: float = 0.0
+    seat_daily_spend_usd: float = 0.0
 
 
 def _classify_cache_write(effective: int, max_tokens: int) -> tuple[str, float]:
@@ -121,6 +125,8 @@ class CircuitBreaker:
         self._session_spend: OrderedDict[str, float] = OrderedDict()
         self._cache_write_events: OrderedDict[str, deque[tuple[float, int]]] = OrderedDict()
         self._inflight_cache_writes: dict[str, dict[str, int]] = {}
+        self._request_timestamps: OrderedDict[str, deque[float]] = OrderedDict()
+        self._spend_events: OrderedDict[str, deque[tuple[float, float]]] = OrderedDict()
 
     def _evict_lru(self, store: OrderedDict[str, Any]) -> None:
         while len(store) > self._max_sessions:
@@ -154,6 +160,64 @@ class CircuitBreaker:
         self._cache_write_events.move_to_end(session_id)
         self._evict_lru(self._cache_write_events)
         return sum(val for _, val in dq)
+
+    def _prune_req_window_unlocked(self, key: str, cutoff: float) -> int:
+        dq = self._request_timestamps.get(key)
+        if not dq:
+            return 0
+        while dq and dq[0] < cutoff:
+            dq.popleft()
+        if not dq:
+            self._request_timestamps.pop(key, None)
+            return 0
+        return len(dq)
+
+    def _prune_spend_window_unlocked(self, key: str, cutoff: float) -> float:
+        dq = self._spend_events.get(key)
+        if not dq:
+            return 0.0
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+        if not dq:
+            self._spend_events.pop(key, None)
+            return 0.0
+        return sum(usd for _, usd in dq)
+
+    def _record_req_timestamp_unlocked(self, key: str, ts: float) -> None:
+        dq = self._request_timestamps.get(key)
+        if dq is None:
+            dq = deque()
+            self._request_timestamps[key] = dq
+        if not dq or ts >= dq[-1]:
+            cutoff = ts - 60.0
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            dq.append(ts)
+        else:
+            items = sorted([*dq, ts])
+            dq.clear()
+            dq.extend(items)
+        self._request_timestamps.move_to_end(key)
+        self._evict_lru(self._request_timestamps)
+
+    def _record_spend_event_unlocked(self, key: str, ts: float, usd: float) -> None:
+        dq = self._spend_events.get(key)
+        if dq is None:
+            dq = deque()
+            self._spend_events[key] = dq
+        if not dq or ts >= dq[-1][0]:
+            cutoff = ts - 60.0
+            while dq and dq[0][0] < cutoff:
+                dq.popleft()
+            dq.append((ts, usd))
+        else:
+            items = list(dq)
+            items.append((ts, usd))
+            items.sort(key=lambda item: item[0])
+            dq.clear()
+            dq.extend(items)
+        self._spend_events.move_to_end(key)
+        self._evict_lru(self._spend_events)
 
     def _inflight_sum_unlocked(self, session_id: str, exclude_reservation_id: str = "") -> int:
         bucket = self._inflight_cache_writes.get(session_id)
@@ -253,12 +317,23 @@ class CircuitBreaker:
         tier, pct = _classify_cache_write(measured + inflight_est, max_tokens)
         return measured, inflight_est, tier, pct
 
-    def record_spend(self, session_id: str, usd: float) -> float:
+    def record_spend(
+        self,
+        session_id: str,
+        usd: float,
+        principal_id: str = "",
+        now_ts: float | None = None,
+    ) -> float:
+        amount = max(0.0, usd)
+        now = time.time() if now_ts is None else float(now_ts)
         with self._lock:
-            total = round(self._session_spend.get(session_id, 0.0) + max(0.0, usd), 6)
+            total = round(self._session_spend.get(session_id, 0.0) + amount, 6)
             self._session_spend[session_id] = total
             self._session_spend.move_to_end(session_id)
             self._evict_lru(self._session_spend)
+            self._record_spend_event_unlocked(session_id, now, amount)
+            if principal_id:
+                self._record_spend_event_unlocked(f"principal:{principal_id}", now, amount)
             return total
 
     def get_spend(self, session_id: str) -> float:
@@ -274,6 +349,8 @@ class CircuitBreaker:
             self._session_spend.pop(session_id, None)
             self._cache_write_events.pop(session_id, None)
             self._inflight_cache_writes.pop(session_id, None)
+            self._request_timestamps.pop(session_id, None)
+            self._spend_events.pop(session_id, None)
 
     def evaluate(
         self,
@@ -291,12 +368,20 @@ class CircuitBreaker:
         estimated_request_cache_write_tokens: int = 0,
         reservation_id: str = "",
         now_ts: float | None = None,
+        principal_id: str = "",
+        max_requests_per_minute: int = 0,
+        max_usd_per_minute: float = 0.0,
+        max_seat_daily_usd: float = 0.0,
+        persisted_seat_daily_spend: float = 0.0,
     ) -> tuple[dict[str, Any], BreakerVerdict]:
         loop_key = loop_session_id or session_id
         cw_measured = 0
         cw_inflight = 0
         cw_tier = "normal"
         cw_pct = 0.0
+        eff_rpm = 0
+        eff_usd_pm = 0.0
+        admitted_rpm = 0
         with self._lock:
             spend = self._session_spend.get(session_id, 0.0)
             if persisted_spend > spend:
@@ -315,15 +400,71 @@ class CircuitBreaker:
                     action="trip",
                     reason=f"Session spend (${spend:.4f}) reached hard cap (${max_session_usd:.2f}).",
                     session_spend_usd=spend,
+                    trip_reason="session_budget",
+                    seat_daily_spend_usd=persisted_seat_daily_spend,
                 )
 
-            # 1.5 Cache-Write Velocity Breaker (rolling window + atomic in-flight reservation)
+            # 2. Rolling 24h seat/principal daily budget ceiling
+            if max_seat_daily_usd > 0 and persisted_seat_daily_spend >= max_seat_daily_usd:
+                return payload, BreakerVerdict(
+                    triggered=True,
+                    action="trip",
+                    reason=(
+                        f"Seat daily spend (${persisted_seat_daily_spend:.4f}) reached "
+                        f"24h cap (${max_seat_daily_usd:.2f})."
+                    ),
+                    session_spend_usd=spend,
+                    trip_reason="seat_daily_budget",
+                    seat_daily_spend_usd=persisted_seat_daily_spend,
+                )
+
+            # 3. Sliding 60s velocity spike (RPM and USD/min) across session and principal
+            now = time.time() if now_ts is None else float(now_ts)
+            cutoff_60 = now - 60.0
+            princ_key = f"principal:{principal_id}" if principal_id else ""
+            sess_rpm = self._prune_req_window_unlocked(session_id, cutoff_60)
+            princ_rpm = self._prune_req_window_unlocked(princ_key, cutoff_60) if princ_key else 0
+            sess_usd_pm = self._prune_spend_window_unlocked(session_id, cutoff_60)
+            princ_usd_pm = self._prune_spend_window_unlocked(princ_key, cutoff_60) if princ_key else 0.0
+            eff_rpm = max(sess_rpm, princ_rpm)
+            eff_usd_pm = round(max(sess_usd_pm, princ_usd_pm), 6)
+
+            if max_requests_per_minute > 0 and eff_rpm >= max_requests_per_minute:
+                return payload, BreakerVerdict(
+                    triggered=True,
+                    action="trip",
+                    reason=(
+                        f"Request velocity ({eff_rpm} RPM) reached cap "
+                        f"({max_requests_per_minute} RPM)."
+                    ),
+                    session_spend_usd=spend,
+                    trip_reason="velocity_spike",
+                    requests_per_minute=eff_rpm,
+                    usd_per_minute=eff_usd_pm,
+                    seat_daily_spend_usd=persisted_seat_daily_spend,
+                )
+
+            if max_usd_per_minute > 0 and eff_usd_pm >= max_usd_per_minute:
+                return payload, BreakerVerdict(
+                    triggered=True,
+                    action="trip",
+                    reason=(
+                        f"Spend velocity (${eff_usd_pm:.4f}/min) reached USD/min burn-rate cap "
+                        f"(${max_usd_per_minute:.2f}/min)."
+                    ),
+                    session_spend_usd=spend,
+                    trip_reason="velocity_spike",
+                    requests_per_minute=eff_rpm,
+                    usd_per_minute=eff_usd_pm,
+                    seat_daily_spend_usd=persisted_seat_daily_spend,
+                )
+
+            # 4. Cache-Write Velocity Breaker (rolling window + atomic in-flight reservation)
             mode = (cache_write_enforcement_mode or "warn").strip().lower()
             cw_active = mode != "off" and max_cache_write_tokens_per_window > 0
             cw_est = max(0, int(estimated_request_cache_write_tokens))
             inflight_existing = 0
             if cw_active:
-                now = time.time() if now_ts is None else float(now_ts)
                 window_secs = max(1, int(cache_write_window_seconds))
                 cutoff = now - window_secs
                 cw_measured = self._prune_cache_writes_unlocked(session_id, cutoff)
@@ -347,10 +488,14 @@ class CircuitBreaker:
                         cache_write_inflight_estimate=inflight_existing,
                         cache_write_tier="exceeded",
                         cache_write_pct=cw_pct,
+                        trip_reason="cache_write_velocity",
+                        requests_per_minute=eff_rpm,
+                        usd_per_minute=eff_usd_pm,
+                        seat_daily_spend_usd=persisted_seat_daily_spend,
                     )
                 cw_inflight = inflight_existing
 
-            # 2. Sliding-window semantic loop detection (scoped by loop_key, independent of spend owner)
+            # 5. Sliding-window semantic loop detection (scoped by loop_key, independent of spend owner)
             sig, label = _extract_latest_signature(payload)
             repeats = 0
             if sig:
@@ -373,6 +518,15 @@ class CircuitBreaker:
                 self._inflight_cache_writes.setdefault(session_id, {})[reservation_id] = cw_est
                 cw_inflight = inflight_existing + cw_est
 
+            # 6. Record admitted request timestamp into sliding 60s velocity windows
+            if not loop_will_trip:
+                self._record_req_timestamp_unlocked(session_id, now)
+                if princ_key:
+                    self._record_req_timestamp_unlocked(princ_key, now)
+                admitted_rpm = eff_rpm + 1
+            else:
+                admitted_rpm = eff_rpm
+
         if not sig:
             return payload, BreakerVerdict(
                 session_spend_usd=spend,
@@ -380,6 +534,9 @@ class CircuitBreaker:
                 cache_write_inflight_estimate=cw_inflight,
                 cache_write_tier=cw_tier,
                 cache_write_pct=cw_pct,
+                requests_per_minute=admitted_rpm,
+                usd_per_minute=eff_usd_pm,
+                seat_daily_spend_usd=persisted_seat_daily_spend,
             )
 
         if repeats < repeat_threshold:
@@ -391,6 +548,9 @@ class CircuitBreaker:
                 cache_write_inflight_estimate=cw_inflight,
                 cache_write_tier=cw_tier,
                 cache_write_pct=cw_pct,
+                requests_per_minute=admitted_rpm,
+                usd_per_minute=eff_usd_pm,
+                seat_daily_spend_usd=persisted_seat_daily_spend,
             )
 
         reason = (
@@ -424,6 +584,10 @@ class CircuitBreaker:
                 cache_write_inflight_estimate=cw_inflight,
                 cache_write_tier=cw_tier,
                 cache_write_pct=cw_pct,
+                trip_reason="loop_repeat",
+                requests_per_minute=admitted_rpm,
+                usd_per_minute=eff_usd_pm,
+                seat_daily_spend_usd=persisted_seat_daily_spend,
             )
 
         return payload, BreakerVerdict(
@@ -437,4 +601,8 @@ class CircuitBreaker:
             cache_write_inflight_estimate=cw_inflight,
             cache_write_tier=cw_tier,
             cache_write_pct=cw_pct,
+            trip_reason="loop_repeat",
+            requests_per_minute=admitted_rpm,
+            usd_per_minute=eff_usd_pm,
+            seat_daily_spend_usd=persisted_seat_daily_spend,
         )
