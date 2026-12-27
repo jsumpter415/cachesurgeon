@@ -22,9 +22,13 @@ _ISO_TS_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
 )
 _UUID_LINE_RE = re.compile(
-    r"(?:request[_-]?id|trace[_-]?id|turn[_-]?id|correlation[_-]?id)\s*[:=]\s*[A-Za-z0-9_-]{8,64}",
+    r"(?:request[_-]?id|trace[_-]?id|turn[_-]?id|correlation[_-]?id"
+    r"|(?:poll[_-]?)?(?:delivery[_-]?)?(?:session[_-]?)?nonce"
+    r"|reminder[_-]?id|launch[_-]?id|spawn[_-]?id|agent[_-]?run[_-]?id)"
+    r"\s*[:=]\s*[A-Za-z0-9_-]{8,64}",
     re.IGNORECASE,
 )
+_CCH_ATTR_RE = re.compile(r"\bcch=[0-9a-fA-F]{4,16}\b")
 
 
 def _canonicalize(obj: Any) -> Any:
@@ -317,8 +321,14 @@ def _strip_volatile(text: str) -> tuple[str, list[str]]:
         key = val.split(":", 1)[0].split("=", 1)[0].strip()
         return f"{key}=[relocated]"
 
+    def _capture_cch(match: re.Match[str]) -> str:
+        val = match.group(0)
+        relocated.append(val)
+        return "cch=[relocated]"
+
     cleaned = _ISO_TS_RE.sub(_capture_ts, text)
     cleaned = _UUID_LINE_RE.sub(_capture_uid, cleaned)
+    cleaned = _CCH_ATTR_RE.sub(_capture_cch, cleaned)
     return cleaned, relocated
 
 
@@ -462,32 +472,60 @@ class PrefixHealReport:
     estimated_description_tokens_saved: int = 0
 
 
-def _count_anthropic_cache_breakpoints(payload: dict[str, Any]) -> int:
-    """Counts existing Anthropic cache_control breakpoints across tools, system, and messages."""
-    count = 0
+def _iter_anthropic_cache_control_dicts(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collects Anthropic cache_control dicts in evaluation order (tools -> system -> messages)."""
+    out: list[dict[str, Any]] = []
     tools = payload.get("tools")
     if isinstance(tools, list):
         for tool in tools:
             if isinstance(tool, dict) and isinstance(tool.get("cache_control"), dict):
-                count += 1
+                out.append(tool["cache_control"])
     sys_val = payload.get("system")
     if isinstance(sys_val, list):
         for block in sys_val:
             if isinstance(block, dict) and isinstance(block.get("cache_control"), dict):
-                count += 1
+                out.append(block["cache_control"])
     msgs = payload.get("messages")
     if isinstance(msgs, list):
         for msg in msgs:
             if not isinstance(msg, dict):
                 continue
             if isinstance(msg.get("cache_control"), dict):
-                count += 1
+                out.append(msg["cache_control"])
             content = msg.get("content")
             if isinstance(content, list):
                 for part in content:
                     if isinstance(part, dict) and isinstance(part.get("cache_control"), dict):
-                        count += 1
-    return count
+                        out.append(part["cache_control"])
+    return out
+
+
+def _normalize_anthropic_ttl_order(payload: dict[str, Any]) -> tuple[str, bool]:
+    """Promotes earlier 5m/implicit breakpoints before any 1h breakpoint to keep TTL ordering monotonic.
+
+    Returns (recommended_early_ttl, normalized_any).
+    """
+    controls = _iter_anthropic_cache_control_dicts(payload)
+    if not controls:
+        return "", False
+    last_1h_idx = -1
+    for idx, cc in enumerate(controls):
+        if cc.get("type") == "ephemeral" and str(cc.get("ttl") or "5m").strip().lower() == "1h":
+            last_1h_idx = idx
+    if last_1h_idx < 0:
+        return "", False
+    normalized = False
+    for idx in range(last_1h_idx):
+        cc = controls[idx]
+        if cc.get("type") == "ephemeral" and str(cc.get("ttl") or "5m").strip().lower() != "1h":
+            cc["ttl"] = "1h"
+            normalized = True
+    return "1h", normalized
+
+
+def _count_anthropic_cache_breakpoints(payload: dict[str, Any]) -> int:
+    """Counts existing Anthropic cache_control breakpoints across tools, system, and messages."""
+    return len(_iter_anthropic_cache_control_dicts(payload))
 
 
 class PrefixSurgeon:
@@ -706,6 +744,14 @@ class PrefixSurgeon:
 
         # 3. Auto-inject Anthropic ephemeral cache_control breakpoints if missing (capped at 4 total)
         if provider == "anthropic" and inject_anthropic_cache_control:
+            recommended_early_ttl, ttl_normalized = _normalize_anthropic_ttl_order(out)
+            if ttl_normalized:
+                fixes.append("normalized_anthropic_ttl_order")
+            early_cc: dict[str, Any] = (
+                {"type": "ephemeral", "ttl": "1h"}
+                if recommended_early_ttl == "1h"
+                else {"type": "ephemeral"}
+            )
             injected = False
             breakpoints = _count_anthropic_cache_breakpoints(out)
             sys_val = out.get("system")
@@ -715,7 +761,7 @@ class PrefixSurgeon:
                         {
                             "type": "text",
                             "text": sys_val,
-                            "cache_control": {"type": "ephemeral"},
+                            "cache_control": dict(early_cc),
                         }
                     ]
                     breakpoints += 1
@@ -723,7 +769,7 @@ class PrefixSurgeon:
                 elif isinstance(sys_val, list) and sys_val:
                     last_sys = sys_val[-1]
                     if isinstance(last_sys, dict) and "cache_control" not in last_sys:
-                        last_sys["cache_control"] = {"type": "ephemeral"}
+                        last_sys["cache_control"] = dict(early_cc)
                         breakpoints += 1
                         injected = True
             if (
@@ -733,7 +779,7 @@ class PrefixSurgeon:
             ):
                 last_tool = out["tools"][-1]
                 if isinstance(last_tool, dict) and "cache_control" not in last_tool:
-                    last_tool["cache_control"] = {"type": "ephemeral"}
+                    last_tool["cache_control"] = dict(early_cc)
                     breakpoints += 1
                     injected = True
             if injected:

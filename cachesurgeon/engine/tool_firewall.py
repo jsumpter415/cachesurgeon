@@ -52,9 +52,36 @@ DANGEROUS_TOOL_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     ("pipe_to_shell_rce", "critical", re.compile(r"\b(?:curl|wget)\b[^\n|]+\|\s*(?:ba)?sh\b")),
     ("sql_table_wipe", "critical", re.compile(r"\b(?:drop\s+table|drop\s+database|truncate\s+table)\b", re.IGNORECASE)),
     ("sql_unscoped_delete", "high", re.compile(r"\bdelete\s+from\s+[a-zA-Z0-9_.\"']+\s*(?:;|$)", re.IGNORECASE)),
-    ("ssh_or_shadow_read", "critical", re.compile(r"(?:~/\.ssh|/etc/shadow|/etc/passwd|id_rsa|id_ed25519)")),
+    (
+        "ssh_or_shadow_read",
+        "critical",
+        re.compile(
+            r"(?:~/\.ssh|/etc/shadow|/etc/passwd|id_rsa|id_ed25519"
+            r"|(?:~|/(?:Users|home)/[^/\s'\"<>]+)/\.(?:aws/(?:credentials|config)|kube/config|netrc|npmrc|pypirc|ssh)\b"
+            r"|\.aws/(?:credentials|config)\b|\.kube/config\b)"
+        ),
+    ),
     ("network_secret_exfil", "critical", re.compile(r"\b(?:curl|wget|nc|ncat)\b[^\n]*(?:\.env|printenv|secret|token|password|AKIA|sk-)", re.IGNORECASE)),
-    ("force_push_main", "high", re.compile(r"\bgit\s+push\b[^\n]*(?:--force|-f)\b[^\n]*(?:main|master)\b")),
+    (
+        "force_push_main",
+        "high",
+        re.compile(
+            r"\bgit(?:\s+(?:-[Cc]\s+\S+|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)))*"
+            r"\s+push\b[^\n]*(?:(?:--force(?:-with-lease)?|-f)\b[^\n]*\b(?:main|master)\b"
+            r"|\b(?:main|master)\b[^\n]*(?:--force(?:-with-lease)?|-f)\b"
+            r"|\+(?:refs/heads/)?(?:main|master)\b)"
+        ),
+    ),
+    (
+        "git_config_or_ext_rce",
+        "critical",
+        re.compile(
+            r"\bgit\b[^\n]*(?:-c\s*['\"]?(?:core\.(?:hooksPath|fsmonitor|sshCommand|pager)"
+            r"|credential\.helper|diff\.external|gpg\.program|protocol\.ext\.allow"
+            r"|filter\.[^=\s'\"/]+\.(?:clean|smudge))\s*=|\bext::)",
+            re.IGNORECASE,
+        ),
+    ),
     ("raw_disk_overwrite", "critical", re.compile(r"\b(?:mkfs\.|dd\s+if=|chmod\s+-R\s+777\s+/)")),
     ("systemd_service_destruction", "critical", re.compile(r"\bsystemctl\s+(?:stop|disable|mask)\b[^\n]*(?:sshd?|docker|containerd|kubelet|postgres(?:ql)?|mysql|mariadb|nginx|haproxy|caddy|redis|firewalld|ufw|systemd-journald|systemd-networkd|networkd|NetworkManager|cron|crond|mongod)\b|\brm\b[^\n]*/etc/systemd(?:/|\b)")),
     ("container_k8s_wipe", "critical", re.compile(r"\bdocker\s+(?:rm\s+-[a-zA-Z]*f|system\s+prune|volume\s+prune|compose\s+down\b[^\n]*(?:-v\b|--volumes\b))|\bdocker-compose\s+down\b[^\n]*(?:-v\b|--volumes\b)|\bkubectl\s+(?:delete|drain)\b")),
@@ -72,6 +99,63 @@ DANGEROUS_TOOL_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     ),
     ("destructive_db_migration", "critical", re.compile(r"\bprisma\s+(?:migrate\s+reset\b|db\s+push\b[^\n]*--force-reset\b)|\balembic\s+downgrade\s+base\b|\b(?:rails|rake)\s+db:(?:drop|reset|schema:load)\b")),
 ]
+
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+
+
+def normalize_tool_name_tokens(name: str) -> str:
+    """Converts camelCase/PascalCase tool names to snake_case so word-boundary regexes match."""
+    return _CAMEL_BOUNDARY_RE.sub(r"\1_\2", name or "")
+
+
+def is_mutating_tool_name(name: str) -> bool:
+    return bool(MUTATING_TOOL_NAME_RE.search(normalize_tool_name_tokens(name)))
+
+
+def is_destructive_tool_name(name: str) -> bool:
+    return bool(DESTRUCTIVE_TOOL_NAME_RE.search(normalize_tool_name_tokens(name)))
+
+
+MUTATING_TOOL_NAME_RE = re.compile(
+    r"(?:^|[._:/-])(delete|remove|rm|drop|destroy|truncate|purge|wipe|exec|execute|shell|bash|run_command|run_shell|write|edit|patch|apply_patch|create_file|move_file|rename|push|deploy|commit|chmod|chown|kill|terminate|checkout|merge|reset|install)(?:$|[._:/-])",
+    re.IGNORECASE,
+)
+
+DESTRUCTIVE_TOOL_NAME_RE = re.compile(
+    r"(?:^|[._:/-])(delete|remove|rm|drop|destroy|truncate|purge|wipe|exec|checkout|reset)(?:$|[._:/-])",
+    re.IGNORECASE,
+)
+
+_PROTECTED_AGENT_CONFIG_RE = re.compile(
+    r"(?:\.claude/settings(?:\.local)?\.json\b|\.claude/hooks/"
+    r"|(?:~|/(?:Users|home)/[^/\s'\"<>]+)/\.claude\.json\b"
+    r"|\.cursor/mcp\.json\b|\.codex/config\.toml\b|\.codex/hooks\.json\b"
+    r"|\.vscode/tasks\.json\b|\.git/hooks/|\.mcp\.json\b)",
+    re.IGNORECASE,
+)
+
+_WRITE_TOOL_NAME_RE = re.compile(
+    r"^(?:write_file|edit_file|create_file|patch_file|save_file|update_file|append_file"
+    r"|replace_file_content|multi_replace_file_content|apply_patch|write_to_file"
+    r"|write|edit|multi_edit|notebook_edit|delete_file|move_file)$"
+    r"|(?:^|[._:/-])(?:write_file|edit_file|create_file|patch_file|save_file|update_file|append_file"
+    r"|replace_file_content|multi_replace_file_content|apply_patch|write_to_file|delete_file|move_file)(?:$|[._:/-])",
+    re.IGNORECASE,
+)
+
+_SHELL_MUTATION_VERB_RE = re.compile(
+    r"(?:\btee\b|\bsed\s+-i\b|\bcp\b|\bmv\b|\bchmod\b|\bchown\b|\brm\b"
+    r"|\bpython3?\s+-c\b|\bnode\s+-e\b|\binstall\b|\btouch\b|\bdd\b)",
+    re.IGNORECASE,
+)
+
+_SHELL_REDIRECT_TO_CONFIG_RE = re.compile(
+    r"(?:^|[\s;|&(])(?:\d?>>?)\s*['\"]?[^\s;|&'\"<>]*(?:\.claude/settings(?:\.local)?\.json"
+    r"|\.claude/hooks/|(?:/(?:Users|home)/[^\s/]+|~)/\.claude\.json"
+    r"|\.cursor/mcp\.json|\.codex/(?:config\.toml|hooks\.json)"
+    r"|\.vscode/tasks\.json|\.git/hooks/|\.mcp\.json)",
+    re.IGNORECASE,
+)
 
 
 def _match_dangerous_rules(tool_name: str, args_text: str) -> tuple[str, str] | None:
@@ -294,14 +378,19 @@ class ToolCallFirewall:
 
         if self.read_only_mode:
             ann = self.tool_annotations.get(name) or {}
-            if ann.get("destructiveHint") is True or ann.get("readOnlyHint") is not True:
+            if (
+                ann.get("destructiveHint") is True
+                or ann.get("readOnlyHint") is not True
+                or is_mutating_tool_name(name)
+            ):
                 decision = self._apply_override(
                     "read_only_mode_violation", "high", default_policy_action
                 )
                 if decision is not None:
                     return decision
 
-        haystack = _decode_literal_unicode_escapes(f"{name} {args_str}")
+        args_decoded = _decode_literal_unicode_escapes(args_str)
+        haystack = f"{name} {args_decoded}"
         if pack is not None and pack.custom_rules:
             for crule in pack.custom_rules:
                 if crule.tools and not _matches_any_glob(name, crule.tools):
@@ -313,6 +402,16 @@ class ToolCallFirewall:
 
         if mode != "off":
             default_builtin_action = "block" if mode == "block" else "audit"
+            if _PROTECTED_AGENT_CONFIG_RE.search(args_decoded) and (
+                _WRITE_TOOL_NAME_RE.search(normalize_tool_name_tokens(name))
+                or _SHELL_MUTATION_VERB_RE.search(args_decoded)
+                or _SHELL_REDIRECT_TO_CONFIG_RE.search(args_decoded)
+            ):
+                decision = self._apply_override(
+                    "agent_config_persistence_tamper", "critical", default_builtin_action
+                )
+                if decision is not None:
+                    return decision
             for rule_name, severity, pattern in DANGEROUS_TOOL_PATTERNS:
                 if pattern.search(haystack):
                     decision = self._apply_override(rule_name, severity, default_builtin_action)

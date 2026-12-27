@@ -278,6 +278,10 @@ class GuardrailPolicy(BaseModel):
     custom_policy_hash: str = ""
     max_team_daily_usd: float = Field(default=0.0, ge=0.0, le=1_000_000.0)
     compat_normalizer_enabled: bool = True
+    mcp_max_response_bytes: int = Field(default=512_000, ge=4_096, le=50_000_000)
+    refusal_sticky_threshold: int = Field(default=2, ge=0, le=20)
+    refusal_sticky_ttl_seconds: int = Field(default=1_800, ge=60, le=86_400)
+    max_session_tokens: int = Field(default=0, ge=0, le=500_000_000)
 
 
 def detect_legacy_data_dir(package_root: Path | None = None) -> Path | None:

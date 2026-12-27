@@ -6,6 +6,10 @@ _Historical snapshot captured on 2026-11-29. The configuration and version numbe
 
 **Version check on 2026-12-21.** [GitHub releases](https://github.com/jsumpter415/cachesurgeon/releases) and [PyPI](https://pypi.org/project/cachesurgeon/) listed 0.4.0. The [hosted gateway](https://api.cachesurgeon.com/api/health) reported 0.3.2. Check the deployed version separately before relying on billing fixes. A published package does not establish which version serves a webhook.
 
+**Version check on 2026-12-23.** GitHub Releases (`v0.5.1`), [PyPI](https://pypi.org/project/cachesurgeon/) (`cachesurgeon==0.5.1`), and the [hosted gateway](https://api.cachesurgeon.com/api/health) (`version: 0.5.1`) are all aligned on `0.5.1`.
+
+**Release target on 2026-12-27.** Updating GitHub Releases (`v0.5.2`), [PyPI](https://pypi.org/project/cachesurgeon/) (`cachesurgeon==0.5.2`), and the [hosted gateway](https://api.cachesurgeon.com/api/health) (`version: 0.5.2`) for the Dec 14–26 Issue Radar hardening release.
+
 ---
 
 ## 1. GitHub Repository & GitHub Pages (`https://cachesurgeon.com`)
@@ -54,7 +58,7 @@ _Historical snapshot captured on 2026-11-29. The configuration and version numbe
 - **Service**: `cachesurgeon-gateway` (Docker runtime, Hobby plan, persistent volume at `/data`, `RAILWAY_RUN_UID=0`)
 - **Live Railway URL**: `https://cachesurgeon-gateway-production.up.railway.app`
 - **Public Edge URL**: `https://api.cachesurgeon.com` (via Cloudflare Worker `cachesurgeon-api-proxy`)
-- **Health check**: `GET /api/health` → `200 OK` (`version: 0.5.0`)
+- **Health check**: `GET /api/health` → `200 OK` (`version: 0.5.2`)
 - **Stripe Billing Webhook Target**: `https://api.cachesurgeon.com/api/webhooks/billing`
 - **Environment variables** (see `.env.example` for full list; values stored in Railway Variables):
   - `CACHESURGEON_DATA_DIR=/data`
@@ -98,7 +102,7 @@ _Historical snapshot captured on 2026-11-29. The configuration and version numbe
 
 ## 5. Companion & Distribution Checklist
 
-- **PyPI**: `cachesurgeon==0.5.0` published via GitHub Actions OIDC Trusted Publishing (`.github/workflows/publish.yml`). Install via `pip install cachesurgeon`.
+- **PyPI**: `cachesurgeon==0.5.2` published via GitHub Actions OIDC Trusted Publishing (`.github/workflows/publish.yml`). Install via `pip install cachesurgeon`.
 - **Linear**: No CacheSurgeon project/issues created yet.
 - **Google Drive**: No CacheSurgeon files found.
 - **Product Hunt**: MCP connection currently unauthorized — reconnect in Plugins Manager if you want to manage launches from here.

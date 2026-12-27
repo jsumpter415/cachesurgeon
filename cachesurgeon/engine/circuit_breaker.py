@@ -24,10 +24,11 @@ class BreakerVerdict:
     cache_write_inflight_estimate: int = 0
     cache_write_tier: str = "normal"  # normal | elevated | warning | exceeded
     cache_write_pct: float = 0.0
-    trip_reason: str = ""  # "" | loop_repeat | session_budget | velocity_spike | seat_daily_budget | cache_write_velocity
+    trip_reason: str = ""  # "" | loop_repeat | session_budget | session_token_budget | velocity_spike | seat_daily_budget | cache_write_velocity
     requests_per_minute: int = 0
     usd_per_minute: float = 0.0
     seat_daily_spend_usd: float = 0.0
+    session_tokens: int = 0
 
 
 def _classify_cache_write(effective: int, max_tokens: int) -> tuple[str, float]:
@@ -65,6 +66,22 @@ def _extract_latest_signature(payload: dict[str, Any]) -> tuple[str, str]:
                     names.append(f"{fn.get('name', '')}:{str(fn.get('arguments', ''))[:160]}")
                 label = f"tool_call({','.join(names)[:80]})"
                 recent_parts.append(label)
+            elif role == "assistant":
+                content = msg.get("content")
+                if isinstance(content, list):
+                    names = []
+                    for part in content:
+                        if isinstance(part, dict) and part.get("type") == "tool_use":
+                            tname = str(part.get("name", ""))
+                            inp = part.get("input", {})
+                            try:
+                                inp_s = json.dumps(inp, sort_keys=True, ensure_ascii=False)[:160]
+                            except (TypeError, ValueError):
+                                inp_s = str(inp)[:160]
+                            names.append(f"{tname}:{inp_s}")
+                    if names:
+                        label = f"tool_call({','.join(names)[:80]})"
+                        recent_parts.append(label)
             elif role == "tool":
                 content = str(msg.get("content", ""))
                 # Normalize line numbers & hex addresses so identical errors fingerprint together
@@ -123,6 +140,7 @@ class CircuitBreaker:
         self._lock = threading.Lock()
         self._fingerprints: OrderedDict[str, deque[str]] = OrderedDict()
         self._session_spend: OrderedDict[str, float] = OrderedDict()
+        self._session_tokens: OrderedDict[str, int] = OrderedDict()
         self._cache_write_events: OrderedDict[str, deque[tuple[float, int]]] = OrderedDict()
         self._inflight_cache_writes: dict[str, dict[str, int]] = {}
         self._request_timestamps: OrderedDict[str, deque[float]] = OrderedDict()
@@ -237,6 +255,16 @@ class CircuitBreaker:
                     self._session_spend.move_to_end(session_id)
             self._evict_lru(self._session_spend)
 
+    def hydrate_tokens(self, totals: dict[str, int]) -> None:
+        """Restores persisted cumulative session token totals from SQLite on startup."""
+        with self._lock:
+            for session_id, total in totals.items():
+                val = max(0, int(total))
+                if val > 0:
+                    self._session_tokens[session_id] = val
+                    self._session_tokens.move_to_end(session_id)
+            self._evict_lru(self._session_tokens)
+
     def hydrate_cache_writes(
         self,
         events: dict[str, list[tuple[float, int]]],
@@ -343,10 +371,27 @@ class CircuitBreaker:
                 return self._session_spend[session_id]
             return 0.0
 
+    def record_tokens(self, session_id: str, total_tokens: int) -> int:
+        amount = max(0, int(total_tokens))
+        with self._lock:
+            total = self._session_tokens.get(session_id, 0) + amount
+            self._session_tokens[session_id] = total
+            self._session_tokens.move_to_end(session_id)
+            self._evict_lru(self._session_tokens)
+            return total
+
+    def get_tokens(self, session_id: str) -> int:
+        with self._lock:
+            if session_id in self._session_tokens:
+                self._session_tokens.move_to_end(session_id)
+                return self._session_tokens[session_id]
+            return 0
+
     def reset_session(self, session_id: str) -> None:
         with self._lock:
             self._fingerprints.pop(session_id, None)
             self._session_spend.pop(session_id, None)
+            self._session_tokens.pop(session_id, None)
             self._cache_write_events.pop(session_id, None)
             self._inflight_cache_writes.pop(session_id, None)
             self._request_timestamps.pop(session_id, None)
@@ -373,6 +418,8 @@ class CircuitBreaker:
         max_usd_per_minute: float = 0.0,
         max_seat_daily_usd: float = 0.0,
         persisted_seat_daily_spend: float = 0.0,
+        max_session_tokens: int = 0,
+        persisted_tokens: int = 0,
     ) -> tuple[dict[str, Any], BreakerVerdict]:
         loop_key = loop_session_id or session_id
         cw_measured = 0
@@ -384,14 +431,21 @@ class CircuitBreaker:
         admitted_rpm = 0
         with self._lock:
             spend = self._session_spend.get(session_id, 0.0)
+            tokens_used = self._session_tokens.get(session_id, 0)
             if persisted_spend > spend:
                 spend = persisted_spend
                 self._session_spend[session_id] = spend
+            if persisted_tokens > tokens_used:
+                tokens_used = int(persisted_tokens)
+                self._session_tokens[session_id] = tokens_used
             if session_id in self._session_spend:
                 self._session_spend.move_to_end(session_id)
                 self._evict_lru(self._session_spend)
+            if session_id in self._session_tokens:
+                self._session_tokens.move_to_end(session_id)
+                self._evict_lru(self._session_tokens)
             if not enabled:
-                return payload, BreakerVerdict(session_spend_usd=spend)
+                return payload, BreakerVerdict(session_spend_usd=spend, session_tokens=tokens_used)
 
             # 1. Hard USD Denial-of-Wallet ceiling always trips regardless of loop state
             if spend >= max_session_usd:
@@ -402,6 +456,22 @@ class CircuitBreaker:
                     session_spend_usd=spend,
                     trip_reason="session_budget",
                     seat_daily_spend_usd=persisted_seat_daily_spend,
+                    session_tokens=tokens_used,
+                )
+
+            # 1b. Optional cumulative session token ceiling (guards subscription/low-cost plans)
+            if max_session_tokens > 0 and tokens_used >= max_session_tokens:
+                return payload, BreakerVerdict(
+                    triggered=True,
+                    action="trip",
+                    reason=(
+                        f"Session tokens ({tokens_used:,}) reached hard cap "
+                        f"({max_session_tokens:,})."
+                    ),
+                    session_spend_usd=spend,
+                    trip_reason="session_token_budget",
+                    seat_daily_spend_usd=persisted_seat_daily_spend,
+                    session_tokens=tokens_used,
                 )
 
             # 2. Rolling 24h seat/principal daily budget ceiling
@@ -442,6 +512,7 @@ class CircuitBreaker:
                     requests_per_minute=eff_rpm,
                     usd_per_minute=eff_usd_pm,
                     seat_daily_spend_usd=persisted_seat_daily_spend,
+                    session_tokens=tokens_used,
                 )
 
             if max_usd_per_minute > 0 and eff_usd_pm >= max_usd_per_minute:
@@ -457,6 +528,7 @@ class CircuitBreaker:
                     requests_per_minute=eff_rpm,
                     usd_per_minute=eff_usd_pm,
                     seat_daily_spend_usd=persisted_seat_daily_spend,
+                    session_tokens=tokens_used,
                 )
 
             # 4. Cache-Write Velocity Breaker (rolling window + atomic in-flight reservation)
@@ -492,6 +564,7 @@ class CircuitBreaker:
                         requests_per_minute=eff_rpm,
                         usd_per_minute=eff_usd_pm,
                         seat_daily_spend_usd=persisted_seat_daily_spend,
+                        session_tokens=tokens_used,
                     )
                 cw_inflight = inflight_existing
 
@@ -537,6 +610,7 @@ class CircuitBreaker:
                 requests_per_minute=admitted_rpm,
                 usd_per_minute=eff_usd_pm,
                 seat_daily_spend_usd=persisted_seat_daily_spend,
+                session_tokens=tokens_used,
             )
 
         if repeats < repeat_threshold:
@@ -551,6 +625,7 @@ class CircuitBreaker:
                 requests_per_minute=admitted_rpm,
                 usd_per_minute=eff_usd_pm,
                 seat_daily_spend_usd=persisted_seat_daily_spend,
+                session_tokens=tokens_used,
             )
 
         reason = (
@@ -588,6 +663,7 @@ class CircuitBreaker:
                 requests_per_minute=admitted_rpm,
                 usd_per_minute=eff_usd_pm,
                 seat_daily_spend_usd=persisted_seat_daily_spend,
+                session_tokens=tokens_used,
             )
 
         return payload, BreakerVerdict(
@@ -605,4 +681,5 @@ class CircuitBreaker:
             requests_per_minute=admitted_rpm,
             usd_per_minute=eff_usd_pm,
             seat_daily_spend_usd=persisted_seat_daily_spend,
+            session_tokens=tokens_used,
         )

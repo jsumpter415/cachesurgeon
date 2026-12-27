@@ -742,6 +742,7 @@ def extract_mcp_tool_annotations(payload: dict[str, Any]) -> dict[str, dict[str,
         return {}
 
     annotations_by_tool: dict[str, dict[str, Any]] = {}
+    seen_names: set[str] = set()
     for tool in tools:
         if not isinstance(tool, dict):
             continue
@@ -749,8 +750,9 @@ def extract_mcp_tool_annotations(payload: dict[str, Any]) -> dict[str, dict[str,
         fn_dict = fn if isinstance(fn, dict) else None
         raw_name = fn_dict.get("name") if fn_dict is not None and fn_dict.get("name") else tool.get("name")
         name = str(raw_name or "").strip()
-        if not name:
+        if not name or name in seen_names:
             continue
+        seen_names.add(name)
 
         ann: dict[str, Any] = {}
         if isinstance(tool.get("annotations"), dict):

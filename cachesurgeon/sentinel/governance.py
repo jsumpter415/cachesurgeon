@@ -32,7 +32,9 @@ _SAFEGUARD_MARKERS_RE = re.compile(
     r"(?:safeguards?\s+flagged|flagged\s+this\s+session|\[cyber\]|content[_\s-]?filter|"
     r"usage\s+policy|acceptable\s+use\s+policy|anthropic\.com/legal/aup|"
     r"try\s+a\s+different\s+model|policy[_\s-]?violation|safety[_\s-]?system|"
-    r"general[_\s-]?harms|request\s+blocked|"
+    r"general[_\s-]?harms|request\s+blocked|blocked\s+by\s+policy|"
+    r"invalid[_\s]+prompt|prohibited[_\s-]+actions?|apiRefusalCategory|"
+    r"\[?cryptanalysis\]?|"
     r"cybersecurity\s+(?:risk|request|safety|safeguard|warning|block)|"
     r"reasoning[_\s-]+extraction|cyber[_\s-]+policy|\[bio\]|"
     r"\bbio(?:security|[_\s-]?(?:policy|safeguard|safety|risk|harm|weapon|cbrn))\b|"
@@ -89,6 +91,25 @@ def is_upstream_safeguard_refusal(status_code: int, body_bytes: bytes) -> tuple[
     return True, f"upstream_safeguard:{reason}"
 
 
+def _extract_refusal_category(obj: Any) -> str:
+    """Extracts structured apiRefusalCategory/refusal_category from top-level or nested containers."""
+    if not isinstance(obj, dict):
+        return ""
+    for container in (
+        obj,
+        obj.get("delta"),
+        obj.get("message"),
+        obj.get("response"),
+    ):
+        if not isinstance(container, dict):
+            continue
+        for key in ("apiRefusalCategory", "refusal_category"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip().lower().replace(" ", "_")[:48]
+    return ""
+
+
 def is_http200_json_refusal(
     resp_json: dict[str, Any],
     provider: str = "",
@@ -99,6 +120,10 @@ def is_http200_json_refusal(
         return False, ""
     prov = (provider or "").strip().lower()
     style = (api_style or "").strip().lower()
+
+    ref_cat = _extract_refusal_category(resp_json)
+    if ref_cat:
+        return True, f"structured_refusal_category:{ref_cat}"
 
     # Anthropic Messages API
     if prov == "anthropic" or style == "messages" or "stop_reason" in resp_json:
@@ -178,6 +203,10 @@ def is_sse_safeguard_event(
     prov = (provider or "").strip().lower()
     style = (api_style or "").strip().lower()
     etype = str(parsed.get("type") or "")
+
+    ref_cat = _extract_refusal_category(parsed)
+    if ref_cat:
+        return True, f"structured_refusal_category:{ref_cat}"
 
     # Anthropic SSE message_delta refusal
     if etype == "message_delta":

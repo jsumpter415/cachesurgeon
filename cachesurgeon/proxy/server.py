@@ -11,6 +11,7 @@ import logging
 import os
 import secrets
 import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ValidationError
 
 from cachesurgeon import __version__
-from cachesurgeon.config import CacheSurgeonSettings, GuardrailPolicy, estimate_costs
+from cachesurgeon.config import CacheSurgeonSettings, GuardrailPolicy, estimate_costs, resolve_model_key
 from cachesurgeon.engine import (
     ApprovalQueue,
     CascadeRouter,
@@ -259,7 +260,10 @@ def _extract_usage_metrics(
         return UsageMetrics(completion_tokens=comp_tok, usage_observed=False)
     prompt_tok = max(0, int(usage.get("prompt_tokens") or 0))
     details = usage.get("prompt_tokens_details") or {}
-    cached_tok = max(0, int(details.get("cached_tokens") or 0)) if isinstance(details, dict) else 0
+    details_cached = max(0, int(details.get("cached_tokens") or 0)) if isinstance(details, dict) else 0
+    # DeepSeek and some OpenAI-compatible APIs emit both fields; take max to prevent double-counting.
+    top_hit = max(0, int(usage.get("prompt_cache_hit_tokens") or 0))
+    cached_tok = min(prompt_tok, max(details_cached, top_hit))
     return UsageMetrics(
         prompt_tokens=prompt_tok,
         cached_tokens=cached_tok,
@@ -267,6 +271,15 @@ def _extract_usage_metrics(
         input_tokens=max(0, prompt_tok - cached_tok),
         usage_observed=True,
     )
+
+
+def _detect_silent_model_mismatch(requested_model: str, served_model: str) -> tuple[bool, str, str]:
+    """Detects silent upstream model substitution when both models resolve to distinct canonical keys."""
+    req_key = resolve_model_key(requested_model or "")
+    served_key = resolve_model_key(served_model or "")
+    if req_key is not None and served_key is not None and req_key != served_key:
+        return True, req_key, served_key
+    return False, (req_key or ""), (served_key or "")
 
 
 def _extract_usage(data: dict[str, Any], provider: str) -> tuple[int, int, int]:
@@ -525,6 +538,7 @@ class CacheSurgeonRuntime:
         # Authenticated budgets read their own ledger balance at admission, including live assignments.
         if not settings.proxy_api_keys:
             self.breaker.hydrate_spend(self.ledger.session_spend_totals())
+            self.breaker.hydrate_tokens(self.ledger.session_token_totals())
         self._hydrate_cache_writes()
         self.public_key_b64 = (
             os.environ.get("CACHESURGEON_PUBLIC_KEY_B64", "").strip() or DEFAULT_PUBLIC_KEY_B64
@@ -533,6 +547,146 @@ class CacheSurgeonRuntime:
         self._client: httpx.AsyncClient | None = None
         self._stream_telemetry_tasks: set[asyncio.Task[None]] = set()
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._last_session_model: OrderedDict[str, str] = OrderedDict()
+        self._refusal_strikes: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
+
+    def _check_model_switch_warning(self, session_id: str, requested_model: str) -> bool:
+        """Records the session's requested model and returns True on a mid-session model switch."""
+        if not requested_model:
+            return False
+        prev = self._last_session_model.get(session_id)
+        self._last_session_model[session_id] = requested_model
+        self._last_session_model.move_to_end(session_id)
+        while len(self._last_session_model) > 2048:
+            self._last_session_model.popitem(last=False)
+        if not prev:
+            return False
+        prev_key = resolve_model_key(prev)
+        curr_key = resolve_model_key(requested_model)
+        if prev_key is not None and curr_key is not None:
+            return prev_key != curr_key
+        return prev.strip().lower() != requested_model.strip().lower()
+
+    def _record_refusal_strike(
+        self,
+        session_id: str,
+        original_model: str,
+        fb_model: str,
+        fb_provider: str,
+        ttl_seconds: int,
+    ) -> None:
+        if not session_id or session_id.startswith("anonymous-") or not original_model:
+            return
+        key = (session_id, original_model.strip().lower())
+        now = time.monotonic()
+        entry = self._refusal_strikes.get(key)
+        if entry is None or now >= float(entry.get("expires_at", 0.0)):
+            entry = {
+                "count": 1,
+                "fallback_model": fb_model,
+                "fallback_provider": fb_provider,
+                "expires_at": now + max(60, int(ttl_seconds)),
+            }
+        else:
+            entry["count"] = int(entry.get("count", 0)) + 1
+            entry["fallback_model"] = fb_model
+            entry["fallback_provider"] = fb_provider
+            entry["expires_at"] = now + max(60, int(ttl_seconds))
+        self._refusal_strikes[key] = entry
+        self._refusal_strikes.move_to_end(key)
+        while len(self._refusal_strikes) > 2048:
+            self._refusal_strikes.popitem(last=False)
+
+    def _get_sticky_refusal_route(
+        self,
+        session_id: str,
+        original_model: str,
+        threshold: int,
+    ) -> tuple[str, str] | None:
+        if threshold <= 0 or not session_id or session_id.startswith("anonymous-") or not original_model:
+            return None
+        key = (session_id, original_model.strip().lower())
+        entry = self._refusal_strikes.get(key)
+        if entry is None:
+            return None
+        if time.monotonic() >= float(entry.get("expires_at", 0.0)):
+            self._refusal_strikes.pop(key, None)
+            return None
+        if int(entry.get("count", 0)) >= threshold:
+            self._refusal_strikes.move_to_end(key)
+            return str(entry.get("fallback_model") or ""), str(entry.get("fallback_provider") or "")
+        return None
+
+    def _record_silent_model_downgrade(
+        self,
+        *,
+        session_id: str,
+        seat_id: str,
+        repo: str,
+        team: str,
+        role: str,
+        requested_model: str,
+        served_model: str,
+        req_key: str,
+        served_key: str,
+        streaming: bool,
+    ) -> None:
+        summary = (
+            f"Silent upstream model substitution detected: requested '{requested_model}' ({req_key}) "
+            f"but upstream served '{served_model}' ({served_key})."
+        )
+        self.ledger.record_incident(
+            session_id=session_id,
+            kind="silent_model_downgrade",
+            severity="medium",
+            summary=summary,
+            meta={
+                "requested_model": requested_model,
+                "served_model": served_model,
+                "requested_key": req_key,
+                "served_key": served_key,
+                "streaming": streaming,
+            },
+            seat_id=seat_id,
+            repo=repo,
+            team=team,
+        )
+        self.ledger.record_sentinel_finding(
+            {
+                "session_id": session_id,
+                "seat_id": seat_id,
+                "repo": repo,
+                "kind": "silent_model_downgrade",
+                "severity": "medium",
+                "tool_name": "",
+                "summary": summary,
+                "evidence": {
+                    "requested_model": requested_model,
+                    "served_model": served_model,
+                    "requested_key": req_key,
+                    "served_key": served_key,
+                    "streaming": streaming,
+                },
+                "is_demo": False,
+            }
+        )
+        self._emit_security_event(
+            "silent_model_downgrade",
+            severity="medium",
+            session_id=session_id,
+            seat_id=seat_id,
+            team=team,
+            role=role,
+            repo=repo,
+            summary=summary,
+            details={
+                "requested_model": requested_model,
+                "served_model": served_model,
+                "requested_key": req_key,
+                "served_key": served_key,
+                "streaming": streaming,
+            },
+        )
 
     def _hydrate_cache_writes(self) -> None:
         self.breaker.hydrate_cache_writes(
@@ -1016,6 +1170,7 @@ class CacheSurgeonRuntime:
         repo: str,
         refusal_reason: str,
         streaming: bool = False,
+        sticky_ttl_seconds: int | None = None,
     ) -> tuple[httpx.Response | None, Any, dict[str, str]]:
         """Attempts safeguard-refusal failover while guarding Ollama against untranslated non-OpenAI payloads."""
         assert self._client is not None
@@ -1119,6 +1274,17 @@ class CacheSurgeonRuntime:
                 "fallback_model": f"{fb_provider}:{fb_model}",
                 "reason": refusal_reason,
             },
+        )
+        self._record_refusal_strike(
+            session_id=session_id,
+            original_model=route.original_model,
+            fb_model=fb_model,
+            fb_provider=fb_provider,
+            ttl_seconds=(
+                self.policy.refusal_sticky_ttl_seconds
+                if sticky_ttl_seconds is None
+                else sticky_ttl_seconds
+            ),
         )
         return (
             fb_resp,
@@ -1383,6 +1549,7 @@ class CacheSurgeonRuntime:
         anonymous_budget = f"{principal}:default" if principal else "default"
         budget_session = session_id if has_explicit_session else anonymous_budget
         persisted_spend = 0.0
+        persisted_tokens = 0
         if principal and verified_principal is None:
             label = budget_session.removeprefix(f"{principal}:")
             pending, persisted_spend = self.ledger.authenticated_budget(label, budget_session)
@@ -1391,6 +1558,8 @@ class CacheSurgeonRuntime:
                     "type": "legacy_spend_unassigned",
                     "message": "Ask your gateway administrator to reconcile historical spend for this session.",
                 }})
+            if eff_policy.max_session_tokens > 0:
+                persisted_tokens = self.ledger.session_tokens_for_budget(budget_session)
 
         persisted_seat_daily_spend = (
             self.ledger.rolling_seat_spend(seat_id, hours=24, principal_prefix=(principal if verified_principal is None else ""))
@@ -1535,6 +1704,8 @@ class CacheSurgeonRuntime:
             max_usd_per_minute=eff_policy.max_usd_per_minute,
             max_seat_daily_usd=eff_policy.max_seat_daily_usd,
             persisted_seat_daily_spend=persisted_seat_daily_spend,
+            max_session_tokens=eff_policy.max_session_tokens,
+            persisted_tokens=persisted_tokens,
         )
         if verdict.triggered:
             inc_kind = "breaker_tripped" if verdict.action == "trip" else (
@@ -1617,6 +1788,7 @@ class CacheSurgeonRuntime:
                             "seat_id": seat_id,
                             "team": team,
                             "session_spend_usd": verdict.session_spend_usd,
+                            "session_tokens": verdict.session_tokens,
                             "seat_daily_spend_usd": verdict.seat_daily_spend_usd,
                             "requests_per_minute": verdict.requests_per_minute,
                             "usd_per_minute": verdict.usd_per_minute,
@@ -1769,6 +1941,50 @@ class CacheSurgeonRuntime:
                 route.target_model, route.target_provider, backend_header
             )
             is_cloud_adapter = backend in ("bedrock", "vertex", "gemini")
+
+            # Proactive latched-refusal sticky failover (avoids wasting turns on bricked threads)
+            sticky_failover_header = ""
+            if (
+                has_explicit_session
+                and eff_policy.failover_on_refusal
+                and eff_policy.refusal_sticky_threshold > 0
+                and not is_cloud_adapter
+                and route.target_provider != "ollama"
+            ):
+                sticky_target = self._get_sticky_refusal_route(
+                    session_id,
+                    route.original_model,
+                    eff_policy.refusal_sticky_threshold,
+                )
+                if sticky_target is not None:
+                    st_model, st_provider = sticky_target
+                    stateful_responses = (
+                        effective_api_style == "responses"
+                        and self._is_stateful_responses_payload(healed_payload)
+                    )
+                    ollama_incompatible = st_provider == "ollama" and (
+                        incoming_provider != "openai" or stateful_responses
+                    )
+                    if st_model and st_model != route.target_model and not ollama_incompatible:
+                        route = type(route)(
+                            original_model=route.original_model,
+                            target_model=st_model,
+                            target_provider=st_provider or route.target_provider,
+                            reason="refusal_sticky_failover",
+                            cascaded=True,
+                        )
+                        backend, clean_model = detect_cloud_backend(
+                            route.target_model, route.target_provider, backend_header
+                        )
+                        is_cloud_adapter = backend in ("bedrock", "vertex", "gemini")
+                        sticky_failover_header = "refusal_sticky_failover"
+
+            model_switch_warning = False
+            if has_explicit_session and self._check_model_switch_warning(session_id, requested_model):
+                model_switch_warning = True
+                if "model_switch_cache_bust_warning" not in heal_report.fixes_applied:
+                    heal_report.fixes_applied.append("model_switch_cache_bust_warning")
+
             outbound = dict(healed_payload)
             outbound["model"] = clean_model if is_cloud_adapter else route.target_model
 
@@ -1898,6 +2114,8 @@ class CacheSurgeonRuntime:
             prefix_iso_hash, requested_ttl, projection_supported = extract_cache_isolation_hash(
                 outbound, incoming_provider, api_style=effective_api_style
             )
+            if "normalized_anthropic_ttl_order" in heal_report.fixes_applied:
+                projection_supported = False
             overhead_ms = round((time.perf_counter() - t0) * 1000, 2)
 
             resp_headers = {
@@ -1989,6 +2207,10 @@ class CacheSurgeonRuntime:
                         "scrub_ms": round(scrub_ms, 3),
                         "request_sha256": hashlib.sha256(serialized).hexdigest(),
                     }
+                if sticky_failover_header:
+                    resp_headers["X-CacheSurgeon-Failover"] = sticky_failover_header
+                if model_switch_warning:
+                    resp_headers["X-CacheSurgeon-Cache-Warning"] = "model_switch_cache_bust"
                 response = await self._stream_upstream(
                     request=request,
                     upstream_url=upstream_url,
@@ -2155,6 +2377,7 @@ class CacheSurgeonRuntime:
                         repo=repo,
                         refusal_reason=refusal_reason,
                         streaming=False,
+                        sticky_ttl_seconds=eff_policy.refusal_sticky_ttl_seconds,
                     )
                     if fb_resp is not None:
                         upstream_resp = fb_resp
@@ -2210,6 +2433,7 @@ class CacheSurgeonRuntime:
                         repo=repo,
                         refusal_reason=ref200_reason,
                         streaming=False,
+                        sticky_ttl_seconds=eff_policy.refusal_sticky_ttl_seconds,
                     )
                     if fb_resp is not None:
                         upstream_resp = fb_resp
@@ -2360,7 +2584,38 @@ class CacheSurgeonRuntime:
                 cache_creation_5m_tokens=um.cache_creation_5m_tokens,
                 cache_creation_1h_tokens=um.cache_creation_1h_tokens,
             )
+            if sticky_failover_header:
+                resp_headers["X-CacheSurgeon-Failover"] = sticky_failover_header
+            if model_switch_warning:
+                resp_headers["X-CacheSurgeon-Cache-Warning"] = "model_switch_cache_bust"
+            if (
+                upstream_resp.status_code == 200
+                and isinstance(resp_json, dict)
+                and not is_cloud_adapter
+                and effective_route.target_provider != "ollama"
+            ):
+                served_model = str(resp_json.get("model") or "").strip()
+                if served_model:
+                    is_mismatch, req_key, served_key = _detect_silent_model_mismatch(
+                        effective_route.target_model, served_model
+                    )
+                    if is_mismatch:
+                        resp_headers["X-CacheSurgeon-Upstream-Model-Mismatch"] = f"{req_key}->{served_key}"
+                        self._record_silent_model_downgrade(
+                            session_id=session_id,
+                            seat_id=seat_id,
+                            repo=repo,
+                            team=team,
+                            role=principal_role,
+                            requested_model=effective_route.target_model,
+                            served_model=served_model,
+                            req_key=req_key,
+                            served_key=served_key,
+                            streaming=False,
+                        )
             self.breaker.record_spend(budget_session, actual_usd, principal_id=principal_key)
+            if um.usage_observed and (um.prompt_tokens + um.completion_tokens) > 0:
+                self.breaker.record_tokens(budget_session, um.prompt_tokens + um.completion_tokens)
             if um.cache_creation_tokens > 0:
                 self.breaker.record_cache_write(
                     budget_session,
@@ -2655,6 +2910,7 @@ class CacheSurgeonRuntime:
                     repo=repo,
                     refusal_reason=refusal_reason,
                     streaming=True,
+                    sticky_ttl_seconds=active_policy.refusal_sticky_ttl_seconds,
                 )
                 if recovered_resp is not None:
                     effective_route = fb_route
@@ -2860,6 +3116,7 @@ class CacheSurgeonRuntime:
                             repo=repo,
                             refusal_reason=peek_refusal_reason,
                             streaming=True,
+                            sticky_ttl_seconds=active_policy.refusal_sticky_ttl_seconds,
                         )
                         if fb_resp is not None:
                             if observer is not None and peek_refusal_parsed is not None:
@@ -2896,6 +3153,7 @@ class CacheSurgeonRuntime:
             pending_pre_delta_event_line: str | None = None
             last_usage_obj: dict[str, Any] = {}
             anthropic_usage = _AnthropicStreamUsageAccumulator()
+            stream_mismatch_recorded = False
             buf = ""
             response_id: str | None = None
             should_rehydrate = self.policy.secret_vault_mode == "reversible" and (
@@ -2951,9 +3209,35 @@ class CacheSurgeonRuntime:
                 return joined.encode("utf-8") if joined else b""
 
             def _record_stream_usage(parsed: dict[str, Any]) -> None:
-                nonlocal last_usage_obj, response_id
+                nonlocal last_usage_obj, response_id, stream_mismatch_recorded
                 if observer is not None:
                     observer.observe(resp, parsed)
+                if not stream_mismatch_recorded and not is_cloud_adapter and effective_route.target_provider != "ollama":
+                    candidate_model = ""
+                    if isinstance(parsed.get("model"), str):
+                        candidate_model = parsed["model"].strip()
+                    elif isinstance(parsed.get("message"), dict) and isinstance(parsed["message"].get("model"), str):
+                        candidate_model = parsed["message"]["model"].strip()
+                    elif isinstance(parsed.get("response"), dict) and isinstance(parsed["response"].get("model"), str):
+                        candidate_model = parsed["response"]["model"].strip()
+                    if candidate_model:
+                        is_mismatch, req_key, served_key = _detect_silent_model_mismatch(
+                            effective_route.target_model, candidate_model
+                        )
+                        if is_mismatch:
+                            stream_mismatch_recorded = True
+                            self._record_silent_model_downgrade(
+                                session_id=session_id,
+                                seat_id=seat_id,
+                                repo=repo,
+                                team=team,
+                                role=principal_role,
+                                requested_model=effective_route.target_model,
+                                served_model=candidate_model,
+                                req_key=req_key,
+                                served_key=served_key,
+                                streaming=True,
+                            )
                 if eff_usage_provider == "anthropic":
                     anthropic_usage.feed(parsed)
                 elif isinstance(parsed.get("usageMetadata"), dict):
@@ -3068,6 +3352,8 @@ class CacheSurgeonRuntime:
                     cache_creation_1h_tokens=um.cache_creation_1h_tokens,
                 )
                 self.breaker.record_spend(budget_session, actual_usd, principal_id=principal_key)
+                if um.usage_observed and (um.prompt_tokens + um.completion_tokens) > 0:
+                    self.breaker.record_tokens(budget_session, um.prompt_tokens + um.completion_tokens)
                 if um.cache_creation_tokens > 0:
                     self.breaker.record_cache_write(
                         budget_session,
@@ -3241,6 +3527,7 @@ class CacheSurgeonRuntime:
                     repo=repo,
                     refusal_reason=ref_reason,
                     streaming=True,
+                    sticky_ttl_seconds=active_policy.refusal_sticky_ttl_seconds,
                 )
                 if fb_resp is None:
                     return False
@@ -3505,6 +3792,7 @@ class CacheSurgeonRuntime:
             anonymous_budget = f"{principal}:default" if principal else "default"
             budget_session = session_id if has_explicit_session else anonymous_budget
             persisted_spend = 0.0
+            persisted_tokens = 0
             if principal and verified_principal is None:
                 label = budget_session.removeprefix(f"{principal}:")
                 pending, persisted_spend = self.ledger.authenticated_budget(label, budget_session)
@@ -3518,6 +3806,8 @@ class CacheSurgeonRuntime:
                             }
                         },
                     )
+                if eff_policy.max_session_tokens > 0:
+                    persisted_tokens = self.ledger.session_tokens_for_budget(budget_session)
 
             persisted_seat_daily_spend = (
                 self.ledger.rolling_seat_spend(
@@ -3653,6 +3943,8 @@ class CacheSurgeonRuntime:
                 max_usd_per_minute=eff_policy.max_usd_per_minute,
                 max_seat_daily_usd=eff_policy.max_seat_daily_usd,
                 persisted_seat_daily_spend=persisted_seat_daily_spend,
+                max_session_tokens=eff_policy.max_session_tokens,
+                persisted_tokens=persisted_tokens,
             )
             if verdict.triggered and verdict.action == "trip":
                 loop_saved_est = max(0.05, round(eff_policy.max_session_usd * 0.1, 4))
@@ -3717,6 +4009,7 @@ class CacheSurgeonRuntime:
                             "seat_id": seat_id,
                             "team": team,
                             "session_spend_usd": verdict.session_spend_usd,
+                            "session_tokens": verdict.session_tokens,
                             "seat_daily_spend_usd": verdict.seat_daily_spend_usd,
                             "requests_per_minute": verdict.requests_per_minute,
                             "usd_per_minute": verdict.usd_per_minute,
@@ -3831,6 +4124,8 @@ class CacheSurgeonRuntime:
                             completion_tokens=um.completion_tokens,
                         )
                         self.breaker.record_spend(budget_session, actual_usd, principal_id=principal_key)
+                        if um.usage_observed and (um.prompt_tokens + um.completion_tokens) > 0:
+                            self.breaker.record_tokens(budget_session, um.prompt_tokens + um.completion_tokens)
                         total_ms = round((time.perf_counter() - t0) * 1000)
                         req_id = self.ledger.record_request(
                             {
@@ -3990,6 +4285,8 @@ class CacheSurgeonRuntime:
                 completion_tokens=um.completion_tokens,
             )
             self.breaker.record_spend(budget_session, actual_usd, principal_id=principal_key)
+            if um.usage_observed and (um.prompt_tokens + um.completion_tokens) > 0:
+                self.breaker.record_tokens(budget_session, um.prompt_tokens + um.completion_tokens)
             total_ms = round((time.perf_counter() - t0) * 1000)
             req_id = self.ledger.record_request(
                 {
@@ -4570,7 +4867,15 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
             new_policy = GuardrailPolicy(**merged)
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=f"Invalid policy configuration: {exc}") from exc
+        prev_policy = runtime.policy
         runtime.policy = new_policy
+        if (
+            prev_policy.refusal_fallback_model != new_policy.refusal_fallback_model
+            or prev_policy.failover_on_refusal != new_policy.failover_on_refusal
+            or prev_policy.refusal_sticky_threshold != new_policy.refusal_sticky_threshold
+            or prev_policy.refusal_sticky_ttl_seconds != new_policy.refusal_sticky_ttl_seconds
+        ):
+            runtime._refusal_strikes.clear()
         runtime._hydrate_cache_writes()
         if hasattr(runtime.ledger, "save_active_policy"):
             runtime.ledger.save_active_policy(runtime.policy.model_dump())
@@ -4738,6 +5043,8 @@ def create_app(settings: CacheSurgeonSettings | None = None) -> FastAPI:
         runtime.vault = SecretVault()
         runtime.breaker = CircuitBreaker()
         runtime._cw_elevated_sessions.clear()
+        runtime._refusal_strikes.clear()
+        runtime._last_session_model.clear()
         runtime.ttl_warmer = TTLCacheWarmer()
         runtime.ttl_analyzer = PassiveTTLAnalyzer()
         runtime.rug_pull_guard = ToolRugPullGuard(ledger=runtime.ledger)

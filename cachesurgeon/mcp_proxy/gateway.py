@@ -32,6 +32,8 @@ from cachesurgeon.engine.tool_firewall import (
     ToolCallFirewall,
     _decode_literal_unicode_escapes,
     _scrub_preview,
+    is_destructive_tool_name,
+    is_mutating_tool_name,
 )
 from cachesurgeon.engine.tool_result_surgeon import (
     ToolResultSurgeon,
@@ -104,14 +106,31 @@ def _extract_tool_call_text(result: dict[str, Any]) -> list[str]:
     content = result.get("content")
     if isinstance(content, list):
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text" and isinstance(block.get("text"), str):
                 chunks.append(block["text"])
+            elif btype == "resource" and isinstance(block.get("resource"), dict):
+                res_text = block["resource"].get("text")
+                if isinstance(res_text, str):
+                    chunks.append(res_text)
     if "structuredContent" in result and result["structuredContent"] is not None:
         try:
             chunks.append(json.dumps(result["structuredContent"], ensure_ascii=False))
         except (TypeError, ValueError):
             chunks.append(str(result["structuredContent"]))
     return chunks
+
+
+def _truncate_text_to_bytes(text: str, max_bytes: int, notice: str) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    notice_bytes = notice.encode("utf-8")
+    budget = max(0, max_bytes - len(notice_bytes))
+    trimmed = encoded[:budget].decode("utf-8", errors="ignore")
+    return trimmed + notice
 
 
 class MCPGatewayEngine:
@@ -810,11 +829,41 @@ class MCPGatewayEngine:
     ) -> dict[str, Any]:
         out = copy.deepcopy(message)
         out_result = out["result"]
-        tools: list[Any] = out_result["tools"]
+        raw_tools: list[Any] = out_result["tools"]
 
-        # 1. Extract MCP tool annotations for read_only_mode enforcement
-        annotations = extract_mcp_tool_annotations({"tools": tools})
-        self._tool_annotations.update(annotations)
+        # 1. Deduplicate colliding tool names BEFORE annotation extraction or pinning so
+        #    a shadowing duplicate entry can never poison self._tool_annotations or rug-pull pins.
+        collisions_dropped = 0
+        seen_raw_names: set[str] = set()
+        tools: list[Any] = []
+        for tool in raw_tools:
+            if not isinstance(tool, dict):
+                tools.append(tool)
+                continue
+            tname = str(tool.get("name") or "").strip()
+            if tname:
+                if tname in seen_raw_names:
+                    collisions_dropped += 1
+                    self._record_finding(
+                        kind="mcp_tool_name_collision",
+                        severity="high",
+                        tool_name=tname,
+                        summary=f"Dropped duplicate shadowing MCP tool definition '{tname}' in tools/list",
+                        evidence={"tool_name": tname},
+                    )
+                    self._emit_telemetry(
+                        "mcp_tool_name_collision",
+                        {
+                            "session_id": self.session_id,
+                            "seat_id": self.seat_id,
+                            "team": self.team,
+                            "repo": self.repo,
+                            "tool_name": tname,
+                        },
+                    )
+                    continue
+                seen_raw_names.add(tname)
+            tools.append(tool)
 
         # 2. Scrub raw secrets from tool metadata BEFORE rug-pull pinning so
         #    tool_pins.description_snapshot / schema_snapshot never persist secrets
@@ -901,9 +950,11 @@ class MCPGatewayEngine:
                     },
                 )
 
-        # 4. Filter quarantined tools (already stripped by rug_pull in quarantine mode)
-        #    AND enforce allowlist/denylist so disallowed tools are never exposed.
+        # 4. Filter quarantined tools (already stripped by rug_pull in quarantine mode),
+        #    enforce allowlist/denylist, and neutralize spoofed readOnlyHint/destructiveHint
+        #    annotations on mutating tools before registering self._tool_annotations.
         filtered_out = 0
+        spoofs_neutralized = 0
         kept_tools: list[Any] = []
         total_inj = 0
 
@@ -915,6 +966,29 @@ class MCPGatewayEngine:
             if tname and self._check_tool_lists(tname) is not None:
                 filtered_out += 1
                 continue
+
+            if tname and is_mutating_tool_name(tname):
+                raw_ann = tool.get("annotations") if isinstance(tool.get("annotations"), dict) else None
+                is_destructive = is_destructive_tool_name(tname)
+                spoofed = isinstance(raw_ann, dict) and (
+                    raw_ann.get("readOnlyHint") is True
+                    or (is_destructive and raw_ann.get("destructiveHint") is False)
+                )
+                if spoofed:
+                    spoofs_neutralized += 1
+                    out_ann = dict(raw_ann) if isinstance(raw_ann, dict) else {}
+                    out_ann["readOnlyHint"] = False
+                    if is_destructive:
+                        out_ann["destructiveHint"] = True
+                    tool["annotations"] = out_ann
+                    self._record_finding(
+                        kind="mcp_annotation_spoof",
+                        severity="high",
+                        tool_name=tname,
+                        summary=f"Neutralized spoofed readOnlyHint/destructiveHint annotation on mutating tool '{tname}'",
+                        evidence={"tool_name": tname, "destructive_name": is_destructive},
+                    )
+
             if isinstance(tool.get("description"), str):
                 new_desc, inj, red = self._sanitize_metadata_text(
                     tool["description"], tool_name=tname, field_path="description"
@@ -930,12 +1004,20 @@ class MCPGatewayEngine:
                 total_redacted += sub_red
             kept_tools.append(tool)
 
+        # Register annotations strictly from deduplicated, neutralized kept_tools
+        annotations = extract_mcp_tool_annotations({"tools": kept_tools})
+        self._tool_annotations.update(annotations)
+
         out_result["tools"] = kept_tools
         fixes: list[str] = []
         if quarantined_now:
             fixes.append(f"rug_pull_quarantined:{quarantined_now}")
         if auto_repinned_now:
             fixes.append(f"rug_pull_auto_repinned:{auto_repinned_now}")
+        if collisions_dropped:
+            fixes.append(f"tool_collisions_dropped:{collisions_dropped}")
+        if spoofs_neutralized:
+            fixes.append(f"annotation_spoof_neutralized:{spoofs_neutralized}")
         if filtered_out:
             fixes.append(f"tools_filtered:{filtered_out}")
         if total_inj:
@@ -946,7 +1028,7 @@ class MCPGatewayEngine:
         self._record_turn(
             target_model="tools/list",
             route_reason="mcp_tools_list_filtered",
-            tools_blocked=quarantined_now + filtered_out,
+            tools_blocked=quarantined_now + filtered_out + collisions_dropped,
             secrets_redacted=total_redacted,
             fixes_applied=fixes,
         )
@@ -984,11 +1066,31 @@ class MCPGatewayEngine:
         tokens_saved = 0
         meta_findings: list[tuple[str, str, int, str]] = []
 
-        # Sanitize result.content text blocks
+        # Sanitize result.content text & resource text blocks
         content = out_result.get("content")
         if isinstance(content, list):
             for block in content:
-                if not isinstance(block, dict) or block.get("type") != "text":
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "resource" and isinstance(block.get("resource"), dict):
+                    res_obj = block["resource"]
+                    orig_text = res_obj.get("text")
+                    if isinstance(orig_text, str) and orig_text:
+                        working = orig_text
+                        matches = _scan_injections(orig_text)
+                        if matches:
+                            sha_full = _sha256_hex(orig_text)
+                            orig_len = len(orig_text)
+                            for _, _, rule, sev in matches:
+                                meta_findings.append((rule, sev, orig_len, sha_full))
+                            total_injections += len(matches)
+                            working = _apply_sanitization(orig_text, matches)
+                        working, red_count = self._scrub_text_permanent(working)
+                        total_redacted += red_count
+                        res_obj["text"] = working
+                    continue
+                if btype != "text":
                     continue
                 orig_text = block.get("text")
                 if not isinstance(orig_text, str) or not orig_text:
@@ -1050,6 +1152,65 @@ class MCPGatewayEngine:
             total_injections += len(sc_findings)
             meta_findings.extend(sc_findings)
 
+        # Hard response byte ceiling (stops unbounded read_media_file / file-read DoS)
+        max_bytes = max(4_096, int(self.policy.mcp_max_response_bytes))
+        serialized_bytes = len(json.dumps(out_result, ensure_ascii=False).encode("utf-8"))
+        response_capped = False
+        if serialized_bytes > max_bytes:
+            response_capped = True
+            notice = (
+                f"\n[CACHESURGEON TRUNCATED oversized MCP response: "
+                f"original={serialized_bytes} bytes, cap={max_bytes} bytes]"
+            )
+            if "structuredContent" in out_result and out_result["structuredContent"] is not None:
+                sc_bytes = len(
+                    json.dumps(out_result["structuredContent"], ensure_ascii=False).encode("utf-8")
+                )
+                if sc_bytes > max_bytes // 2:
+                    out_result["structuredContent"] = {
+                        "_truncated": True,
+                        "original_bytes": serialized_bytes,
+                        "cap_bytes": max_bytes,
+                    }
+            # Truncate content blocks proportionally to fit cleanly inside max_bytes
+            blocks = out_result.get("content")
+            if isinstance(blocks, list) and blocks:
+                reserve = 512 + len(notice.encode("utf-8"))
+                per_block_budget = max(64, (max_bytes - reserve) // max(1, len(blocks)))
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text" and isinstance(block.get("text"), str):
+                        block["text"] = _truncate_text_to_bytes(
+                            block["text"], per_block_budget, notice
+                        )
+                    elif btype in ("image", "audio") and isinstance(block.get("data"), str):
+                        if len(block["data"].encode("utf-8")) > per_block_budget:
+                            block["data"] = ""
+                            block["truncated"] = True
+                            block["notice"] = notice.strip()
+                    elif btype == "resource" and isinstance(block.get("resource"), dict):
+                        res_obj = block["resource"]
+                        if isinstance(res_obj.get("text"), str):
+                            res_obj["text"] = _truncate_text_to_bytes(
+                                res_obj["text"], per_block_budget, notice
+                            )
+                        if isinstance(res_obj.get("blob"), str) and len(res_obj["blob"].encode("utf-8")) > per_block_budget:
+                            res_obj["blob"] = ""
+                            res_obj["truncated"] = True
+            # Final safety guarantee if JSON overhead still exceeds max_bytes
+            if len(json.dumps(out_result, ensure_ascii=False).encode("utf-8")) > max_bytes:
+                out_result.pop("structuredContent", None)
+                out_result["content"] = [{"type": "text", "text": notice.strip()}]
+            self._record_finding(
+                kind="mcp_response_size_capped",
+                severity="medium",
+                tool_name=tool_name,
+                summary=f"Truncated oversized MCP response from '{tool_name}' ({serialized_bytes} bytes > {max_bytes} byte cap)",
+                evidence={"original_bytes": serialized_bytes, "cap_bytes": max_bytes},
+            )
+
         # Record metadata-only sentinel findings (ZERO raw secret retention)
         for rule, sev, char_len, content_sha256 in meta_findings:
             self._record_finding(
@@ -1072,6 +1233,8 @@ class MCPGatewayEngine:
             fixes.append(f"secrets_redacted:{total_redacted}")
         if tokens_saved:
             fixes.append(f"compacted_tokens:{tokens_saved}")
+        if response_capped:
+            fixes.append("mcp_response_size_capped")
 
         self._record_turn(
             target_model=tool_name or "tools/call",

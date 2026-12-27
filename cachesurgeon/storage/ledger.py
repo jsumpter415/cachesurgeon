@@ -908,6 +908,40 @@ class TelemetryLedger:
                 if float(r["total_usd"] or 0.0) > 0.0
             }
 
+    def session_token_totals(self, limit: int = 2048) -> dict[str, int]:
+        """Returns persisted non-demo cumulative token totals per session for restart hydration."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT COALESCE(budget_session, session_id) AS budget_id,
+                       COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens
+                FROM requests
+                WHERE is_demo = 0
+                GROUP BY COALESCE(budget_session, session_id)
+                ORDER BY MAX(id) DESC
+                LIMIT ?
+                """,
+                (max(1, int(limit)),),
+            ).fetchall()
+            return {
+                str(r["budget_id"]): int(r["total_tokens"] or 0)
+                for r in reversed(rows)
+                if int(r["total_tokens"] or 0) > 0
+            }
+
+    def session_tokens_for_budget(self, budget_session: str) -> int:
+        """Returns persisted non-demo cumulative token count for one budget session."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens
+                FROM requests
+                WHERE COALESCE(budget_session, session_id) = ? AND is_demo = 0
+                """,
+                (budget_session,),
+            ).fetchone()
+        return int(row["total_tokens"] or 0) if row is not None else 0
+
     def recent_cache_write_events(
         self,
         window_seconds: int = 300,

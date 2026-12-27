@@ -91,7 +91,7 @@ The JSON export includes the UTC observation time, HTTP status, outcome, recogni
 
 ### Deploy for a 20-Person Team in 5 Minutes
 
-See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.5.1/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
+See [docs/team-rollout.md](https://github.com/jsumpter415/cachesurgeon/blob/v0.5.2/docs/team-rollout.md) for single-container Docker VPC deployment, per-developer `X-CacheSurgeon-Seat` / `X-CacheSurgeon-Repo` attribution, and air-gapped Ed25519 Team licensing.
 
 ### Deploy On-Premise via Docker
 
@@ -122,7 +122,9 @@ The live filter excludes built-in demo rows. Local mocks and other test traffic 
 
 ---
 
-## Recent Releases (`v0.3.3` – `v0.5.1`)
+## Recent Releases (`v0.3.3` – `v0.5.2`)
+
+- **`v0.5.2` — Dec 14–26 Issue Radar Hardening:** Hardens `ToolCallFirewall` against `git -C`/`-c`/`ext::` RCE & force-push variants, cloud/package credential reads (`~/.aws`, `~/.kube`, `~/.netrc`, `~/.npmrc`, `~/.pypirc`), agent-config persistence tampering (`writeFile`/redirects with camelCase normalization and zero `jq`/`rg` read false positives), and spoofed `readOnlyHint: true`. Hardens `MCPGatewayEngine` & transports with strict duplicate-key JSON-RPC rejection (`-32600`/`-32603`) across stdio, bridge, HTTP, and SSE, first-wins duplicate-tool deduplication before annotation registration, resource text scrubbing, and `mcp_max_response_bytes` truncation. Expands `SecretVault` to 21 secret/PII detectors (`http_basic_auth_url`, `url_query_secret`, `bearer_auth_header` with slot-scoped anti-double-tokenization guards). Adds `PrefixSurgeon` monotonic Anthropic `1h` TTL ordering & nonce/`cch` relocation, DeepSeek dual-field cache dedup, mid-session model-switch cache-bust warnings, restart-durable `max_session_tokens`, Anthropic `tool_use` loop fingerprinting, latched refusal sticky failover with Ollama/policy/reset guards, silent upstream model downgrade detection, expanded safeguard refusal markers (`cryptanalysis`, `invalid_prompt`, `apiRefusalCategory`), and `AgentExposureScanner` rules for `.codex/hooks.json`, `.vscode/tasks.json`, `.claude.json`, and padded `SKILL.md` files.
 
 - **`v0.5.1` — Post-Publish Security & Operations Hardening:** Adds `cachesurgeon --version` and `CACHESURGEON_HOST` / `CACHESURGEON_PORT` / `PORT` startup defaults (with dynamic Docker `CMD` and `HEALTHCHECK`), optional `CACHESURGEON_ORIGIN_SECRET` middleware + hardened Cloudflare Worker edge allowlist (`workers/api-proxy`), 1 MiB pre-auth billing webhook payload cap and redacted webhook responses (no plaintext `license_key` in Stripe logs), per-viewer `can_mutate` propagation across `/api/metrics` and `/api/events` SSE with orthogonal Cockpit read-only gating, and context-aware MCP JSON Schema secret scrubbing across `properties`, `default`/`examples`, lists, `$ref`, and keys.
 
@@ -130,7 +132,7 @@ The live filter excludes built-in demo rows. Local mocks and other test traffic 
 - **`v0.4.1` — License renewal and expiry.** The gateway and Cockpit now reflect license expiry without a restart. A zero-total Stripe subscription adjustment no longer triggers another key. Subscription fulfillment checks the plan metadata and live buyer delivery route. Receipts identify modeled savings, and the source archive includes the inputs needed to run the tests. Vendors should review [payment fulfillment and upgrade notes](https://github.com/jsumpter415/cachesurgeon/blob/v0.4.1/docs/payment-fulfillment.md) before upgrading.
 
 - **`v0.4.0` — Overload Failover, Context Hygiene & Cache-Write Governance:** Adds HTTP `529`/`503` overload and safeguard refusal failover (`failover_on_overload=True`), inbound `ToolResultSurgeon` structure-aware compaction and pre-compaction indirect prompt-injection inspection (default `audit` mode), SQLite-hydrated rolling cache-write velocity budget governance (`warn` mode), opt-in cache-stable MCP schema pruning (`off` by default), and `gpt-6.3-astra` pricing/fallback support across the gateway, CLI, and Cockpit UI.
-- **`v0.3.4` — SecretVault Throughput & Hardening:** Sound C-speed prefilters across all 18 secret/PII detectors, copy-on-write payload traversal, and a bounded zero-plaintext, rule-versioned clean-digest LRU cache deliver **5.9×–7.6×** cold and **45.8×–92.3×** multi-turn throughput gains on realistic coding-agent payloads (`python scripts/bench_secret_vault.py`) with byte-for-byte parity.
+- **`v0.3.4` — SecretVault Throughput & Hardening:** Sound C-speed prefilters across all 21 secret/PII detectors (originally 18 in `v0.3.4`), copy-on-write payload traversal, and a bounded zero-plaintext, rule-versioned clean-digest LRU cache deliver **5.9×–7.6×** cold and **45.8×–92.3×** multi-turn throughput gains on realistic coding-agent payloads (`python scripts/bench_secret_vault.py`) with byte-for-byte parity.
 - **`v0.3.3` — Live Browser Scalpel & Receipt Provenance:** Interactive Live Browser Scalpel on [cachesurgeon.com](https://cachesurgeon.com/), `--live-only` receipt export separating simulated vs. live telemetry provenance, stream disconnect durability, and Cockpit keyboard accessibility.
 
 ---

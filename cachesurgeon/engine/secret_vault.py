@@ -51,7 +51,29 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("sendgrid_key", re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b")),
     ("jwt_token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
     ("database_url", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis)://[^\s'\"<>]+:[^\s'\"<>]+@[^\s'\"<>]+")),
+    (
+        "http_basic_auth_url",
+        re.compile(
+            r"\bhttps?://[^\s'\"<>@/:]+:(?!__CS_[A-Z0-9_]+_\d+__@)[^\s'\"<>@/]{4,}@[^\s'\"<>/?#]+"
+        ),
+    ),
     ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b")),
+    (
+        "url_query_secret",
+        re.compile(
+            r"(?<=[?&])(?:access_token|api_key|apikey|client_secret|auth_token|private_token|refresh_token)"
+            r"=(?!__CS_[A-Z0-9_]+_\d+__(?![A-Za-z0-9._~%-]))[A-Za-z0-9._~%-]{12,}",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "bearer_auth_header",
+        re.compile(
+            r"\b(?:Authorization|Proxy-Authorization)\s*[:=]\s*Bearer\s+"
+            r"(?!__CS_[A-Z0-9_]+_\d+__(?![A-Za-z0-9._~+/=-]))[A-Za-z0-9._~+/=-]{16,}(?![A-Za-z0-9._~+/=-])",
+            re.IGNORECASE,
+        ),
+    ),
 ]
 
 PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -112,7 +134,10 @@ _PATTERN_PREFILTERS: dict[str, Callable[[str], bool]] = {
     "database_url": lambda s: "://" in s
     and "@" in s
     and ("postgres" in s or "mysql" in s or "mongodb" in s or "redis" in s),
+    "http_basic_auth_url": lambda s: "://" in s and "@" in s and ("http://" in s or "https://" in s),
     "slack_token": lambda s: "xox" in s,
+    "url_query_secret": lambda s: "=" in s and ("?" in s or "&" in s),
+    "bearer_auth_header": lambda s: ("b" in s or "B" in s) and "bearer" in s.lower(),
     "ssn": _has_ssn_candidate,
     "email": _has_email_candidate,
 }

@@ -135,6 +135,24 @@ def parse_header_specs(
 # ----------------------------------------------------------------------
 
 
+class DuplicateJSONKeyError(ValueError):
+    """Raised when a JSON-RPC payload contains duplicate member names in an object."""
+
+
+def _no_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise DuplicateJSONKeyError(f"Duplicate JSON object key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def loads_json_no_duplicate_keys(raw_text: str) -> Any:
+    """Strict JSON decoder that rejects duplicate member names (smuggling protection)."""
+    return json.loads(raw_text, object_pairs_hook=_no_duplicate_keys_hook)
+
+
 async def _read_jsonrpc_frame(
     reader: asyncio.StreamReader,
 ) -> tuple[Any | None, str | None]:
@@ -163,8 +181,8 @@ async def _read_jsonrpc_frame(
                 if not hdr or hdr in (b"\r\n", b"\n"):
                     break
             body = await reader.readexactly(length)
-            return json.loads(body.decode("utf-8")), "content_length"
-        return json.loads(stripped.decode("utf-8")), "ndjson"
+            return loads_json_no_duplicate_keys(body.decode("utf-8")), "content_length"
+        return loads_json_no_duplicate_keys(stripped.decode("utf-8")), "ndjson"
 
 
 def _encode_jsonrpc_frame(message: Any, framing: str = "ndjson") -> bytes:
@@ -199,7 +217,18 @@ def _parse_sse_json_events(text: str) -> list[Any]:
         if not payload_str or payload_str == "[DONE]":
             return
         try:
-            events.append(json.loads(payload_str))
+            events.append(loads_json_no_duplicate_keys(payload_str))
+        except DuplicateJSONKeyError as exc:
+            events.append(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {
+                        "code": -32603,
+                        "message": f"Rejected upstream MCP SSE payload with duplicate JSON keys: {exc}",
+                    },
+                }
+            )
         except json.JSONDecodeError:
             pass
 
@@ -321,7 +350,20 @@ class StdioMCPProxy:
         async def _pump_client_to_child() -> None:
             try:
                 while True:
-                    msg, mode = await _read_jsonrpc_frame(client_reader)
+                    try:
+                        msg, mode = await _read_jsonrpc_frame(client_reader)
+                    except DuplicateJSONKeyError as exc:
+                        await _send_to_client(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32600,
+                                    "message": f"Invalid Request: {exc}",
+                                },
+                            }
+                        )
+                        continue
                     if msg is None:
                         break
                     if mode:
@@ -341,7 +383,20 @@ class StdioMCPProxy:
 
         async def _pump_child_to_client() -> None:
             while True:
-                msg, _mode = await _read_jsonrpc_frame(proc.stdout)
+                try:
+                    msg, _mode = await _read_jsonrpc_frame(proc.stdout)
+                except DuplicateJSONKeyError as exc:
+                    await _send_to_client(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32603,
+                                "message": f"Rejected child MCP payload with duplicate JSON keys: {exc}",
+                            },
+                        }
+                    )
+                    continue
                 if msg is None:
                     break
                 sanitized = await self.gateway.intercept_server_message(msg)
@@ -468,10 +523,19 @@ class StreamableHTTPMCPProxy:
             elif inspected:
                 upstream_result = inspected
         else:
+            req_id = msg.get("id") if isinstance(msg, dict) else None
             try:
-                parsed = resp.json()
+                parsed = loads_json_no_duplicate_keys(resp.text)
+            except DuplicateJSONKeyError as exc:
+                upstream_result = {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32603,
+                        "message": f"Rejected upstream MCP HTTP response with duplicate JSON keys: {exc}",
+                    },
+                }
             except ValueError:
-                req_id = msg.get("id") if isinstance(msg, dict) else None
                 upstream_result = {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -498,7 +562,24 @@ class StreamableHTTPMCPProxy:
         framing = "ndjson"
 
         while True:
-            msg, mode = await _read_jsonrpc_frame(client_reader)
+            try:
+                msg, mode = await _read_jsonrpc_frame(client_reader)
+            except DuplicateJSONKeyError as exc:
+                await _write_bytes(
+                    client_stdout,
+                    _encode_jsonrpc_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": f"Invalid Request: {exc}",
+                            },
+                        },
+                        framing,
+                    ),
+                )
+                continue
             if msg is None:
                 break
             if mode:
@@ -533,7 +614,17 @@ class StreamableHTTPMCPProxy:
 
         async def _handle_mcp(request: Request) -> Response:
             try:
-                body = await request.json()
+                raw_body = await request.body()
+                body = loads_json_no_duplicate_keys(raw_body.decode("utf-8"))
+            except DuplicateJSONKeyError as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": f"Invalid Request: {exc}"},
+                    },
+                )
             except Exception:
                 return JSONResponse(
                     status_code=400,

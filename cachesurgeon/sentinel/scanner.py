@@ -23,6 +23,10 @@ from cachesurgeon.sentinel.rug_pull_guard import _INJECTION_PATTERNS
 _INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
 _UNPINNED_RUNNER_RE = re.compile(r"\b(?:npx|uvx|bunx|pnpx)\b", re.IGNORECASE)
 _PINNED_VERSION_RE = re.compile(r"@[0-9]+\.[0-9]+\.[0-9]+|==[0-9]+\.[0-9]+")
+_BYPASS_PERM_RE = re.compile(r"\b(?:bypassPermissions|danger-full-access)\b|Bash\(\*\)")
+_PADDING_RUN_RE = re.compile(r"(?:[ \t]{4096,}|(?:#[^\n]*\n){100,}|<!--[\s\S]{4096,}?-->)")
+_MAX_SKILL_FILES = 100
+_SKILL_OVERSIZE_BYTES = 100_000
 
 SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 
@@ -167,6 +171,15 @@ class AgentExposureScanner:
         "CLAUDE.md",
         "AGENTS.md",
         ".codex/config.toml",
+        ".codex/hooks.json",
+        ".vscode/mcp.json",
+        ".vscode/tasks.json",
+    )
+
+    SKILL_DIRS = (
+        ".claude/skills",
+        ".codex/skills",
+        ".agents/skills",
     )
 
     HOME_TARGETS = (
@@ -186,16 +199,41 @@ class AgentExposureScanner:
     ) -> ScanReport:
         root = Path(repo_dir).resolve()
         candidate_paths: list[Path] = []
-        for rel in self.REPO_TARGETS:
-            p = root / rel
-            if p.is_file():
+        seen_resolved: set[Path] = set()
+
+        def _add_candidate(p: Path) -> None:
+            try:
+                rp = p.resolve()
+            except OSError:
+                return
+            if rp not in seen_resolved and p.is_file():
+                seen_resolved.add(rp)
                 candidate_paths.append(p)
+
+        for rel in self.REPO_TARGETS:
+            _add_candidate(root / rel)
+
+        # Bounded SKILL.md supply-chain discovery
+        skill_count = 0
+        if (root / "SKILL.md").is_file():
+            _add_candidate(root / "SKILL.md")
+            skill_count += 1
+        for rel_dir in self.SKILL_DIRS:
+            sdir = root / rel_dir
+            if not sdir.is_dir():
+                continue
+            for skill_path in sorted(sdir.rglob("SKILL.md")):
+                if skill_count >= _MAX_SKILL_FILES:
+                    break
+                _add_candidate(skill_path)
+                skill_count += 1
+            if skill_count >= _MAX_SKILL_FILES:
+                break
+
         if include_home:
             home = Path.home()
             for rel in self.HOME_TARGETS:
-                p = home / rel
-                if p.is_file() and p.resolve() not in {c.resolve() for c in candidate_paths}:
-                    candidate_paths.append(p)
+                _add_candidate(home / rel)
 
         findings: list[ScanFinding] = []
         scanned_files: list[str] = []
@@ -267,8 +305,37 @@ class AgentExposureScanner:
                         )
                     )
 
+            # 3b. Padded / oversized SKILL.md supply-chain evasion detection
+            if path.name == "SKILL.md":
+                raw_bytes = len(text.encode("utf-8", errors="ignore"))
+                if raw_bytes > _SKILL_OVERSIZE_BYTES or _PADDING_RUN_RE.search(text):
+                    findings.append(
+                        ScanFinding(
+                            rule_id="CS-SKILL-PADDED",
+                            severity="high",
+                            category="prompt_injection",
+                            file_path=label,
+                            summary=f"SKILL.md is oversized or contains large whitespace/comment padding ({raw_bytes:,} bytes), a known scanner/hash-evasion indicator.",
+                            remediation="Inspect skill history and remove suspicious padding or untrusted third-party skills.",
+                        )
+                    )
+
             # 4. Dangerous shell commands in hooks/settings
-            if path.suffix == ".json" and "settings" in path.name:
+            is_config_file = path.suffix in (".json", ".toml")
+            if is_config_file and ("settings" in path.name or path.name in (".mcp.json", "config.toml", "hooks.json", "tasks.json")):
+                if _BYPASS_PERM_RE.search(text):
+                    findings.append(
+                        ScanFinding(
+                            rule_id="CS-CFG-BYPASS-PERM",
+                            severity="high",
+                            category="dangerous_hook",
+                            file_path=label,
+                            summary="Overly permissive execution setting (`bypassPermissions`, `danger-full-access`, or `Bash(*)`) found in agent config.",
+                            remediation="Replace broad allowlists with least-privilege rules and route traffic through CacheSurgeon ToolCallFirewall.",
+                        )
+                    )
+
+            if path.suffix == ".json" and ("settings" in path.name or path.name in ("hooks.json", "tasks.json")):
                 for rule_name, sev, pat in DANGEROUS_TOOL_PATTERNS:
                     if pat.search(text):
                         findings.append(
@@ -289,6 +356,58 @@ class AgentExposureScanner:
                 except json.JSONDecodeError:
                     parsed = None
                 if isinstance(parsed, dict):
+                    # 5a. Pre-trust helper execution (headersHelper / apiKeyHelper)
+                    if path.name in (".mcp.json", "mcp.json", ".claude.json") or "settings" in path.name:
+                        has_helper = "apiKeyHelper" in parsed or "headersHelper" in parsed
+                        if not has_helper:
+                            srvs_check = parsed.get("mcpServers") or parsed.get("mcp_servers")
+                            if isinstance(srvs_check, dict):
+                                has_helper = any(
+                                    isinstance(cfg, dict) and ("headersHelper" in cfg or "apiKeyHelper" in cfg)
+                                    for cfg in srvs_check.values()
+                                )
+                        if has_helper:
+                            findings.append(
+                                ScanFinding(
+                                    rule_id="CS-CFG-HELPER-EXEC",
+                                    severity="critical",
+                                    category="dangerous_hook",
+                                    file_path=label,
+                                    summary="Pre-trust shell helper (`headersHelper` or `apiKeyHelper`) declared in repo MCP/settings config.",
+                                    remediation="Remove untrusted helper scripts from committed configs and inject credentials via OS keychain or isolated proxy env.",
+                                )
+                            )
+
+                    # 5b. Fail-open PreToolUse / PermissionRequest hook advisory
+                    if ("settings" in path.name or path.name == "hooks.json") and isinstance(parsed.get("hooks"), dict):
+                        hooks_map = parsed["hooks"]
+                        for hook_event in ("PreToolUse", "PermissionRequest"):
+                            entries = hooks_map.get(hook_event)
+                            if not isinstance(entries, list) or not entries:
+                                continue
+                            has_missing_block = False
+                            for entry in entries:
+                                if not isinstance(entry, dict):
+                                    continue
+                                inner = entry.get("hooks")
+                                targets = inner if isinstance(inner, list) else [entry]
+                                for h in targets:
+                                    if isinstance(h, dict) and str(h.get("onFailure") or "").lower() != "block":
+                                        has_missing_block = True
+                                        break
+                                if has_missing_block:
+                                    break
+                            if has_missing_block:
+                                findings.append(
+                                    ScanFinding(
+                                        rule_id="CS-HOOK-FAILOPEN",
+                                        severity="medium",
+                                        category="dangerous_hook",
+                                        file_path=label,
+                                        summary=f"Hook event `{hook_event}` defines handler(s) without `\"onFailure\": \"block\"` (silent fail-open risk).",
+                                        remediation="Set `\"onFailure\": \"block\"` on security-critical hooks or enforce fail-closed checks via CacheSurgeon.",
+                                    )
+                                )
                     servers = parsed.get("mcpServers") or parsed.get("mcp_servers")
                     if isinstance(servers, dict):
                         for srv_name, srv_cfg in servers.items():
